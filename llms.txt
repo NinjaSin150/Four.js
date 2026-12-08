@@ -1,0 +1,110 @@
+# Four.js v1.0.0 — AI cheat sheet
+
+Four.js is a zero-dependency WebGL2 game engine (MIT). One ES module, ~110 kB minified.
+Import: `import { create } from 'four.js'` or `import * as FOUR from 'four.js'`.
+CDN: `https://unpkg.com/four.js@1.0.0/dist/four.js` (ESM) or `dist/four.global.js` (window.FOUR).
+Global compatibility alias: `window.VoltForge` points to the same namespace.
+
+## Boot
+```js
+import { create } from 'four.js';
+const app = create('#canvas', {
+  quality: 'high',     // 'low' | 'medium' | 'high' | 'ultra' (auto-detected if omitted)
+  demo: 'neon',        // 'island' | 'arena' | 'neon' | 'asteroids' | 'none'
+  hud: true,           // DOM stats overlay
+  adaptive: true,      // dynamic resolution
+  controls: true,      // orbit / wheel zoom
+  autoStart: true,
+});
+app.onFrame((dt, time, engine) => { /* game loop */ });
+```
+`create()` returns an Engine. `createScene()` returns a headless Scene with no canvas.
+
+## Engine API
+- `engine.scene` Scene; `engine.camera` Camera; `engine.renderer` Renderer
+- `engine.world` PhysicsWorld; `engine.particles` ParticleSystem; `engine.audio` AudioEngine
+- `engine.spawn(opts)` -> Entity
+- `engine.addLight(type, opts)` type: 'sun'|'point'|'spot'|'ambient'|'hemisphere'
+- `engine.attachBody(entity, physicsOpts)` -> Body
+- `engine.remove(entityOrId)`, `engine.clear()`, `engine.dispose()`
+- `engine.setCamera({ pos, lookAt, target, fov, dist, yaw, pitch })`
+- `engine.setQuality('low'|'medium'|'high'|'ultra')`, `engine.setAdaptive(bool)`
+- `engine.burst(pos, opts)`, `engine.trail(pos, opts)`
+- `engine.capture()` -> PNG data URL
+- `engine.stats` -> { fps, tris, drawCalls, instances, particles, lods, resolutionScale, quality, gpu }
+
+## Entity / scene
+```js
+const e = app.spawn({
+  name: 'Player',
+  geoName: 'Cube',                    // Cube, Sphere, Icosphere, Cylinder, Cone, Torus, TorusKnot, Capsule, Plane
+  // or geo: geo.cube(1, 2, 1) / geometry: myGeo
+  material: { color: '#19e6ff', metallic: 0.8, roughness: 0.15, emissive: '#0af', emissiveIntensity: 2 },
+  position: [0, 1, 0], rotation: [0, 0, 0, 1], scale: [1, 1, 1],
+  physics: { dynamic: true, shape: 'box', half: [0.5, 0.5, 0.5], restitution: 0.4 },
+  userData: { hp: 100 },
+});
+e.position = [1, 2, 3]; app.scene.touch(e);   // mark transform dirty
+app.scene.find('Player'); app.scene.remove(e);
+```
+Scene: `add`, `remove`, `clear`, `find`, `childrenOf`, `evaluate`, `worldAABB`, `buildGI`.
+`scene.sky = { top, bottom, sun, sunIntensity, stars }`; `scene.fog = { density, color }`;
+`scene.background = [r,g,b]`.
+
+## Material (PBR)
+`material({ color, metallic, roughness, emissive, emissiveIntensity, opacity, transparent, flat, unlit, side, tex, normalMap, normalScale, castShadow })`
+Colors accept `[r,g,b]` 0..1, `'#rrggbb'`, `'#rgb'` or a named colour.
+Textures: `new Texture('url')` or pass a string / image / canvas. Broken URLs fall back to a checker placeholder.
+`MAT.standard()`, `MAT.metal()`, `MAT.plastic()`, `MAT.glass()`, `MAT.neon()`, `MAT.floor()`, `MAT.sand()`, `MAT.rock()`.
+
+## Lights
+`app.addLight('point', { color: [1, 0.1, 0.6], intensity: 30, range: 18, position: [3, 4, 2] })`
+`app.addLight('sun', { color: '#fff2dd', intensity: 2.6, direction: [0.5, 0.85, 0.35], castShadow: true })`
+Up to 8 point/spot lights are active per frame (sorted by intensity × range); extras are culled.
+
+## Physics
+`engine.attachBody(entity, { dynamic, shape: 'sphere'|'box', radius, half, mass, restitution, friction, vel, isTrigger, onCollide, onTriggerEnter, onTriggerExit })`
+World: `world.step(dt)`, `world.raycast(origin, dir, maxDist)`, `world.remove(body)`.
+Body: `applyImpulse(v)`, `pos`, `vel`, `quat`, `sleeping`, `isTrigger`.
+
+## Particles
+`app.burst([x,y,z], { count, speed, spread, color: [r,g,b,a], size, sizeEnd, life, gravity, drag })`
+`app.trail([x,y,z], { rate, color, size, life, vel, spread, jitter })`
+One pooled system, one instanced draw call.
+
+## Audio (procedural, no assets)
+`app.audio.sfx('pickup'|'jump'|'hit'|'laser'|'explosion'|'ui', { pitch })`
+`app.audio.music('synthwave'|'chill')`, `app.audio.stopMusic()`, `app.audio.setMuted(bool)`.
+Audio starts after the first user gesture.
+
+## Post-processing flags (engine properties)
+`bloom`, `ssao`, `ssr`, `volumetric`, `fxaa`, `shadows`, `gi`, `exposure`.
+Quality presets set these automatically; dynamic resolution lowers `engine._resScale` when FPS < 45.
+`engine.renderer.shaderFailures` lists any shader that fell back.
+
+## Guardrails / auto-fixers
+- `FOUR.MeshStandardMaterial`, `FOUR.BoxGeometry`, `FOUR.PointLight`, `FOUR.Vector3`, `FOUR.Color`, `FOUR.Fog` are real aliases.
+- Unknown exports and typos return the closest match with a console tip (Levenshtein <= 3).
+- Materials auto-map `metalness` -> `metallic`, `emissiveI` -> `emissiveIntensity`, `map` -> `tex`.
+- `NaN`, `Infinity`, `null`, negative sizes, `aspect = 0` and `0x0` canvases are clamped.
+- GPU context loss pauses and rebuilds automatically; failed shaders use a safe PBR fallback.
+
+## Demos
+`create('#c', { demo: 'island' })` — Low Poly Island
+`create('#c', { demo: 'arena' })` — Sci-Fi Arena
+`create('#c', { demo: 'neon' })` — Neon District
+`create('#c', { demo: 'asteroids' })` — Asteroid Belt
+`buildDemo(engine, name)` rebuilds a showcase on an existing engine.
+
+## MCP server
+`node mcp/server.js` (stdio, JSON-RPC 2.0). Tools:
+`get_fourjs_docs({ query })`, `list_blender_presets({})`, `capture_screenshot({ url, output })`,
+`check_console_errors({ url })`.
+
+## Repository
+`npm run build` -> dist/four.js, four.min.js, four.global.js, four.global.min.js
+`npm test` -> 10-stage torture gauntlet (fails on any console error)
+`npm run bench` -> docs/benchmark.json
+`npm run shots` -> examples/screenshots/*.png
+
+License: MIT. Optional Blender converter: GPL-2.0-or-later (Blender is GPL).

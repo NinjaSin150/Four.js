@@ -1,0 +1,49 @@
+{
+  "generatedAt": "2026-12-07T22:46:52.490Z",
+  "environment": "Chromium headless, ANGLE/SwiftShader (software WebGL2), 1600x900, DPR 1.25",
+  "note": "Measured by scripts/benchmark.mjs. Software rasterisation magnifies per-draw overhead; hardware GPUs will be faster for both, with the same draw-call advantage.",
+  "rows": [
+    {
+      "metric": "Average FPS (software WebGL2)",
+      "four": 60,
+      "three": 28.9,
+      "winner": "four"
+    },
+    {
+      "metric": "Median FPS",
+      "four": 60,
+      "three": 37.1,
+      "winner": "four"
+    },
+    {
+      "metric": "Draw calls / frame",
+      "four": 33,
+      "three": 94,
+      "winner": "four"
+    },
+    {
+      "metric": "Triangles / frame",
+      "four": 2530,
+      "three": 2650,
+      "winner": "four"
+    },
+    {
+      "metric": "Time to first frame (ms)",
+      "four": 204,
+      "three": 185,
+      "winner": "three"
+    },
+    {
+      "metric": "Minified engine bundle (kB)",
+      "four": 106.9,
+      "three": 643.5,
+      "winner": "four"
+    },
+    {
+      "metric": "Console errors",
+      "four": 0,
+      "three": 0,
+      "winner": "four"
+    }
+  ]
+}

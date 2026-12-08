@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Four.js smoke test</title>
+<style>html,body{margin:0;height:100%;overflow:hidden;background:#05070c}canvas{width:100vw;height:100vh;display:block}</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+  window.__ERR = [];
+  window.addEventListener('error', (e) => { window.__ERR.push(String(e.message || e.error)); });
+  window.addEventListener('unhandledrejection', (e) => { window.__ERR.push('rejection: ' + String(e.reason)); });
+</script>
+<script type="module">
+  import { create } from '../dist/four.js';
+  const demo = new URLSearchParams(location.search).get('demo') || 'island';
+  const quality = new URLSearchParams(location.search).get('quality') || 'high';
+  try {
+    const app = create('#c', { demo, quality, adaptive: false, hud: false });
+    window.__FOUR_APP = app;
+    window.__READY = true;
+    app.onFrame(() => { window.__STATS = app.stats; });
+  } catch (err) {
+    window.__ERR.push('boot: ' + (err && err.stack || err));
+  }
+</script>
+</body>
+</html>

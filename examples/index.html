@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Four.js — Unreal-style 3D for the web</title>
+<style>
+  :root { --ink:#eaf6ff; --dim:rgba(234,246,255,.58); --cyan:#38e0ff; --pink:#ff3ea5; --bg:#05070c; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:radial-gradient(1200px 700px at 70% -10%, #12203a 0%, #05070c 55%); color:var(--ink);
+         font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; }
+  .wrap { max-width:1180px; margin:0 auto; padding:56px 24px 72px; }
+  nav { display:flex; align-items:center; justify-content:space-between; gap:16px; }
+  .logo { font:800 15px/1 ui-monospace,monospace; letter-spacing:.2em; color:var(--cyan); }
+  .logo span { color:var(--ink); }
+  nav a { color:var(--dim); text-decoration:none; font:600 11px/1 ui-monospace,monospace; letter-spacing:.12em; margin-left:18px; }
+  nav a:hover { color:var(--cyan); }
+  .hero { padding:72px 0 44px; max-width:820px; }
+  .kicker { font:700 10px/1 ui-monospace,monospace; letter-spacing:.28em; color:var(--pink); }
+  h1 { font-size:clamp(40px,7vw,76px); line-height:.98; letter-spacing:-.045em; margin:16px 0 18px; }
+  h1 em { font-style:normal; color:var(--cyan); }
+  .lede { font-size:16px; line-height:1.65; color:var(--dim); max-width:62ch; }
+  .actions { display:flex; flex-wrap:wrap; gap:10px; margin:26px 0 0; }
+  .btn { display:inline-block; padding:12px 18px; border-radius:8px; background:var(--cyan); color:#04121a;
+         font:700 11px/1 ui-monospace,monospace; letter-spacing:.12em; text-decoration:none; }
+  .btn.ghost { background:transparent; color:var(--ink); border:1px solid rgba(234,246,255,.2); }
+  .code { margin-top:22px; padding:14px 16px; border-radius:10px; background:rgba(2,5,10,.7);
+          border:1px solid rgba(56,224,255,.16); font:12px/1.7 ui-monospace,monospace; color:#bfe9ff; overflow:auto; }
+  .code b { color:var(--cyan); }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(280px,1fr)); gap:16px; margin-top:26px; }
+  .card { display:block; text-decoration:none; color:inherit; border-radius:14px; overflow:hidden;
+          background:rgba(10,14,24,.7); border:1px solid rgba(234,246,255,.09); transition:transform .18s ease, border-color .18s ease; }
+  .card:hover { transform:translateY(-3px); border-color:rgba(56,224,255,.45); }
+  .card img { width:100%; aspect-ratio:16/9; object-fit:cover; display:block; background:#0a0f18; }
+  .card .body { padding:14px 16px 16px; }
+  .card h3 { margin:0 0 4px; font-size:16px; letter-spacing:-.01em; }
+  .card p { margin:0; font-size:12px; line-height:1.55; color:var(--dim); }
+  .pill { display:inline-block; margin-top:10px; font:700 9px/1 ui-monospace,monospace; letter-spacing:.14em;
+          color:var(--cyan); border:1px solid rgba(56,224,255,.3); padding:5px 7px; border-radius:4px; }
+  h2 { font-size:26px; letter-spacing:-.02em; margin:54px 0 4px; }
+  .sub { color:var(--dim); font-size:13px; margin:0 0 14px; }
+  .feat { display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:12px; }
+  .feat div { padding:16px; border-radius:10px; background:rgba(10,14,24,.55); border:1px solid rgba(234,246,255,.07); }
+  .feat b { display:block; font-size:13px; margin-bottom:5px; color:var(--cyan); }
+  .feat span { font-size:12px; color:var(--dim); line-height:1.55; }
+  footer { margin-top:60px; padding-top:20px; border-top:1px solid rgba(234,246,255,.08); color:var(--dim); font-size:11px; }
+  code { color:#9fe8ff; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <nav>
+    <div class="logo">FOUR<span>.JS</span></div>
+    <div>
+      <a href="game-four.html">PLAY THE GAME</a>
+      <a href="benchmark.html">BENCHMARK</a>
+      <a href="https://www.npmjs.com/package/four.js">NPM</a>
+    </div>
+  </nav>
+
+  <section class="hero">
+    <div class="kicker">V1.0 // OPEN SOURCE // MIT</div>
+    <h1>Unreal-style 3D<br />for the <em>web</em>.</h1>
+    <p class="lede">Four.js is a zero-dependency WebGL2 game engine with Blender DNA: PBR materials,
+      Lumen-style bounce lighting, Nanite-style auto-LOD, ACES filmic tone mapping, SSR, SSAO,
+      volumetric fog, HDR bloom, physics, particles and procedural audio — in one 105 kB ES module.</p>
+    <div class="actions">
+      <a class="btn" href="game-four.html">PLAY NEON DRIFT</a>
+      <a class="btn ghost" href="island.html">BROWSE SHOWCASES</a>
+      <a class="btn ghost" href="benchmark.html">FOUR.JS vs THREE.JS</a>
+    </div>
+    <div class="code"><b>npm install four.js</b><br />import { create } from 'four.js';<br />const app = create('#stage', { demo: 'neon' });</div>
+  </section>
+
+  <h2>Showcases</h2>
+  <p class="sub">Every frame below is rendered live in your browser with Four.js. No images, no video.</p>
+  <div class="grid">
+    <a class="card" href="island.html">
+      <img src="screenshots/island.png" alt="Low Poly Island" />
+      <div class="body"><h3>Low Poly Island</h3><p>PBR sand, water, shadows, ACES. Procedural palm trees and rocks.</p><span class="pill">PBR · SHADOWS</span></div>
+    </a>
+    <a class="card" href="arena.html">
+      <img src="screenshots/arena.png" alt="Sci-Fi Arena" />
+      <div class="body"><h3>Sci-Fi Arena</h3><p>Glossy floor, emissive neon grid, 16 coloured lights and HDR bloom.</p><span class="pill">SSR · BLOOM · GI</span></div>
+    </a>
+    <a class="card" href="neon.html">
+      <img src="screenshots/neon.png" alt="Neon District" />
+      <div class="body"><h3>Neon District</h3><p>Rain-slick street, 20+ lights, emissive signage and coloured GI bounce.</p><span class="pill">VOLUMETRIC · ACES</span></div>
+    </a>
+    <a class="card" href="asteroids.html">
+      <img src="screenshots/asteroids.png" alt="Asteroid Belt" />
+      <div class="body"><h3>Asteroid Belt</h3><p>70 instanced asteroids, ringed planet, starfield and glowing crystals.</p><span class="pill">INSTANCING · LOD</span></div>
+    </a>
+  </div>
+
+  <h2>One game, two engines</h2>
+  <p class="sub">The exact same endless runner built in Four.js and Three.js. Same rules, same art direction, same camera.</p>
+  <div class="grid">
+    <a class="card" href="game-four.html">
+      <img src="screenshots/game-four.png" alt="Neon Drift in Four.js" />
+      <div class="body"><h3>Neon Drift — Four.js</h3><p>One import, one scene, one draw-loop. Four.js handles GI, bloom, ACES and dynamic resolution automatically.</p><span class="pill">FOUR.JS BUILD</span></div>
+    </a>
+    <a class="card" href="game-three.html">
+      <img src="screenshots/game-three.png" alt="Neon Drift in Three.js" />
+      <div class="body"><h3>Neon Drift — Three.js</h3><p>The same game rebuilt with Three.js r187. More code, larger bundle, fewer built-in effects.</p><span class="pill">THREE.JS BUILD</span></div>
+    </a>
+  </div>
+
+  <h2>Five Unreal-style pillars</h2>
+  <p class="sub">Working together in one forward+ pipeline, with graceful fallbacks on weak GPUs.</p>
+  <div class="feat">
+    <div><b>Lumen-style GI</b><span>Irradiance probes built from lights and emissive surfaces tint nearby geometry with coloured bounce light every few frames.</span></div>
+    <div><b>Nanite-style LOD</b><span>Mesh clustering builds continuous LODs; distance selection, frustum culling and automatic GPU instancing keep thousands of objects fast.</span></div>
+    <div><b>PBR materials</b><span>GGX specular, metallic/roughness, normal maps, emissive and HDR values that feed bloom and ACES.</span></div>
+    <div><b>ACES filmic</b><span>Deep blacks and smooth highlight roll-off. Every frame is tonemapped after HDR bloom, never before.</span></div>
+    <div><b>Layered post FX</b><span>SSR, SSAO, volumetric fog, HDR bloom, FXAA, vignette and grain — individually toggleable and resolution-scaled.</span></div>
+    <div><b>Zero-lag scaling</b><span>GPU sniffing caps devicePixelRatio, dynamic resolution steps 1.0 → 0.55, and heavy effects drop before frame rate does.</span></div>
+  </div>
+
+  <footer>Four.js v1.0.0 · MIT · Built for the open web. Three.js is a trademark of its respective owners; Four.js is an independent project.</footer>
+</div>
+</body>
+</html>

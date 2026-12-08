@@ -1,0 +1,67 @@
+{
+  "name": "four.js",
+  "version": "1.0.0",
+  "description": "Four.js \u2014 a Blender-DNA, Unreal-style 3D game engine for the web. PBR + Lumen-style GI + Nanite-style LOD + ACES + SSR/SSAO/bloom, physics, particles and audio in one zero-dependency ES module.",
+  "type": "module",
+  "main": "./dist/four.js",
+  "module": "./dist/four.js",
+  "types": "./dist/four.d.ts",
+  "unpkg": "./dist/four.global.js",
+  "jsdelivr": "./dist/four.global.js",
+  "exports": {
+    ".": {
+      "types": "./dist/four.d.ts",
+      "import": "./dist/four.js",
+      "default": "./dist/four.js"
+    },
+    "./core": {
+      "types": "./dist/four.d.ts",
+      "import": "./dist/four.js",
+      "default": "./dist/four.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist/",
+    "llms.txt",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node tests/torture-test.mjs",
+    "test:unit": "node tests/unit.mjs",
+    "shots": "node scripts/screenshots.mjs",
+    "bench": "node scripts/benchmark.mjs",
+    "mcp": "node mcp/server.js"
+  },
+  "keywords": [
+    "threejs",
+    "webgl",
+    "webgpu",
+    "3d",
+    "engine",
+    "gamedev",
+    "blender",
+    "pbr"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2",
+    "playwright": "1.57.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/NinjaSin150/four.js.git"
+  },
+  "homepage": "https://github.com/NinjaSin150/four.js#readme",
+  "bugs": {
+    "url": "https://github.com/NinjaSin150/four.js/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

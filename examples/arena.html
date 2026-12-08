@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Four.js — Sci-Fi Arena</title>
+<link rel="stylesheet" href="style.css" />
+</head>
+<body>
+<canvas id="c"></canvas>
+<div class="title">
+  <div class="kicker">FOUR.JS / SHOWCASE 02</div>
+  <h1>Sci-Fi Arena</h1>
+  <p>Glossy PBR floor, emissive neon, 16 coloured lights and HDR bloom.</p>
+  <span class="tag">DRAG TO ORBIT</span>
+</div>
+<div class="hint">ACES · BLOOM · SSR · VOLUMETRIC FOG</div>
+<script type="module">
+  import { create } from '../dist/four.js';
+  const q = new URLSearchParams(location.search).get('q') || 'high';
+  const app = create('#c', { demo: 'arena', quality: q, hud: true, title: 'SCI-FI ARENA' });
+  window.__FOUR_APP = app;
+  window.__READY = true;
+</script>
+</body>
+</html>

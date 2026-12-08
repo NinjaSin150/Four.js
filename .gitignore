@@ -1,0 +1,31 @@
+# dependencies
+node_modules/
+examples/vendor/
+
+# build intermediates
+.next/
+out/
+*.tsbuildinfo
+
+# test artifacts
+test-results/
+playwright-report/
+blob-report/
+*.log
+/tmp/
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# editors
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# local env
+.env
+.env.local
+npm-debug.log*

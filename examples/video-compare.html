@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Neon Drift — Four.js vs three.js</title>
+<style>
+  :root { --cyan:#19e6ff; --amber:#ffb020; }
+  * { margin:0; padding:0; box-sizing:border-box; }
+  html,body { width:1280px; height:720px; overflow:hidden; background:#05060a; color:#e8f6ff;
+    font:14px/1.4 -apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif; }
+  #app { display:flex; flex-direction:column; width:1280px; height:720px; }
+  header { height:54px; display:flex; align-items:center; justify-content:space-between; padding:0 18px;
+    background:linear-gradient(90deg,#0b1020,#101a30 50%,#0b1020); border-bottom:1px solid #1c2a44; }
+  header .logo { font-weight:800; letter-spacing:2px; font-size:17px; }
+  header .logo b { color:var(--cyan); }
+  header .pill { font-size:12px; letter-spacing:3px; color:#9fb6d8; border:1px solid #24365a;
+    padding:5px 14px; border-radius:999px; background:#0a0f1e; }
+  header .vs { font-size:12px; color:#7c92b8; letter-spacing:1px; }
+  main { flex:1; display:flex; gap:12px; padding:10px 12px 6px; min-height:0; }
+  .panel { flex:1; display:flex; flex-direction:column; min-width:0; }
+  .bar { height:44px; display:flex; align-items:center; gap:10px; padding:0 12px;
+    border-radius:8px 8px 0 0; border:1px solid; border-bottom:none; }
+  .bar.four { background:linear-gradient(90deg,#04222b,#062e3a); border-color:#124d5e; }
+  .bar.three { background:linear-gradient(90deg,#241a06,#2e2409); border-color:#5e4712; }
+  .bar .name { font-weight:800; font-size:16px; letter-spacing:1px; }
+  .bar.four .name { color:var(--cyan); } .bar.three .name { color:var(--amber); }
+  .bar .sub { font-size:11px; color:#8ba3c7; }
+  .chips { margin-left:auto; display:flex; gap:6px; }
+  .chip { font:600 11px/1 ui-monospace,Menlo,Consolas,monospace; padding:5px 8px; border-radius:5px;
+    background:#050a14; border:1px solid #1e3350; color:#bfe9ff; white-space:nowrap; }
+  .chip b { color:#fff; }
+  .bar.four .chip b { color:var(--cyan); } .bar.three .chip b { color:var(--amber); }
+  iframe { flex:1; width:100%; border:1px solid #16304e; border-radius:0 0 8px 8px; background:#000; }
+  footer { height:30px; display:flex; align-items:center; gap:14px; padding:0 16px;
+    border-top:1px solid #14213a; font-size:11px; color:#8ba3c7; letter-spacing:.5px; }
+  #track { flex:1; height:4px; background:#101a2e; border-radius:2px; overflow:hidden; }
+  #prog { height:100%; width:0%; background:linear-gradient(90deg,var(--cyan),#3f7bff); }
+  .overlay { position:fixed; inset:0; display:flex; flex-direction:column; align-items:center;
+    justify-content:center; text-align:center; background:#02040a; z-index:30;
+    transition:opacity .45s ease; }
+  #intro .big { font-size:64px; font-weight:900; letter-spacing:4px; line-height:1.15; }
+  #intro .big.f { color:var(--cyan); text-shadow:0 0 34px rgba(25,230,255,.45); }
+  #intro .big.t { color:#ffffff; text-shadow:0 0 34px rgba(255,176,32,.35); }
+  #intro .vs2 { font-size:20px; color:#5d7ba8; margin:10px 0; letter-spacing:6px; }
+  #intro .sub { font-size:15px; color:#9fb6d8; letter-spacing:3px; }
+  #end { opacity:0; pointer-events:none; background:rgba(2,4,12,.92); }
+  #end.show { opacity:1; }
+  #end .l1 { font-size:40px; font-weight:900; letter-spacing:2px; }
+  #end .l1 b { color:var(--cyan); }
+  #end .l2 { font-size:17px; color:#9fb6d8; margin-top:14px; letter-spacing:1px; }
+  #end .repo { margin-top:22px; font:600 15px ui-monospace,Menlo,Consolas,monospace; color:#fff;
+    border:1px solid #24406b; background:#0a1226; padding:12px 22px; border-radius:10px; }
+  #end .star { margin-top:12px; font-size:12px; color:#6d89b4; letter-spacing:2px; }
+  body:not(.video) #intro, body:not(.video) #end { display:none; }
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <div class="logo">NEON DRIFT — <b>one game, two engines</b></div>
+    <div class="pill">SAME GAME &nbsp;·&nbsp; SAME PROMPT &nbsp;·&nbsp; SIDE BY SIDE</div>
+    <div class="vs">FOUR.js &nbsp;vs&nbsp; THREE.js r187</div>
+  </header>
+  <main>
+    <div class="panel">
+      <div class="bar four">
+        <span class="name">FOUR.js</span><span class="sub">110 kB · 0 deps · built-in GI/LOD/post</span>
+        <div class="chips">
+          <span class="chip">FPS <b id="fF_f">--</b></span>
+          <span class="chip">DRAW <b id="fF_d">--</b></span>
+          <span class="chip">SCORE <b id="fF_s">--</b></span>
+        </div>
+      </div>
+      <iframe id="fF" src="game-four.html" title="Neon Drift on Four.js"></iframe>
+    </div>
+    <div class="panel">
+      <div class="bar three">
+        <span class="name">three.js</span><span class="sub">643 kB payload · r187</span>
+        <div class="chips">
+          <span class="chip">FPS <b id="fT_f">--</b></span>
+          <span class="chip">DRAW <b id="fT_d">--</b></span>
+          <span class="chip">SCORE <b id="fT_s">--</b></span>
+        </div>
+      </div>
+      <iframe id="fT" src="game-three.html" title="Neon Drift on three.js"></iframe>
+    </div>
+  </main>
+  <footer>
+    <span>33 vs 94 draw calls · same triangles · MIT</span>
+    <div id="track"><div id="prog"></div></div>
+    <span>github.com/NinjaSin150/four.js</span>
+  </footer>
+</div>
+
+<div id="intro" class="overlay">
+  <div class="big f">FOUR.JS</div>
+  <div class="vs2">V E R S U S</div>
+  <div class="big t">THREE.JS</div>
+  <div class="sub">SAME GAME · SAME PROMPT · SIDE BY SIDE</div>
+</div>
+
+<div id="end" class="overlay">
+  <div class="l1">ONE FILE. <b>ZERO DEPENDENCIES.</b> 110 kB.</div>
+  <div class="l2">PBR · GI · AUTO-LOD · ACES · PHYSICS · PARTICLES · AUDIO — ALL BUILT IN</div>
+  <div class="repo">github.com/NinjaSin150/four.js</div>
+  <div class="star">★ MIT — STAR IF YOU SHIP WEB GAMES</div>
+</div>
+
+<script>
+  const video = new URLSearchParams(location.search).has('video');
+  if (video) document.body.classList.add('video');
+
+  function poll(side, id) {
+    try {
+      const w = document.getElementById(id).contentWindow;
+      const s = w.__GAME && w.__GAME.stats;
+      if (!s) return;
+      document.getElementById(side + '_f').textContent = Math.round(s.fps || 0);
+      document.getElementById(side + '_d').textContent = s.drawCalls ?? s.draws ?? '--';
+      document.getElementById(side + '_s').textContent = s.score ?? 0;
+    } catch (e) { /* cross-origin or not ready — leave chips as-is */ }
+  }
+  setInterval(() => { poll('fF', 'fF'); poll('fT', 'fT'); }, 200);
+
+  if (video) {
+    // Overlays and progress bar follow GAME time (dt clamped like the games),
+    // so the timeline stays correct even when frames are driven manually by
+    // HeadlessExperimental.beginFrame (slower than wall clock).
+    const intro = document.getElementById('intro');
+    const end = document.getElementById('end');
+    const prog = document.getElementById('prog');
+    let gt = 0, last = performance.now();
+    let introGone = false, endShown = false;
+    function tick(now) {
+      gt += Math.min((now - last) / 1000, 0.05);
+      last = now;
+      if (!introGone && gt > 1.9) { intro.style.opacity = '0'; setTimeout(() => intro.style.display = 'none', 500); introGone = true; }
+      if (!endShown && gt > 12.4) { end.classList.add('show'); endShown = true; }
+      prog.style.width = Math.min(gt / 15 * 100, 100) + '%';
+      requestAnimationFrame(tick);
+    }
+    requestAnimationFrame(tick);
+  }
+</script>
+</body>
+</html>

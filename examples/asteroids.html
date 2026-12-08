@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Four.js — Asteroid Belt</title>
+<link rel="stylesheet" href="style.css" />
+</head>
+<body>
+<canvas id="c"></canvas>
+<div class="title">
+  <div class="kicker">FOUR.JS / SHOWCASE 04</div>
+  <h1>Asteroid Belt</h1>
+  <p>70 instanced asteroids, a ringed planet, starfield and glowing crystals.</p>
+  <span class="tag">DRAG TO ORBIT</span>
+</div>
+<div class="hint">INSTANCING · FRUSTUM CULLING · EMISSIVE</div>
+<script type="module">
+  import { create } from '../dist/four.js';
+  const q = new URLSearchParams(location.search).get('q') || 'high';
+  const app = create('#c', { demo: 'asteroids', quality: q, hud: true, title: 'ASTEROID BELT' });
+  window.__FOUR_APP = app;
+  window.__READY = true;
+</script>
+</body>
+</html>

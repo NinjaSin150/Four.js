@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Four.js — torture harness</title>
+<style>html,body{margin:0;height:100%;overflow:hidden;background:#05070c}canvas{width:100vw;height:100vh;display:block}</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+  window.__ERR = [];
+  window.__READY = false;
+  addEventListener('error', (e) => window.__ERR.push(String(e.message || e.error)));
+  addEventListener('unhandledrejection', (e) => window.__ERR.push('rejection: ' + String(e.reason)));
+</script>
+<script type="module">
+  import { create, material, geo, math, buildDemo, DEMOS } from '../dist/four.js';
+
+  const app = create('#c', { quality: 'high', hud: false, demo: 'none', adaptive: false, controls: false });
+  let frames = 0;
+  app.onFrame(() => { frames++; });
+  window.__APP = app;
+
+  const shared = {
+    cube: geo.cube(),
+    ico: geo.icosphere(0.5, 1),
+    sphere: geo.uvSphere(0.5, 12, 8),
+  };
+  const mats = [
+    material({ color: [0.8, 0.2, 0.25], metallic: 0.9, roughness: 0.18, emissive: [0.2, 0.01, 0.02], emissiveIntensity: 0.4 }),
+    material({ color: [0.1, 0.55, 0.95], metallic: 0.2, roughness: 0.35, emissive: [0.02, 0.1, 0.25], emissiveIntensity: 0.6 }),
+    material({ color: [0.9, 0.75, 0.2], metallic: 0.6, roughness: 0.22, emissive: [0.25, 0.15, 0.01], emissiveIntensity: 0.5 }),
+  ];
+
+  function reset() {
+    app.stop();
+    app.scene.clear();
+    app.world.clear();
+    app.particles.clear();
+    app.scene._gi.probes = [];
+    app._resScale = 1;
+    app.ssao = true; app.ssr = true; app.bloom = true; app.volumetric = true; app.shadows = true;
+    app.setCamera({ target: [0, 1, 0], dist: 18, yaw: 0.7, pitch: 0.35, fov: 55 });
+    app.scene.sky = { top: [0.02, 0.04, 0.09], bottom: [0.09, 0.07, 0.1], sun: [1, 0.9, 0.8], sunIntensity: 2.2, stars: 0.2 };
+    app.scene.fog = { density: 0.004, color: [0.05, 0.05, 0.08] };
+    app.scene.background = [0.01, 0.01, 0.02];
+    app.start();
+  }
+
+  function sampleFrame() {
+    app.renderer.render(app.scene, app.camera, app._renderState());
+    const gl = app.renderer.gl;
+    const W = gl.drawingBufferWidth, H = gl.drawingBufferHeight;
+    const px = new Uint8Array(4 * 16 * 16);
+    let min = 255, max = 0, sum = 0, n = 0;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    for (let gy = 0; gy < 4; gy++) for (let gx = 0; gx < 4; gx++) {
+      gl.readPixels(Math.floor((gx + 0.5) * W / 4) - 8, Math.floor((gy + 0.5) * H / 4) - 8, 16, 16, gl.RGBA, gl.UNSIGNED_BYTE, px);
+      for (let i = 0; i < px.length; i += 4) {
+        const l = (px[i] + px[i + 1] + px[i + 2]) / 3;
+        if (l < min) min = l;
+        if (l > max) max = l;
+        sum += l; n++;
+      }
+    }
+    return { min, max, avg: sum / n, range: max - min };
+  }
+
+  const tests = {
+    async tsunami() {
+      reset();
+      const n = 5000;
+      for (let i = 0; i < n; i++) {
+        const e = app.spawn({
+          geo: i % 3 === 0 ? shared.ico : shared.cube,
+          material: mats[i % mats.length],
+          position: [(Math.random() - 0.5) * 100, Math.random() * 30, (Math.random() - 0.5) * 100],
+          scale: [0.4 + Math.random() * 1.4, 0.4 + Math.random() * 1.4, 0.4 + Math.random() * 1.4],
+          rotation: [Math.random(), Math.random(), Math.random(), 1],
+        });
+        e.userData.phase = Math.random() * Math.PI * 2;
+      }
+      app.setCamera({ target: [0, 10, 0], dist: 70, yaw: 0.7, pitch: 0.35, fov: 60 });
+      const off = app.onFrame((dt) => {
+        const t = performance.now() / 1000;
+        let k = 0;
+        for (const e of app.scene.entities.values()) {
+          if (!e.userData.phase) continue;
+          e.rotation = [Math.sin(t + e.userData.phase) * 0.4, t * 0.4 + k, 0, 1];
+          app.scene.touch(e);
+          k++;
+        }
+      });
+      await new Promise((r) => setTimeout(r, 3500));
+      const stats = { ...app.stats };
+      off();
+      const pass = stats.instances >= 3000 && stats.fps > 4 && Number.isFinite(stats.fps);
+      return { pass, detail: `instances=${stats.instances} fps=${stats.fps.toFixed(1)} draws=${stats.drawCalls} tris=${stats.tris}` };
+    },
+
+    async spawnDestroy() {
+      reset();
+      const heap0 = performance.memory ? performance.memory.usedJSHeapSize : 0;
+      const vao0 = app.renderer.vaoCache.size;
+      let created = 0;
+      const start = performance.now();
+      while (performance.now() - start < 10000) {
+        const batch = [];
+        for (let i = 0; i < 500; i++) {
+          const e = app.spawn({
+            geo: shared.cube, material: mats[i % 3],
+            position: [(Math.random() - 0.5) * 30, Math.random() * 10, (Math.random() - 0.5) * 30],
+          });
+          batch.push(e);
+          created++;
+        }
+        for (const e of batch) app.remove(e);
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      const heap1 = performance.memory ? performance.memory.usedJSHeapSize : 0;
+      const growthMB = (heap1 - heap0) / 1048576;
+      const pass = created >= 10000 && growthMB < 80 && app.scene.entities.size === 0;
+      return { pass, detail: `lifecycles=${created} heapGrowth=${growthMB.toFixed(1)}MB entities=${app.scene.entities.size} vaoDelta=${app.renderer.vaoCache.size - vao0}` };
+    },
+
+    async lights50() {
+      reset();
+      app.setQuality('ultra');
+      app.spawn({ geo: geo.plane(40, 40, 2), material: material({ color: [0.02, 0.02, 0.03], metallic: 0.5, roughness: 0.12 }), position: [0, 0, 0] });
+      for (const [x, z] of [[-14, -14], [14, -14], [-14, 14], [14, 14]]) {
+        app.spawn({ geo: shared.cube, material: material({ color: [0.05, 0.04, 0.08], roughness: 0.4 }), position: [x, 6, z], scale: [1, 12, 1] });
+      }
+      for (let i = 0; i < 50; i++) {
+        const a = (i / 50) * Math.PI * 2;
+        const r = 8 + (i % 5) * 2;
+        app.addLight('point', {
+          color: [0.4 + Math.random() * 0.6, 0.2 + Math.random() * 0.6, 0.6 + Math.random() * 0.4],
+          intensity: 20 + Math.random() * 30, range: 12,
+          position: [Math.cos(a) * r, 1.5 + (i % 6), Math.sin(a) * r],
+        });
+        if (i % 2 === 0) {
+          app.spawn({ geo: shared.cube, material: material({ color: [0.01, 0.02, 0.02], emissive: [0.1, 0.9, 1], emissiveIntensity: 2.5, roughness: 0.2 }), position: [Math.cos(a) * r, 0.2, Math.sin(a) * r], scale: [0.2, 0.2, 4] });
+        }
+      }
+      app.setCamera({ target: [0, 2, 0], dist: 26, yaw: 0.7, pitch: 0.5, fov: 60 });
+      await new Promise((r) => setTimeout(r, 2500));
+      const s = sampleFrame();
+      const pass = s.max - s.min > 20 && app.stats.fps > 2;
+      return { pass, detail: `fps=${app.stats.fps.toFixed(1)} pixelRange=${s.min.toFixed(0)}..${s.max.toFixed(0)} lights=50` };
+    },
+
+    async shaderFailure() {
+      const bad = app.renderer._compile('#version 300 es\nvoid main{}', '#version 300 es\nvoid main{}', 'deliberately-broken');
+      const ok = bad === null && app.renderer.shaderFailures.some((f) => f.name === 'deliberately-broken');
+      app.renderer.render(app.scene, app.camera, app._renderState());
+      return { pass: ok, detail: `fallback=${bad === null} failures=${app.renderer.shaderFailures.length}` };
+    },
+
+    async badInputs() {
+      reset();
+      const checks = [];
+      const names = [];
+      const ck = (name, ok) => { checks.push(ok); names.push(name + '=' + ok); };
+      ck('numNaN', math.num(NaN, 7) === 7);
+      ck('numInf', math.num(Infinity, 7) === 7);
+      const v = math.vec3([NaN, Infinity, null], [1, 2, 3]);
+      ck('vec3', v[0] === 1 && v[1] === 2 && v[2] === 3);
+      const p = new Float32Array(16);
+      math.m4.perspective(p, NaN, 0, 0, -5);
+      ck('persp', Array.from(p).every(Number.isFinite));
+      const m = material({ color: '#nope', roughness: -4, metallic: 99, emissiveIntensity: NaN });
+      ck('material', m.roughness >= 0 && m.roughness <= 1 && m.metallic === 1 && Number.isFinite(m.emissiveIntensity));
+      app.addLight('point', { intensity: -50, range: NaN, color: null });
+      app.setCamera({ fov: NaN, dist: Infinity, pitch: NaN });
+      ck('camera', Number.isFinite(app.camera.fov) && Number.isFinite(app.camera.dist));
+      app.resize();
+      ck('resize', app.canvas.width >= 2 && app.canvas.height >= 2);
+      app.renderer.render(app.scene, app.camera, app._renderState());
+      const all = checks.every(Boolean);
+      return { pass: all, detail: `checks=${checks.filter(Boolean).length}/${checks.length} ${names.join(',')}` };
+    },
+
+    async disposal() {
+      reset();
+      const before = app.renderer.vaoCache.size;
+      const entities = [];
+      for (let i = 0; i < 1000; i++) {
+        entities.push(app.spawn({
+          geo: geo.cube(), material: material({ color: [0.5, 0.5, 0.5] }),
+          position: [(Math.random() - 0.5) * 40, Math.random() * 10, (Math.random() - 0.5) * 40],
+          ownGeo: true,
+        }));
+      }
+      app.renderer.render(app.scene, app.camera, app._renderState());
+      const during = app.renderer.vaoCache.size;
+      for (const e of entities) app.remove(e);
+      const after = app.renderer.vaoCache.size;
+      const pass = during > before && after <= before + 2 && app.scene.entities.size === 0;
+      return { pass, detail: `vao ${before}->${during}->${after} entities=${app.scene.entities.size}` };
+    },
+
+    async tabSleep() {
+      reset();
+      app._paused = true;
+      const a = frames;
+      await new Promise((r) => setTimeout(r, 700));
+      const b = frames;
+      app._paused = false;
+      await new Promise((r) => setTimeout(r, 500));
+      const c = frames;
+      return { pass: b === a && c > b, detail: `pausedFrames=${b - a} resumedFrames=${c - b}` };
+    },
+
+    async contextLoss() {
+      reset();
+      const gl = app.renderer.gl;
+      const ext = gl.getExtension('WEBGL_lose_context');
+      if (!ext) return { pass: false, detail: 'WEBGL_lose_context unavailable' };
+      ext.loseContext();
+      await new Promise((r) => setTimeout(r, 400));
+      const lost = app.renderer.lost;
+      ext.restoreContext();
+      await new Promise((r) => setTimeout(r, 1200));
+      const restored = !app.renderer.lost;
+      app.renderer.render(app.scene, app.camera, app._renderState());
+      const s = sampleFrame();
+      return { pass: lost && restored && s.max > 0, detail: `lost=${lost} restored=${restored} pixelMax=${s.max}` };
+    },
+
+    async noWebGL2() {
+      const c = document.createElement('canvas');
+      c.getContext = () => null;
+      let threw = null;
+      let eng = null;
+      try { eng = create(c, { hud: false, autoStart: false }); } catch (e) { threw = e; }
+      const pass = !threw && eng && eng.renderer.noGL;
+      if (eng) eng.dispose();
+      return { pass, detail: `threw=${threw ? threw.message : 'none'} noGL=${eng ? eng.renderer.noGL : 'n/a'}` };
+    },
+
+    async visual() {
+      reset();
+      const results = [];
+      for (const name of DEMOS) {
+        buildDemo(app, name);
+        app.renderer.render(app.scene, app.camera, app._renderState());
+        const s = sampleFrame();
+        results.push({ name, range: s.range, tris: app.renderer.stats.tris });
+      }
+      const pass = results.every((r) => r.range > 20 && r.tris > 100);
+      return { pass, detail: results.map((r) => `${r.name}:${r.range.toFixed(0)}/${r.tris}`).join(' ') };
+    },
+  };
+
+  window.T = {
+    app,
+    run: async (name) => {
+      try {
+        const r = await tests[name]();
+        return { ...r, name };
+      } catch (e) {
+        return { pass: false, name, detail: 'exception: ' + (e && e.stack || e) };
+      }
+    },
+    reset,
+    get frames() { return frames; },
+    get errors() { return window.__ERR; },
+  };
+  window.__READY = true;
+</script>
+</body>
+</html>

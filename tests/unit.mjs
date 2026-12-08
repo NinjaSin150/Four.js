@@ -1818,5 +1818,84 @@ function ccSettle(cc, world, maxSteps = 300) {
   check('skin weights huge values normalize', Math.abs(wsum - 1) < 1e-9, `sum=${wsum}`);
 }
 
+// Marathon 6 reliability: prototype-name lookups, parent cycles,
+// deep hierarchies, Vector3 overflow.
+{
+  let colorOk = true;
+  try {
+    colorOk = new FOUR.Color('__proto__').toArray().every(Number.isFinite)
+      && new FOUR.Color('constructor').toArray().every(Number.isFinite);
+  } catch { colorOk = false; }
+  check('color prototype names fall back', colorOk);
+
+  const sc = createScene();
+  const ga = new FOUR.Group({ name: 'ga', position: [1, 0, 0] });
+  const gb = new FOUR.Group({ name: 'gb', position: [2, 0, 0] });
+  sc.add(ga); ga.add(gb); gb.add(ga); // parent cycle
+  let cycleOk = true;
+  try { sc.evaluate(); } catch { cycleOk = false; }
+  check('scene parent cycle no stack overflow',
+    cycleOk && [...ga.world, ...gb.world].every(Number.isFinite),
+    `a=${ga.world[12]} b=${gb.world[12]}`);
+
+  const deep = createScene();
+  let parent = deep.add({ name: 'root', position: [1, 0, 0] });
+  for (let i = 0; i < 20000; i++) {
+    const e = deep.add({ name: 'n' + i, position: [0, 0, 0] });
+    e.parent = parent.id; parent = e;
+  }
+  const t0 = Date.now(); deep.evaluate();
+  check('deep hierarchy evaluates linear-time',
+    parent.world[12] === 1 && Date.now() - t0 < 5000, `${Date.now() - t0}ms`);
+
+  const v = new FOUR.Vector3(1e308, 0, 0).multiplyScalar(1e308);
+  check('Vector3 huge math stays finite', v.toArray().every(Number.isFinite),
+    v.toArray().join(','));
+}
+
+// Marathon 6 hostile-input hardening (audits: audio/particles/hud/guardrails,
+// materials/procedural/modifiers/constraints, gltf/geometry/scene/math).
+{
+  const finite = (a) => [...a].every(Number.isFinite);
+  check('fake-length geometry rejected, not allocated',
+    FOUR.mergeGeometries([{ positions: { length: 4e12 } }]).positions.length === 0
+    && FOUR.Modifiers.mirror({ positions: { length: 4e12 } }).positions.length === 0);
+  check('rng huge range stays finite',
+    Number.isFinite(FOUR.createRNG(1).range(-1e308, 1e308))
+    && Number.isFinite(FOUR.createRNG(1).int(-1e308, 1e308)));
+  check('scatter/grid huge bounds stay finite',
+    finite(FOUR.scatterInVolume({ count: 1, bounds: [[-1e308, -1e308, -1e308], [1e308, 1e308, 1e308]] })[0].position)
+    && FOUR.gridArray({ nx: 5, ny: 1, nz: 1, spacing: [1e308, 1, 1] }).every((t) => finite(t.position)));
+  let symOk = true;
+  try {
+    symOk = Number.isFinite(FOUR.material({ roughness: Symbol() }).roughness)
+      && typeof FOUR.material({ set: 123 }).set === 'function'
+      && FOUR.scatterInVolume({ count: Symbol() }).length >= 0;
+  } catch { symOk = false; }
+  check('Symbol inputs sanitized, material methods unshadowable', symOk);
+  check('array modifier huge rotation stays finite',
+    finite(FOUR.Modifiers.array(FOUR.CubeGeometry(), { count: 3, rotation: [1e308, 0, 0], offset: [10, 0, 0] }).positions));
+  check('decompose huge matrix scale clamped finite',
+    finite(FOUR.Constraints.decompose([1.7e308, 1.7e308, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]).scale));
+  let nullOk = true;
+  try {
+    nullOk = new FOUR.KeyframeTrack(null).keys.length === 0
+      && new FOUR.Driver(null).scale === 1
+      && FOUR.Constraints.applyConstraints({ constraints: {} }, null) === 0
+      && FOUR.Constraints.applyDrivers({ drivers: 42 }) === 0;
+  } catch { nullOk = false; }
+  check('null/malformed constraint inputs never throw', nullOk);
+  check('keyframe sample huge endpoints finite',
+    Number.isFinite(new FOUR.KeyframeTrack({ keys: [[0, -1e308], [1, 1e308]] }).sample(0.5)));
+  const cyc = { mesh: {} }; cyc.mesh.material = cyc;
+  check('driver path length capped (no quadratic hang)',
+    FOUR.Constraints.getPath(cyc, 'material.'.repeat(1000) + 'position') === undefined);
+  const sc2 = createScene();
+  check('scene null add/remove + proto names safe',
+    !!sc2.add(null) && sc2.remove(null) === false
+    && sc2.uniqueName('__proto__') === '__proto__'
+    && sc2.uniqueName('__proto__') === '__proto__.002');
+}
+
 console.log(`\n${pass}/${pass + fail} unit checks passed${skipped ? ` (${skipped} skipped)` : ''}`);
 if (fail) process.exit(1);

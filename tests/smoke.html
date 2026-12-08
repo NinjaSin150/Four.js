@@ -9,6 +9,8 @@
 <canvas id="c"></canvas>
 <script>
   window.__ERR = [];
+  window.__READY = false;
+  window.__STATS = null;
   window.addEventListener('error', (e) => { window.__ERR.push(String(e.message || e.error)); });
   window.addEventListener('unhandledrejection', (e) => { window.__ERR.push('rejection: ' + String(e.reason)); });
 </script>

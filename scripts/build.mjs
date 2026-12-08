@@ -841,6 +841,7 @@ export declare const geo: {
   GENERATORS: Record<string, () => GeometryData>;
 };
 export declare const GENERATORS: Record<string, () => GeometryData>;
+export declare function withFlatNormals(g: GeometryData): GeometryData;
 export declare const DEMOS: string[];
 export declare function buildDemo(engine: Engine, name: string): void;
 
@@ -1031,7 +1032,10 @@ const CORE_VALUE_EXPORTS = [
   'Procedural', 'createRNG', 'seededRandom', 'scatter', 'createInstances',
   'scatterOnSurface', 'scatterInVolume', 'scatterInBox', 'instanceTransforms',
   'radialArray', 'gridArray', 'mergeGeometries', 'transformGeometry',
-  'ParticleSystem', 'AudioEngine', 'HUD', 'math', 'quat', 'geo', 'GENERATORS',
+  'ParticleSystem', 'AudioEngine', 'HUD',
+  'loadWasmCore', 'createCoreFromBytes', 'createJsCore', 'FourCore',
+  'WasmBuffer', 'jsKernels', 'DEFAULT_THRESHOLDS', 'WASM_ABI_VERSION',
+  'math', 'quat', 'geo', 'GENERATORS', 'withFlatNormals',
   'Vector3', 'Color', 'Camera', 'PerspectiveCamera', 'OrthographicCamera',
   'Mesh', 'Group', 'PointLight', 'SpotLight', 'AmbientLight',
   'DirectionalLight', 'HemisphereLight', 'Fog', 'Clock', 'BoxGeometry',

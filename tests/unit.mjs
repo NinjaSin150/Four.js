@@ -4,6 +4,7 @@
 // use ranges and finiteness, never exact values, so solver/clip tuning can move.
 import { execFileSync } from 'node:child_process';
 import * as FOUR from '../dist/four.js';
+import { shaderTime, SHADER_TIME_PERIOD } from '../src/renderer.js';
 import {
   createScene, material, math, geo, PhysicsWorld, Body, quat,
   Rig, Animator, AnimationClip, createFightClips, parseGLB, exportGLB,
@@ -1895,6 +1896,23 @@ function ccSettle(cc, world, maxSteps = 300) {
     !!sc2.add(null) && sc2.remove(null) === false
     && sc2.uniqueName('__proto__') === '__proto__'
     && sc2.uniqueName('__proto__') === '__proto__.002');
+}
+
+// Marathon 8: shader-time wrap keeps float32 sin() precise at any uptime,
+// phase-continuous for every animated shader coefficient.
+{
+  const P = SHADER_TIME_PERIOD;
+  check('shaderTime wraps + sanitizes',
+    shaderTime(0) === 0 && Math.abs(shaderTime(P + 1) - 1) < 1e-9
+    && shaderTime(Infinity) === 0 && shaderTime(NaN) === 0
+    && shaderTime(-1) > P - 2 && shaderTime(1e12) >= 0 && shaderTime(1e12) < P);
+  check('shaderTime wrap phase-continuous',
+    [1.15, 1.5, 2.2, 2.85, 2.4, 2.0].every((k) =>
+      Math.abs(Math.sin(k * P) - Math.sin(0)) < 1e-9));
+  const w = FOUR.MAT.water();
+  check('water preset wave/horizon bounded',
+    w.procedural.wave > 0 && w.procedural.wave <= 2
+    && w.procedural.horizon >= 0 && w.procedural.horizon <= 1);
 }
 
 console.log(`\n${pass}/${pass + fail} unit checks passed${skipped ? ` (${skipped} skipped)` : ''}`);

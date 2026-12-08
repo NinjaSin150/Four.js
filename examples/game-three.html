@@ -37,7 +37,7 @@
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = 1.0;
   renderer.outputColorSpace = THREE.SRGBColorSpace;
-  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.enabled = false;
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
   const scene = new THREE.Scene();
@@ -50,7 +50,7 @@
   scene.add(new THREE.AmbientLight(0x6a5abf, 0.7));
   const sun = new THREE.DirectionalLight(0xaaaaff, 1.4);
   sun.position.set(-4, 10, 6);
-  sun.castShadow = true;
+  sun.castShadow = false;
   sun.shadow.mapSize.set(1024, 1024);
   sun.shadow.camera.left = -30; sun.shadow.camera.right = 30;
   sun.shadow.camera.top = 30; sun.shadow.camera.bottom = -30;
@@ -72,7 +72,7 @@
 
   const road = new THREE.Mesh(new THREE.PlaneGeometry(15, 180), asphalt);
   road.rotation.x = -Math.PI / 2;
-  road.receiveShadow = true;
+  road.receiveShadow = false;
   road.position.set(0, 0, -50);
   scene.add(road);
   for (const x of [-7.2, 7.2]) {
@@ -83,7 +83,7 @@
       const h = 4 + ((i * 7) % 9);
       const b = new THREE.Mesh(new THREE.BoxGeometry(4, h, 9), tower);
       b.position.set(x + (x > 0 ? 4 : -4), h / 2, 12 - i * 16);
-      b.castShadow = true; b.receiveShadow = true;
+      b.castShadow = false; b.receiveShadow = false;
       scene.add(b);
       const w = new THREE.Mesh(new THREE.BoxGeometry(0.12, 1.6, 0.5), i % 2 ? neonPink : neonCyan);
       w.position.set(x + (x > 0 ? 1.9 : -1.9), 2.2, 12 - i * 16);

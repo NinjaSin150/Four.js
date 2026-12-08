@@ -1,0 +1,27 @@
+name: Screenshots
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  shots:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm install
+      - run: npx playwright install --with-deps chromium
+      - run: npm run build
+      - run: npm run shots
+      - run: |
+          git config user.name "fourjs-bot"
+          git config user.email "bot@fourjs.dev"
+          git add examples/screenshots
+          git diff --cached --quiet || git commit -m "chore: regenerate example screenshots"
+          git push

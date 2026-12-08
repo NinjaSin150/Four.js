@@ -88,7 +88,7 @@ const rows = [
   { metric: 'Draw calls / frame', four: summary.four.drawCallsMedian, three: summary.three.drawCallsMedian, winner: summary.four.drawCallsMedian < summary.three.drawCallsMedian ? 'four' : summary.four.drawCallsMedian > summary.three.drawCallsMedian ? 'three' : 'tie' },
   { metric: 'Triangles / frame', four: summary.four.trianglesMedian, three: summary.three.trianglesMedian, winner: summary.four.trianglesMedian < summary.three.trianglesMedian ? 'four' : summary.four.trianglesMedian > summary.three.trianglesMedian ? 'three' : 'tie' },
   { metric: 'Time to ready (ms)', four: summary.four.loadMsMedian, three: summary.three.loadMsMedian, winner: summary.four.loadMsMedian < summary.three.loadMsMedian ? 'four' : summary.four.loadMsMedian > summary.three.loadMsMedian ? 'three' : 'tie' },
-  { metric: 'Engine bundle (kB)', four: fourKb, three: threeKb, winner: fourKb < threeKb ? 'four' : fourKb > threeKb ? 'three' : 'tie' },
+  { metric: 'Engine bundle (kB)', four: fourKb, three: threeKb, winner: fourKb == null || threeKb == null ? 'unavailable' : fourKb < threeKb ? 'four' : fourKb > threeKb ? 'three' : 'tie' },
   { metric: 'Console errors', four: summary.four.errors.length, three: summary.three.errors.length, winner: summary.four.errors.length < summary.three.errors.length ? 'four' : summary.four.errors.length > summary.three.errors.length ? 'three' : 'tie' },
 ];
 mkdirSync(join(ROOT, 'docs'), { recursive: true });

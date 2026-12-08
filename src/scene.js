@@ -1,8 +1,23 @@
 // Four.js — scene graph. Flat entity store with parent links, dirty-propagated
 // world matrices, and disposal hooks that actually free GPU resources.
+// Plus collections (named entity groups with shared visibility) and, via
+// constraints.js, constraints / keyframe tracks / drivers applied inside
+// evaluate(). Clean-room, Blender-inspired concepts only.
+//
+// evaluate(time?) order: keyframe tracks (at `time`, or scene.time when
+// omitted) -> drivers -> hierarchy world matrices -> constraints.
+// Passing a finite time is deterministic and sets scene.time; calling
+// evaluate() with no argument re-applies the current scene.time, so a
+// renderer loop that calls evaluate() bare never drifts the animation.
 
 import { m4, M4, quatNorm, vec3, num, colorToRGB } from './math.js';
 import { material } from './materials.js';
+import {
+  normalizeConstraint, applyConstraints, restoreConstraintBase,
+  KeyframeTrack, Driver, applyKeyframeTracks, applyDrivers, resolveEntity,
+} from './constraints.js';
+
+export { KeyframeTrack, Driver } from './constraints.js';
 
 let NEXT_ID = 1;
 
@@ -15,6 +30,7 @@ export class Entity {
     this.rotation = quatNorm(props.rotation, [0, 0, 0, 1]);
     this.scale = vec3(props.scale, [1, 1, 1], 0.0001, 1e6);
     this.visible = props.visible !== false;
+    this.collection = props.collection ? String(props.collection) : null;
     this.mesh = props.mesh || null;       // { geo, material }
     this.light = props.light ? normalizeLight(props.light) : null;
     this.physics = props.physics || null;
@@ -38,6 +54,33 @@ export class Entity {
   get rotation() { return this._rotation; }
   set scale(v) { this._scale = vec3(v, [1, 1, 1], 0.0001, 1e6); this._dirty = true; }
   get scale() { return this._scale; }
+  /** Documented convenience: queue/delegate a constraint spec. */
+  addConstraint(spec) {
+    if (this._scene) return this._scene.addConstraint(this, spec);
+    (this._pendingConstraints ||= []).push(spec); return spec;
+  }
+  /** crate.keyframe('position', [x,y,z], time) or keyframe(path, value, time). */
+  keyframe(path, value, time = 0) {
+    const keys = Array.isArray(value)
+      ? value.map((v, i) => [time, v, `${path}.${'xyz'[i]}`])
+      : [[time, value, path]];
+    for (const [t, v, target] of keys) {
+      const track = { entity: this, target, keys: [[t, v]] };
+      // merge into an existing pending/scene track for same target when possible
+      const pool = this._scene ? this._scene.keyframeTracks : (this._pendingTracks ||= []);
+      const existing = pool?.find?.((tr) => tr.entity === this && tr.target === target);
+      if (existing && Array.isArray(existing.keys)) { existing.keys.push([t, v]); existing.keys.sort((a,b)=>a[0]-b[0]); }
+      else if (this._scene) this._scene.addKeyframeTrack(track);
+      else pool.push(track);
+    }
+    return this;
+  }
+  addDriver(path, opts = {}) {
+    const driver = { entity: this, path, target: this, ...opts };
+    if (opts && opts.target && opts.path) { driver.source = { entity: opts.target, path: opts.path }; driver.path = path; }
+    if (this._scene) return this._scene.addDriver(driver);
+    (this._pendingDrivers ||= []).push(driver); return driver;
+  }
   dispose() {
     for (const fn of this.onDispose) { try { fn(); } catch (e) { console.warn('Four.js dispose hook failed:', e?.message); } }
     this.onDispose.length = 0;
@@ -58,10 +101,91 @@ function normalizeLight(l) {
   };
 }
 
+/**
+ * A named group of entities (Blender-style collection, clean-room).
+ * Membership is single: an entity belongs to at most one collection,
+ * named by entity.collection. setVisible propagates to every member
+ * (overwriting individual visibility). Deleting a collection never
+ * deletes its members.
+ */
+export class Collection {
+  constructor(scene, name) {
+    this.scene = scene;
+    this.name = name;
+    this.visible = true;
+    this._members = new Set(); // entity ids
+  }
+  get size() { return this._members.size; }
+  get memberIds() { return [...this._members]; }
+  /** Member entities currently in the scene, in insertion order. */
+  entities() {
+    const out = [];
+    for (const id of this._members) {
+      const e = this.scene.entities.get(id);
+      if (e) out.push(e);
+    }
+    return out;
+  }
+  has(entityOrId) {
+    const e = resolveEntity(this.scene, entityOrId);
+    return !!e && this._members.has(e.id);
+  }
+  /**
+   * Add an entity (object, id, or name). An Entity not yet in the scene
+   * is added to the scene first. Moves the entity out of any previous
+   * collection. Returns the entity, or null when it cannot be resolved.
+   */
+  add(entityOrId) {
+    let e = resolveEntity(this.scene, entityOrId);
+    if (!e && entityOrId && typeof entityOrId === 'object' && entityOrId.id != null) {
+      e = this.scene.add(entityOrId);
+    }
+    if (!e) {
+      console.warn(`Four.js: collection "${this.name}" cannot add unknown entity.`);
+      return null;
+    }
+    if (e.collection && e.collection !== this.name) {
+      this.scene.collections.get(e.collection)?._members.delete(e.id);
+    }
+    this._members.add(e.id);
+    e.collection = this.name;
+    if (!this.visible) e.visible = false;
+    return e;
+  }
+  /** Remove membership only — the entity stays in the scene. */
+  remove(entityOrId) {
+    const e = resolveEntity(this.scene, entityOrId);
+    const id = e ? e.id : entityOrId;
+    if (!this._members.delete(id)) return false;
+    if (e && e.collection === this.name) e.collection = null;
+    return true;
+  }
+  clear() {
+    for (const e of this.entities()) if (e.collection === this.name) e.collection = null;
+    this._members.clear();
+    return this;
+  }
+  /** Show/hide every member. Returns this for chaining. */
+  setVisible(v) {
+    this.visible = !!v;
+    for (const e of this.entities()) e.visible = this.visible;
+    return this;
+  }
+  show() { return this.setVisible(true); }
+  hide() { return this.setVisible(false); }
+  toggleVisible() { return this.setVisible(!this.visible); }
+  rename(newName) { return this.scene.renameCollection(this.name, newName); }
+}
+
 export class Scene {
   constructor() {
     this.entities = new Map();
     this.roots = [];
+    this.collections = new Map(); // name -> Collection
+    this.constraints = [];
+    this.keyframeTracks = [];
+    this.drivers = [];
+    this.time = 0;
     this.sky = { top: [0.18, 0.28, 0.42], bottom: [0.72, 0.78, 0.82], sun: [1, 0.96, 0.88], sunIntensity: 2.2, stars: 0 };
     this.fog = { density: 0.006, color: [0.65, 0.72, 0.78], height: 0.15 };
     this.nameCounters = {};
@@ -75,16 +199,36 @@ export class Scene {
     return `${base}.${String(n).padStart(3, '0')}`;
   }
   add(props) {
-    if (props instanceof Entity) {
-      this.entities.set(props.id, props);
-      this.roots.push(props.id);
-      this._kids = null;
-      return props;
+    // Standalone Collection (new Collection('Props') from index.js): adopt it.
+    if (props && props.isCollection && Array.isArray(props._pendingMembers)) {
+      const col = this.createCollection(props.name);
+      for (const m of props._pendingMembers) col.add(m);
+      if (props.visible === false) col.setVisible(false);
+      props._adopted = col;
+      return col;
     }
-    const e = new Entity(props);
-    this.entities.set(e.id, e);
-    this.roots.push(e.id);
+    let e;
+    if (props instanceof Entity) {
+      e = props;
+      if (!this.entities.has(e.id)) this.roots.push(e.id);
+      this.entities.set(e.id, e);
+    } else {
+      e = new Entity(props);
+      this.entities.set(e.id, e);
+      this.roots.push(e.id);
+    }
     this._kids = null;
+    // props.collection / entity.collection names a collection (created
+    // on demand); membership is registered without touching visibility
+    // unless that collection is currently hidden.
+    if (e.collection) this.createCollection(e.collection).add(e);
+    e._scene = this;
+    for (const spec of e._pendingConstraints || []) this.addConstraint(e, spec);
+    e._pendingConstraints = [];
+    for (const track of e._pendingTracks || []) this.addKeyframeTrack(track);
+    e._pendingTracks = [];
+    for (const driver of e._pendingDrivers || []) this.addDriver(driver);
+    e._pendingDrivers = [];
     return e;
   }
   remove(idOrEntity) {
@@ -95,6 +239,13 @@ export class Scene {
     for (const c of this.entities.values()) {
       if (c.parent === id) c.parent = null;
     }
+    if (e.collection) this.collections.get(e.collection)?._members.delete(id);
+    // Constraints/tracks/drivers owned by the entity go with it.
+    // Constraints on OTHER entities targeting this one stay and report
+    // a missing target (warn once) on the next evaluate().
+    this.constraints = this.constraints.filter((c) => c.entityId !== id);
+    this.keyframeTracks = this.keyframeTracks.filter((t) => t.entity?.id !== id);
+    this.drivers = this.drivers.filter((d) => d.entity?.id !== id);
     e.dispose();
     this.entities.delete(id);
     this.roots = this.roots.filter((r) => r !== id);
@@ -105,7 +256,184 @@ export class Scene {
     for (const e of this.entities.values()) e.dispose();
     this.entities.clear();
     this.roots.length = 0;
+    this.collections.clear();
+    this.constraints.length = 0;
+    this.keyframeTracks.length = 0;
+    this.drivers.length = 0;
     this._kids = null;
+  }
+
+  // ---------- collections ----------
+  /** Create (or return the existing) collection with this name. */
+  createCollection(name) {
+    const key = String(name || 'Collection');
+    let col = this.collections.get(key);
+    if (!col) {
+      col = new Collection(this, key);
+      this.collections.set(key, col);
+    }
+    return col;
+  }
+  getCollection(name) { return this.collections.get(String(name)) || null; }
+  /** Entities in a collection (by name or Collection); [] when unknown. */
+  findInCollection(nameOrCollection) {
+    const col = nameOrCollection instanceof Collection
+      ? nameOrCollection : this.getCollection(nameOrCollection);
+    return col ? col.entities() : [];
+  }
+  renameCollection(oldName, newName) {
+    const col = this.getCollection(oldName);
+    const key = String(newName || '');
+    if (!col || !key || key === col.name) return false;
+    if (this.collections.has(key)) {
+      console.warn(`Four.js: collection "${key}" already exists — rename skipped.`);
+      return false;
+    }
+    this.collections.delete(col.name);
+    col.name = key;
+    this.collections.set(key, col);
+    for (const e of col.entities()) e.collection = key;
+    return true;
+  }
+  /** Delete a collection; its members survive, ungrouped. */
+  deleteCollection(nameOrCollection) {
+    const col = nameOrCollection instanceof Collection
+      ? nameOrCollection : this.getCollection(nameOrCollection);
+    if (!col) return false;
+    col.clear();
+    this.collections.delete(col.name);
+    return true;
+  }
+
+  // ---------- constraints / keyframes / drivers ----------
+  /**
+   * Attach a constraint: addConstraint(entity, { type, target,
+   * influence, axes, min, max, axis, up, offset, enabled }).
+   * Types: copyLocation, copyRotation, copyScale, limitLocation,
+   * limitRotation (min/max in Euler degrees), dampedTrack, lookAt.
+   * Target: entity | id | name | [x,y,z] point (location/aim types).
+   * Returns the stored constraint record, or null on a bad spec.
+   */
+  addConstraint(entityOrId, spec = {}) {
+    const entity = resolveEntity(this, entityOrId) ||
+      (entityOrId && typeof entityOrId === 'object' ? entityOrId : null);
+    if (!entity) {
+      console.warn('Four.js: addConstraint needs an entity in the scene.');
+      return null;
+    }
+    const c = normalizeConstraint(entity, spec);
+    if (!c) return null;
+    this.constraints.push(c);
+    return c;
+  }
+  constraintsFor(entityOrId) {
+    const e = resolveEntity(this, entityOrId);
+    const id = e ? e.id : entityOrId;
+    return this.constraints.filter((c) => c.entityId === id);
+  }
+  /**
+   * Remove one constraint (record or id), or all constraints on an
+   * entity when passed an entity. Restores the base pose when the
+   * entity's last constraint goes away. Returns the count removed.
+   */
+  removeConstraint(ref) {
+    let removed = [];
+    if (ref && typeof ref === 'object' && 'type' in ref && 'entityId' in ref) {
+      removed = this.constraints.filter((c) => c === ref);
+    } else if (typeof ref === 'number' && this.constraints.some((c) => c.id === ref)) {
+      removed = this.constraints.filter((c) => c.id === ref);
+    } else {
+      removed = this.constraintsFor(ref);
+    }
+    if (!removed.length) return 0;
+    const gone = new Set(removed);
+    this.constraints = this.constraints.filter((c) => !gone.has(c));
+    for (const c of removed) {
+      if (!this.constraints.some((x) => x.entityId === c.entityId)) {
+        const e = this.entities.get(c.entityId);
+        if (e) restoreConstraintBase(e);
+      }
+    }
+    return removed.length;
+  }
+  clearConstraints(entityOrId) {
+    if (entityOrId == null) {
+      const owners = [...new Set(this.constraints.map((c) => c.entityId))];
+      const n = this.constraints.length;
+      this.constraints.length = 0;
+      for (const id of owners) {
+        const e = this.entities.get(id);
+        if (e) restoreConstraintBase(e);
+      }
+      return n;
+    }
+    return this.removeConstraint(entityOrId);
+  }
+  /**
+   * addKeyframeTrack(track) or addKeyframeTrack(entity, optsOrTrack).
+   * Opts: { target/path: 'position.y', keys: [[t, v], ...],
+   * interpolation: 'linear'|'smooth'|'step' }.
+   */
+  addKeyframeTrack(entityOrTrack, maybeOpts) {
+    let track;
+    if (entityOrTrack instanceof KeyframeTrack) {
+      track = entityOrTrack;
+      if (maybeOpts && typeof maybeOpts === 'object') {
+        track.entity = resolveEntity(this, maybeOpts) || maybeOpts;
+      }
+    } else if (maybeOpts instanceof KeyframeTrack) {
+      track = maybeOpts;
+      track.entity = resolveEntity(this, entityOrTrack) || entityOrTrack;
+    } else if (maybeOpts && typeof maybeOpts === 'object') {
+      track = new KeyframeTrack({
+        ...maybeOpts,
+        entity: resolveEntity(this, entityOrTrack) || entityOrTrack,
+      });
+    } else {
+      // Bare opts object: addKeyframeTrack({ entity, target, keys }).
+      track = new KeyframeTrack(entityOrTrack || {});
+      if (track.entity) track.entity = resolveEntity(this, track.entity) || track.entity;
+    }
+    this.keyframeTracks.push(track);
+    return track;
+  }
+  removeKeyframeTrack(track) {
+    const before = this.keyframeTracks.length;
+    this.keyframeTracks = this.keyframeTracks.filter((t) => t !== track);
+    return this.keyframeTracks.length !== before;
+  }
+  /**
+   * addDriver(driver) or addDriver(entity, opts). Opts: { source,
+   * sourcePath, path/targetPath, expression | scale + offset }.
+   * Source: () => number, or { entity, path }.
+   */
+  addDriver(entityOrDriver, maybeOpts) {
+    let driver;
+    if (entityOrDriver instanceof Driver) driver = entityOrDriver;
+    else if (maybeOpts instanceof Driver) {
+      driver = maybeOpts;
+      driver.entity = resolveEntity(this, entityOrDriver) || entityOrDriver;
+      driver.target = driver.entity;
+    } else if (maybeOpts && typeof maybeOpts === 'object') {
+      driver = new Driver({
+        ...maybeOpts,
+        entity: resolveEntity(this, entityOrDriver) || entityOrDriver,
+      });
+    } else {
+      // Bare opts object: addDriver({ source, target, path, ... }).
+      driver = new Driver(entityOrDriver || {});
+      if (driver.entity) {
+        driver.entity = resolveEntity(this, driver.entity) || driver.entity;
+        driver.target = driver.entity;
+      }
+    }
+    this.drivers.push(driver);
+    return driver;
+  }
+  removeDriver(driver) {
+    const before = this.drivers.length;
+    this.drivers = this.drivers.filter((d) => d !== driver);
+    return this.drivers.length !== before;
   }
   find(name) {
     for (const e of this.entities.values()) if (e.name === name) return e;
@@ -117,12 +445,33 @@ export class Scene {
     return out;
   }
   touch(e) { e._dirty = true; }
-  evaluate() {
+  /**
+   * Advance keyframes/drivers, recompute world matrices, then apply
+   * constraints (after parent world matrices exist, so constraints can
+   * work in world space). `time` in seconds; finite time is
+   * deterministic and stored on scene.time. Omitting it re-applies the
+   * current scene.time (default 0) — bare renderer-loop calls are safe.
+   */
+  evaluate(time) {
+    if (Number.isFinite(time)) this.time = time;
+    if (this.keyframeTracks.length) applyKeyframeTracks(this, this.time);
+    if (this.drivers.length) applyDrivers(this);
+    this._evaluateHierarchy();
+    if (this.constraints.length) {
+      applyConstraints(this, (entity) => this._recomputeSubtree(entity));
+    }
+    return this;
+  }
+  _byParent() {
     const byParent = new Map();
     for (const e of this.entities.values()) {
       if (!byParent.has(e.parent)) byParent.set(e.parent, []);
       byParent.get(e.parent).push(e);
     }
+    return byParent;
+  }
+  _evaluateHierarchy() {
+    const byParent = this._byParent();
     const walk = (e, parentWorld, parentDirty) => {
       const dirty = parentDirty || e._dirty;
       if (dirty) {
@@ -138,6 +487,25 @@ export class Scene {
       const e = this.entities.get(id);
       if (e) walk(e, null, false);
     }
+    // Entities whose parent id is not a root-reachable entity (parent
+    // set by hand before adding, or parent removed) still get matrices.
+    for (const e of this.entities.values()) {
+      if (e.parent != null && !this.entities.has(e.parent)) walk(e, null, false);
+    }
+  }
+  /** Force-refresh world matrices for an entity and its descendants. */
+  _recomputeSubtree(entity) {
+    const byParent = this._byParent();
+    const parent = entity.parent != null ? this.entities.get(entity.parent) : null;
+    const walk = (e, parentWorld) => {
+      m4.fromTRS(e.local, e.position, e.rotation, e.scale);
+      if (parentWorld) m4.mul(e.world, parentWorld, e.local);
+      else e.world.set(e.local);
+      e._dirty = false;
+      const kids = byParent.get(e.id);
+      if (kids) for (const c of kids) walk(c, e.world);
+    };
+    walk(entity, parent ? parent.world : null);
   }
   /** World-space AABB from geometry bounds + world matrix. */
   worldAABB(e) {

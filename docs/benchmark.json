@@ -1,5 +1,6 @@
 {
-  "generatedAt": "2026-12-08T02:08:24.229Z",
+  "generatedAt": "2026-12-08T02:44:44.987Z",
+  "mode": "fair",
   "environment": {
     "browser": "Chromium 143.0.7499.4 (headless)",
     "executablePath": "(playwright bundled chromium)",
@@ -11,41 +12,44 @@
       "--ignore-gpu-blocklist"
     ],
     "renderer": "ANGLE/SwiftShader software WebGL2 (requested via launch args; see per-page gpu field for the reported renderer string)",
-    "viewport": "800x450",
+    "viewport": "1600x900",
     "deviceScaleFactor": 1,
     "node": "v24.22.1",
     "platform": "linux/x64",
-    "warmupSeconds": 1,
-    "measuredSeconds": 3,
-    "seed": 1234
+    "warmupSeconds": 2,
+    "measuredSeconds": 5,
+    "seed": 1234,
+    "mode": "fair"
   },
-  "note": "Measured by scripts/benchmark.mjs. Same scene spec both engines; seeded spawns; Four.js medium post stack on, Three.js plain forward + shadows (feature sets differ — Four.js does more work). Software rasterisation exaggerates per-draw/per-pixel cost; absolute FPS is environment-specific.",
+  "note": "Measured by scripts/benchmark.mjs in FAIR mode (--fair). Same scene spec both engines; seeded spawns; Four.js post stack OFF (bloom/SSAO/SSR/volumetric/FXAA/GI off, 1024px shadows on, ACES composite still runs) vs Three.js plain forward + 1024px shadows — matched features, not identical pipelines. Software rasterisation exaggerates per-draw/per-pixel cost; absolute FPS is environment-specific.",
   "methodology": [
     "FPS from in-page requestAnimationFrame deltas over the measured window after warm-up.",
-    "Draw calls/triangles are engine-reported medians over the same window (Four: engine.stats; Three: renderer.info.render), including shadow/post passes as each engine counts them.",
+    "Draw calls/triangles are engine-reported medians over the same window (Four: engine.stats, post passes included; Three: renderer.info.render), including shadow/post passes as each engine counts them.",
     "Payload is exact bytes of files each page loads; Three.js loaded payload = three.module.js + three.core.js (its import). No minified Three.js is vendored, so no minified-vs-minified claim is made.",
-    "Characters scenario runs only if Four.js exposes createFighter/Rig/Fighter at runtime; otherwise it is reported skipped and Three.js is not run alone."
+    "Characters scenario runs only if Four.js exposes createFighter/Rig/Fighter at runtime; otherwise it is reported skipped and Three.js is not run alone.",
+    "Fair mode: Four.js loaded with ?fair=1 (post off, shadows on); Three.js unchanged (already plain forward). Four.js auto-batching/LOD remain on; Three.js uses no manual InstancedMesh.",
+    "Measured window 5s per page after 2s warm-up (--seconds/--warmup). Results with lowSample=true (<30 frames) have unreliable medians — rerun with a longer --seconds."
   ],
   "payload": {
     "four": {
       "loadedFiles": [
         {
           "file": "dist/four.js",
-          "bytes": 428014,
-          "gzipBytes": 108090
+          "bytes": 697878,
+          "gzipBytes": 176620
         }
       ],
-      "loadedBytes": 428014,
-      "loadedGzipBytes": 108090,
+      "loadedBytes": 697878,
+      "loadedGzipBytes": 176620,
       "minified": {
         "file": "dist/four.min.js",
-        "bytes": 258594,
-        "gzipBytes": 85672
+        "bytes": 411765,
+        "gzipBytes": 137524
       },
       "globalMinified": {
         "file": "dist/four.global.min.js",
-        "bytes": 259045,
-        "gzipBytes": 86032
+        "bytes": 412253,
+        "gzipBytes": 137929
       }
     },
     "three": {
@@ -70,8 +74,8 @@
   "scenarios": {
     "game": {
       "four": {
-        "url": "http://127.0.0.1:43051/examples/game-four.html?bench=1&scenario=game&seed=1234",
-        "loadMs": 603,
+        "url": "http://127.0.0.1:33575/examples/game-four.html?bench=1&scenario=game&seed=1234&fair=1",
+        "loadMs": 663,
         "engine": "four",
         "scenario": "game",
         "skipped": false,
@@ -93,43 +97,53 @@
             ],
             "fov": 62
           },
-          "note": "Four.js medium preset post stack (bloom/volumetric/FXAA/GI/shadows) on; auto-batching + LOD on."
+          "note": "Four.js FAIR mode: post stack off (bloom/SSAO/SSR/volumetric/FXAA/GI off, 1024px shadows on) to match Three.js plain forward; ACES composite still runs; auto-batching + LOD on."
         },
         "canvas": {
-          "width": 800,
-          "height": 450,
+          "width": 1600,
+          "height": 900,
           "devicePixelRatio": 1,
           "resolutionScale": 1,
-          "quality": "medium"
+          "quality": "medium",
+          "mode": "fair",
+          "post": {
+            "bloom": false,
+            "ssao": false,
+            "ssr": false,
+            "volumetric": false,
+            "fxaa": false,
+            "gi": false,
+            "shadows": true
+          }
         },
         "gpu": "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)",
-        "frames": 5,
+        "frames": 4,
         "lowSample": true,
-        "sampleWarning": "Only 5 frames in the measured window — FPS/draw-call medians are unreliable; rerun on a quiet machine or with --seconds larger.",
-        "measuredMs": 3083,
-        "fpsAvg": 1.6,
-        "fpsMedian": 1.6,
-        "frameMsMedian": 616.7,
-        "frameMsP95": 1199.9,
-        "fps1PercentLow": 0.8,
+        "sampleWarning": "Only 4 frames in the measured window — FPS/draw-call medians are unreliable; rerun on a quiet machine or with --seconds larger.",
+        "measuredMs": 5367,
+        "fpsAvg": 0.7,
+        "fpsMedian": 0.8,
+        "frameMsMedian": 1216.7,
+        "frameMsP95": 2883.2,
+        "fps1PercentLow": 0.3,
         "drawCalls": {
-          "median": 19,
-          "mean": 19,
-          "min": 19,
-          "max": 19
+          "median": 20,
+          "mean": 20,
+          "min": 20,
+          "max": 20
         },
         "triangles": {
-          "median": 2530,
-          "mean": 2530,
-          "min": 2530,
-          "max": 2530
+          "median": 2554,
+          "mean": 2554,
+          "min": 2554,
+          "max": 2554
         },
         "heapMB": 9.5,
         "errors": []
       },
       "three": {
-        "url": "http://127.0.0.1:43051/examples/game-three.html?bench=1&scenario=game&seed=1234",
-        "loadMs": 294,
+        "url": "http://127.0.0.1:33575/examples/game-three.html?bench=1&scenario=game&seed=1234&fair=1",
+        "loadMs": 303,
         "engine": "three",
         "scenario": "game",
         "skipped": false,
@@ -151,24 +165,34 @@
             ],
             "fov": 62
           },
-          "note": "Three.js plain forward rendering, ACES, 1024px PCF-soft shadows, no post-processing, no manual InstancedMesh."
+          "note": "Three.js FAIR mode: plain forward rendering, ACES, 1024px PCF-soft shadows, no post-processing, no manual InstancedMesh (unchanged — Four.js post stack is what turns off)."
         },
         "canvas": {
-          "width": 800,
-          "height": 450,
+          "width": 1600,
+          "height": 900,
           "devicePixelRatio": 1,
-          "pixelRatio": 1
+          "pixelRatio": 1,
+          "mode": "fair",
+          "post": {
+            "bloom": false,
+            "ssao": false,
+            "ssr": false,
+            "volumetric": false,
+            "fxaa": false,
+            "gi": false,
+            "shadows": true
+          }
         },
         "gpu": "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)",
-        "frames": 20,
+        "frames": 10,
         "lowSample": true,
-        "sampleWarning": "Only 20 frames in the measured window — FPS/draw-call medians are unreliable; rerun on a quiet machine or with --seconds larger.",
-        "measuredMs": 3100,
-        "fpsAvg": 6.5,
-        "fpsMedian": 5.5,
-        "frameMsMedian": 183.3,
-        "frameMsP95": 200,
-        "fps1PercentLow": 5,
+        "sampleWarning": "Only 10 frames in the measured window — FPS/draw-call medians are unreliable; rerun on a quiet machine or with --seconds larger.",
+        "measuredMs": 5383,
+        "fpsAvg": 1.9,
+        "fpsMedian": 1.8,
+        "frameMsMedian": 550,
+        "frameMsP95": 1016.6,
+        "fps1PercentLow": 1,
         "drawCalls": {
           "median": 93,
           "mean": 93,
@@ -187,8 +211,8 @@
     },
     "characters": {
       "four": {
-        "url": "http://127.0.0.1:43051/examples/game-four.html?bench=1&scenario=characters&seed=1234",
-        "loadMs": 1703,
+        "url": "http://127.0.0.1:33575/examples/game-four.html?bench=1&scenario=characters&seed=1234&fair=1",
+        "loadMs": 887,
         "engine": "four",
         "scenario": "characters",
         "skipped": false,
@@ -210,30 +234,40 @@
             ],
             "fov": 62
           },
-          "note": "Four.js fighter part/triangle count depends on the v2 API; compare reported triangles/draw calls against the Three.js grouped-mesh side (100 chars x 10 boxes)."
+          "note": "Four.js FAIR mode: post stack off (bloom/SSAO/SSR/volumetric/FXAA/GI off, shadows on), ACES composite still runs. Fighter part/triangle count depends on the v2 API; compare reported triangles/draw calls against the Three.js grouped-mesh side (100 chars x 10 boxes)."
         },
         "canvas": {
-          "width": 800,
-          "height": 450,
+          "width": 1600,
+          "height": 900,
           "devicePixelRatio": 1,
           "resolutionScale": 1,
-          "quality": "medium"
+          "quality": "medium",
+          "mode": "fair",
+          "post": {
+            "bloom": false,
+            "ssao": false,
+            "ssr": false,
+            "volumetric": false,
+            "fxaa": false,
+            "gi": false,
+            "shadows": true
+          }
         },
         "gpu": "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)",
         "frames": 7,
         "lowSample": true,
         "sampleWarning": "Only 7 frames in the measured window — FPS/draw-call medians are unreliable; rerun on a quiet machine or with --seconds larger.",
-        "measuredMs": 3783,
-        "fpsAvg": 1.9,
-        "fpsMedian": 2.7,
-        "frameMsMedian": 366.7,
-        "frameMsP95": 1016.5,
-        "fps1PercentLow": 1,
+        "measuredMs": 7883,
+        "fpsAvg": 0.9,
+        "fpsMedian": 2.6,
+        "frameMsMedian": 383.3,
+        "frameMsP95": 3099.9,
+        "fps1PercentLow": 0.3,
         "drawCalls": {
-          "median": 403,
-          "mean": 403,
-          "min": 403,
-          "max": 403
+          "median": 404,
+          "mean": 404,
+          "min": 404,
+          "max": 404
         },
         "triangles": {
           "median": 192002,
@@ -241,12 +275,12 @@
           "min": 192002,
           "max": 192002
         },
-        "heapMB": 33.5,
+        "heapMB": 48.1,
         "errors": []
       },
       "three": {
-        "url": "http://127.0.0.1:43051/examples/game-three.html?bench=1&scenario=characters&seed=1234",
-        "loadMs": 298,
+        "url": "http://127.0.0.1:33575/examples/game-three.html?bench=1&scenario=characters&seed=1234&fair=1",
+        "loadMs": 366,
         "engine": "three",
         "scenario": "characters",
         "skipped": false,
@@ -273,21 +307,31 @@
           "note": "Three.js grouped rigid-bone characters (not SkinnedMesh, no InstancedMesh). Technique-vs-technique if Four.js fighter is skinned/instanced."
         },
         "canvas": {
-          "width": 800,
-          "height": 450,
+          "width": 1600,
+          "height": 900,
           "devicePixelRatio": 1,
-          "pixelRatio": 1
+          "pixelRatio": 1,
+          "mode": "fair",
+          "post": {
+            "bloom": false,
+            "ssao": false,
+            "ssr": false,
+            "volumetric": false,
+            "fxaa": false,
+            "gi": false,
+            "shadows": true
+          }
         },
         "gpu": "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)",
-        "frames": 16,
+        "frames": 11,
         "lowSample": true,
-        "sampleWarning": "Only 16 frames in the measured window — FPS/draw-call medians are unreliable; rerun on a quiet machine or with --seconds larger.",
-        "measuredMs": 3100,
-        "fpsAvg": 5.2,
-        "fpsMedian": 5,
-        "frameMsMedian": 200,
-        "frameMsP95": 266.7,
-        "fps1PercentLow": 3.7,
+        "sampleWarning": "Only 11 frames in the measured window — FPS/draw-call medians are unreliable; rerun on a quiet machine or with --seconds larger.",
+        "measuredMs": 5400,
+        "fpsAvg": 2,
+        "fpsMedian": 2,
+        "frameMsMedian": 499.9,
+        "frameMsP95": 516.7,
+        "fps1PercentLow": 1.9,
         "drawCalls": {
           "median": 2001,
           "mean": 2001,
@@ -300,7 +344,7 @@
           "min": 24002,
           "max": 24002
         },
-        "heapMB": 12.8,
+        "heapMB": 12.1,
         "errors": []
       }
     }
@@ -308,38 +352,38 @@
   "rows": [
     {
       "metric": "Primary — general creative scene: average FPS (rAF deltas)",
-      "four": 1.6,
-      "three": 6.5,
+      "four": 0.7,
+      "three": 1.9,
       "winner": "three"
     },
     {
       "metric": "Primary — general creative scene: median FPS",
-      "four": 1.6,
-      "three": 5.5,
+      "four": 0.8,
+      "three": 1.8,
       "winner": "three"
     },
     {
       "metric": "Primary — general creative scene: 1% low FPS",
-      "four": 0.8,
-      "three": 5,
+      "four": 0.3,
+      "three": 1,
       "winner": "three"
     },
     {
       "metric": "Primary — general creative scene: draw calls / frame (median, engine-reported)",
-      "four": 19,
+      "four": 20,
       "three": 93,
       "winner": "four"
     },
     {
       "metric": "Primary — general creative scene: triangles / frame (median, engine-reported)",
-      "four": 2530,
+      "four": 2554,
       "three": 2602,
       "winner": "four"
     },
     {
       "metric": "Primary — general creative scene: navigation to ready (ms)",
-      "four": 603,
-      "three": 294,
+      "four": 663,
+      "three": 303,
       "winner": "three"
     },
     {
@@ -350,25 +394,25 @@
     },
     {
       "metric": "Secondary flagship — 100 rigged characters: average FPS (rAF deltas)",
-      "four": 1.9,
-      "three": 5.2,
+      "four": 0.9,
+      "three": 2,
       "winner": "three"
     },
     {
       "metric": "Secondary flagship — 100 rigged characters: median FPS",
-      "four": 2.7,
-      "three": 5,
-      "winner": "three"
+      "four": 2.6,
+      "three": 2,
+      "winner": "four"
     },
     {
       "metric": "Secondary flagship — 100 rigged characters: 1% low FPS",
-      "four": 1,
-      "three": 3.7,
+      "four": 0.3,
+      "three": 1.9,
       "winner": "three"
     },
     {
       "metric": "Secondary flagship — 100 rigged characters: draw calls / frame (median, engine-reported)",
-      "four": 403,
+      "four": 404,
       "three": 2001,
       "winner": "four"
     },
@@ -380,8 +424,8 @@
     },
     {
       "metric": "Secondary flagship — 100 rigged characters: navigation to ready (ms)",
-      "four": 1703,
-      "three": 298,
+      "four": 887,
+      "three": 366,
       "winner": "three"
     },
     {
@@ -392,13 +436,13 @@
     },
     {
       "metric": "Engine payload actually loaded (bytes)",
-      "four": 428014,
+      "four": 697878,
       "three": 2133699,
       "winner": "four"
     },
     {
       "metric": "Engine payload actually loaded, gzip (bytes)",
-      "four": 108090,
+      "four": 176620,
       "three": 420158,
       "winner": "four"
     }

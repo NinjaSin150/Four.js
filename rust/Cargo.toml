@@ -1,0 +1,24 @@
+[package]
+name = "four-core"
+version = "2.0.0"
+edition = "2021"
+license = "MIT"
+description = "Four.js batched math/physics kernels compiled to WebAssembly (raw wasm32, hand-written JS glue, no wasm-bindgen)."
+
+# cdylib for the .wasm artifact; rlib so `cargo test` can exercise the
+# same kernel code natively.
+[lib]
+name = "four_core"
+crate-type = ["cdylib", "rlib"]
+
+# Zero dependencies on purpose: the JS boundary is raw pointers into exported
+# linear memory (see src/wasm.js), so wasm-bindgen/wasm-pack would only add
+# tooling and generated glue we do not need for typed-array batch kernels.
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

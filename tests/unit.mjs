@@ -700,5 +700,543 @@ function ccSettle(cc, world, maxSteps = 300) {
   }
 }
 
-console.log(`\n${pass}/${pass + fail} unit checks passed`);
+// ================= creative APIs (v2.1) =================
+// Modifiers / procedural scatter / principled material / collections /
+// constraints / keyframes / drivers / setQuality / setPost. Every section
+// feature-detects against the built bundle: absent API -> SKIP (dist may
+// predate the feature), present API -> real behavioural assertions. Like
+// the v2 contract above, adapters accept the plausible shapes (namespace
+// vs flat exports, descriptor factories vs plain {type,...} specs,
+// entity vs scene methods) while the checks assert outcomes, not shapes.
+{
+  const geoOf = (g) => g?.mesh?.geo || g?.geo || g?.geometry || g;
+  const geoStats = (raw) => {
+    const g = geoOf(raw);
+    const pos = g?.positions || g?.position;
+    const idx = g?.indices || g?.index;
+    if (!pos || !idx || pos.length < 9 || idx.length < 3) return null;
+    const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
+    let finite = true;
+    for (let i = 0; i + 2 < pos.length; i += 3) {
+      for (let k = 0; k < 3; k++) {
+        const v = pos[i + k];
+        if (!Number.isFinite(v)) finite = false;
+        if (v < min[k]) min[k] = v;
+        if (v > max[k]) max[k] = v;
+      }
+    }
+    const normals = g.normals;
+    return {
+      g, finite, min, max,
+      verts: pos.length / 3, tris: idx.length / 3, indexCount: idx.length,
+      normalsFinite: !normals || Array.from(normals).every(Number.isFinite),
+      indicesInRange: Array.from(idx).every((i) => Number.isInteger(i) && i >= 0 && i < pos.length / 3),
+    };
+  };
+  const geoOk = (s) => !!s && s.finite && s.normalsFinite && s.indicesInRange;
+
+  // --- modifiers: subdivision / mirror / array / solidify / unknown type ---
+  const Mods = FOUR.Modifiers || FOUR.modifiers || geo.modifiers || FOUR.Modifier || null;
+  const applyModifiers = FOUR.applyModifiers || Mods?.applyModifiers || Mods?.apply || geo.applyModifiers || null;
+  const ModifierStack = FOUR.ModifierStack || Mods?.ModifierStack || Mods?.Stack || null;
+  const modFn = (type) => Mods?.[type] || FOUR[type] || null;
+  const hasModifiers = typeof applyModifiers === 'function' || typeof ModifierStack === 'function' ||
+    ['subdivision', 'mirror', 'array', 'solidify'].some((t) => typeof modFn(t) === 'function');
+
+  // Apply one modifier to a fresh base geometry through whichever entry
+  // point the bundle exposes; returns geometry stats or null.
+  function applyOneModifier(base, type, opts) {
+    const attempts = [];
+    if (typeof applyModifiers === 'function') {
+      attempts.push(() => applyModifiers(base(), [{ type, ...opts }]));
+      const f = modFn(type);
+      if (typeof f === 'function') attempts.push(() => applyModifiers(base(), [f({ ...opts })]));
+    }
+    if (typeof ModifierStack === 'function') {
+      attempts.push(() => {
+        const s = createScene();
+        const e = s.add({ mesh: { geo: base(), material: material() } });
+        const stack = new ModifierStack(e);
+        const f = modFn(type);
+        let desc = { type, ...opts };
+        if (typeof f === 'function') { try { desc = f({ ...opts }) || desc; } catch { /* plain spec */ } }
+        if (typeof stack.add === 'function') stack.add(desc);
+        else if (Array.isArray(stack.modifiers)) stack.modifiers.push(desc);
+        if (typeof stack.apply === 'function') stack.apply();
+        else if (typeof stack.evaluate === 'function') stack.evaluate();
+        return e.mesh?.geo || e.geo || e.geometry;
+      });
+    }
+    const direct = modFn(type);
+    if (typeof direct === 'function') attempts.push(() => direct(base(), { ...opts }));
+    for (const fn of attempts) {
+      try {
+        const stats = geoStats(fn());
+        if (geoOk(stats)) return stats;
+      } catch { /* next shape */ }
+    }
+    return null;
+  }
+
+  if (!hasModifiers) {
+    for (const n of ['modifier subdivision grows + finite', 'modifier mirror duplicates across axis',
+      'modifier array repeats + offsets', 'modifier solidify gives shell thickness',
+      'applyModifiers unknown type graceful']) skip(n, 'no Modifiers/applyModifiers/ModifierStack in dist yet');
+  } else {
+    const cubeStats = geoStats(geo.cube());
+    {
+      const s = applyOneModifier(() => geo.cube(), 'subdivision', { levels: 1, renderLevels: 1 });
+      check('modifier subdivision grows + finite',
+        geoOk(s) && s.indexCount > cubeStats.indexCount &&
+        s.max.every((v) => v <= 0.65) && s.min.every((v) => v >= -0.65) && s.max[0] > 0.2,
+        s ? `tris ${cubeStats.tris}->${s.tris} bounds x[${s.min[0].toFixed(2)},${s.max[0].toFixed(2)}]` : 'no entry point produced geometry');
+    }
+    {
+      // Cube shifted +1.2 on X so a mirror across X must duplicate it to -X.
+      const shifted = () => {
+        const g = geo.cube();
+        g.positions = Float32Array.from(g.positions, (v, i) => (i % 3 === 0 ? v + 1.2 : v));
+        if (g.aabb) g.aabb = [[0.7, -0.5, -0.5], [1.7, 0.5, 0.5]];
+        return g;
+      };
+      const s = applyOneModifier(shifted, 'mirror', { axis: 'x', clip: false });
+      check('modifier mirror duplicates across axis',
+        geoOk(s) && s.min[0] < -0.4 && s.max[0] > 0.4 && s.indexCount > cubeStats.indexCount,
+        s ? `tris=${s.tris} bounds x[${s.min[0].toFixed(2)},${s.max[0].toFixed(2)}]` : 'no entry point produced geometry');
+    }
+    {
+      const s = applyOneModifier(() => geo.cube(), 'array',
+        { count: 3, offset: [2, 0, 0], relativeOffset: [2, 0, 0] });
+      check('modifier array repeats + offsets',
+        geoOk(s) && s.indexCount >= cubeStats.indexCount * 2.5 && s.max[0] > 3,
+        s ? `tris ${cubeStats.tris}->${s.tris} maxX=${s.max[0].toFixed(2)}` : 'no entry point produced geometry');
+    }
+    {
+      const planeStats = geoStats(geo.plane(2, 2, 1));
+      const s = applyOneModifier(() => geo.plane(2, 2, 1), 'solidify', { thickness: 0.2 });
+      check('modifier solidify gives shell thickness',
+        geoOk(s) && s.indexCount > planeStats.indexCount && (s.max[1] - s.min[1]) > 0.05,
+        s ? `tris ${planeStats.tris}->${s.tris} yExtent=${(s.max[1] - s.min[1]).toFixed(3)}` : 'no entry point produced geometry');
+    }
+    {
+      // Unknown modifier type: warn + skip, never throw, geometry survives.
+      let ok = false, detail = '';
+      if (typeof applyModifiers === 'function') {
+        const r = captureWarn(() => applyModifiers(geo.cube(), [{ type: '__no_such_modifier__' }]));
+        const s = geoStats(r.result);
+        ok = !r.threw && geoOk(s) && s.indexCount >= cubeStats.indexCount &&
+          (r.warnings.length > 0 || s.indexCount === cubeStats.indexCount);
+        detail = `threw=${!!r.threw} warnings=${r.warnings.length} tris=${s?.tris ?? 'n/a'}`;
+      } else if (typeof ModifierStack === 'function') {
+        const r = captureWarn(() => {
+          const s = createScene();
+          const e = s.add({ mesh: { geo: geo.cube(), material: material() } });
+          const stack = new ModifierStack(e);
+          if (typeof stack.add === 'function') stack.add({ type: '__no_such_modifier__' });
+          if (typeof stack.apply === 'function') stack.apply();
+          return e.mesh?.geo;
+        });
+        const s = geoStats(r.result);
+        ok = !r.threw && geoOk(s) && s.indexCount >= cubeStats.indexCount;
+        detail = `via ModifierStack threw=${!!r.threw} warnings=${r.warnings.length} tris=${s?.tris ?? 'n/a'}`;
+      } else {
+        detail = 'modifiers present but no applyModifiers/ModifierStack to reject unknown type';
+      }
+      check('applyModifiers unknown type graceful', ok, detail);
+    }
+  }
+
+  // --- procedural: seeded scatter determinism ---
+  const Procedural = FOUR.Procedural || FOUR.procedural || null;
+  const scatterPlain = FOUR.scatter || Procedural?.scatter || geo.scatter || null;
+  const scatterVolume = FOUR.scatterInVolume || Procedural?.scatterInVolume || Procedural?.scatterInBox || null;
+  const scatterSurface = FOUR.scatterOnSurface || Procedural?.scatterOnSurface || null;
+  const seededRandomFn = FOUR.seededRandom || FOUR.createRNG ||
+    Procedural?.seededRandom || Procedural?.createRNG || Procedural?.rng || null;
+  const transformPos = (t) => {
+    const p = t?.position || t?.pos || t?.translation || (Array.isArray(t) ? t : null);
+    const n = flatNums(p);
+    return n.length >= 3 ? n.slice(0, 3) : null;
+  };
+  // One seeded scatter call through whichever entry point exists.
+  const scatterCall = (seed) => {
+    if (typeof scatterVolume === 'function') {
+      return { kind: 'scatterInVolume', points: scatterVolume({ count: 24, seed, bounds: [[-10, 0, -10], [10, 2, 10]] }) };
+    }
+    if (typeof scatterSurface === 'function') {
+      return { kind: 'scatterOnSurface', points: scatterSurface(geo.plane(20, 20, 1), { count: 24, seed }) };
+    }
+    return {
+      kind: 'scatter',
+      points: scatterPlain({ count: 24, seed, area: [20, 20], minDistance: 0.5, scale: [0.6, 1.6], rotationY: true }),
+    };
+  };
+  if (!scatterPlain && !scatterVolume && !scatterSurface) {
+    skip('procedural scatter seeded determinism', 'no scatter/scatterInVolume/scatterOnSurface in dist yet');
+  } else {
+    let ok = false, detail = '';
+    try {
+      const first = scatterCall(1337);
+      const a = asList(first.points).map(transformPos);
+      const b = asList(scatterCall(1337).points).map(transformPos);
+      const c = asList(scatterCall(4242).points).map(transformPos);
+      const same = a.length === b.length && a.every((p, i) => p && b[i] &&
+        p.every((v, k) => Math.abs(v - b[i][k]) < 1e-9));
+      const differs = c.length !== a.length || c.some((p, i) => !p || !a[i] ||
+        p.some((v, k) => Math.abs(v - a[i][k]) > 1e-6));
+      const finite = a.length > 0 && a.every((p) => p && p.every(Number.isFinite));
+      ok = finite && a.length >= 12 && same && differs;
+      detail = `via=${first.kind} count=${a.length} sameSeedIdentical=${same} otherSeedDiffers=${differs} finite=${finite}`;
+    } catch (e) { detail = 'threw: ' + e.message; }
+    check('procedural scatter seeded determinism', ok, detail);
+  }
+  if (typeof seededRandomFn !== 'function') {
+    skip('procedural seeded RNG determinism', 'no createRNG/seededRandom in dist yet');
+  } else {
+    let ok = false, detail = '';
+    try {
+      const seq = (seed) => { const r = seededRandomFn(seed); return [r(), r(), r(), r()]; };
+      const a = seq(42), b = seq(42), c = seq(43);
+      ok = a.every((v) => Number.isFinite(v) && v >= 0 && v < 1) &&
+        a.every((v, i) => v === b[i]) && a.some((v, i) => v !== c[i]);
+      detail = `seq42=${a.map((v) => v.toFixed(3)).join(',')}`;
+    } catch (e) { detail = 'threw: ' + e.message; }
+    check('procedural seeded RNG determinism', ok, detail);
+  }
+
+  // --- principled material aliases + procedural field ---
+  const principledFn = FOUR.principledMaterial || FOUR.principled || null;
+  // Probe: stale dist stores baseColor verbatim without mapping it to
+  // color, so alias behaviour (not field presence) is the feature test.
+  let aliasProbe = false;
+  try { const p = material({ baseColor: '#00ff00' }); aliasProbe = Math.abs(p.color[1] - 1) < 1e-6 && p.color[0] < 0.01; } catch { aliasProbe = false; }
+  if (typeof principledFn !== 'function' && !aliasProbe) {
+    for (const n of ['principled material aliases (baseColor/alpha)',
+      'principled fields clamped (clearcoat/ior)', 'material procedural field retained + sanitized']) {
+      skip(n, 'no principledMaterial/baseColor alias in dist yet');
+    }
+  } else {
+    const makePrincipled = (props) => (typeof principledFn === 'function' ? principledFn(props) : material(props));
+    {
+      let ok = false, detail = '';
+      try {
+        const m = makePrincipled({ baseColor: '#ff0000', alpha: 0.5, metallic: 0.85, roughness: 0.42 });
+        ok = Math.abs(m.color[0] - 1) < 1e-6 && m.color[1] < 0.01 && m.color[2] < 0.01 &&
+          Math.abs(m.opacity - 0.5) < 1e-6 && Math.abs(m.metallic - 0.85) < 1e-6;
+        detail = `color=${m.color.map((v) => v.toFixed(2)).join(',')} opacity=${m.opacity}`;
+      } catch (e) { detail = 'threw: ' + e.message; }
+      check('principled material aliases (baseColor/alpha)', ok, detail);
+    }
+    {
+      let ok = false, detail = '';
+      try {
+        const m = makePrincipled({ clearcoat: 2, clearcoatRoughness: -1, ior: 99, specular: 0.6 });
+        ok = isNum(m.clearcoat) && m.clearcoat >= 0 && m.clearcoat <= 1 &&
+          isNum(m.ior) && m.ior >= 1 && m.ior <= 3 &&
+          (m.clearcoatRoughness == null || (isNum(m.clearcoatRoughness) && m.clearcoatRoughness >= 0 && m.clearcoatRoughness <= 1));
+        detail = `clearcoat=${m.clearcoat} clearcoatRoughness=${m.clearcoatRoughness} ior=${m.ior} specular=${m.specular}`;
+      } catch (e) { detail = 'threw: ' + e.message; }
+      check('principled fields clamped (clearcoat/ior)', ok, detail);
+    }
+    {
+      let ok = false, detail = '';
+      try {
+        const good = makePrincipled({ procedural: { type: 'noise', scale: 4, detail: 5 } });
+        const bad = makePrincipled({ procedural: { type: 'noise', scale: NaN, detail: Infinity } });
+        const retained = good.procedural && (good.procedural.type === 'noise' || good.procedural.kind === 'noise') &&
+          isNum(good.procedural.scale) && good.procedural.scale > 0;
+        const sanitized = !bad.procedural || isNum(bad.procedural.scale);
+        ok = !!retained && sanitized;
+        detail = `procedural=${JSON.stringify(good.procedural)} badScale=${bad.procedural?.scale ?? 'dropped'}`;
+      } catch (e) { detail = 'threw: ' + e.message; }
+      check('material procedural field retained + sanitized', ok, detail);
+    }
+  }
+
+  // --- collections + constraints + keyframes/drivers ---
+  const constraintFactories = FOUR.constraints || null;
+  const probeScene = createScene();
+  const probeEntity = probeScene.add({ name: 'probe', collection: 'Probe', position: [0, 0, 0] });
+  const hasCollections = typeof FOUR.Collection === 'function' ||
+    ['createCollection', 'addCollection', 'getCollection', 'collection', 'setCollectionVisible']
+      .some((m) => typeof probeScene[m] === 'function') ||
+    probeEntity.collection === 'Probe';
+  const hasConstraints = typeof probeEntity.addConstraint === 'function' ||
+    typeof probeScene.addConstraint === 'function' ||
+    typeof FOUR.addConstraint === 'function' || !!constraintFactories ||
+    typeof FOUR.updateConstraints === 'function';
+  const evaluateScene = (s, time) => {
+    try { FOUR.updateConstraints?.(s, 1 / 60); } catch { /* scene.evaluate may own it */ }
+    if (isNum(time)) { try { s.time = time; } catch { /* read-only time */ } }
+    s.evaluate(time);
+  };
+  const addConstraint = (s, entity, type, opts) => {
+    const spec = { type, ...opts };
+    if (typeof entity.addConstraint === 'function') {
+      const r = entity.addConstraint(spec);
+      if (r !== null && r !== false) return r;
+      const factory = constraintFactories?.[type];
+      if (typeof factory === 'function') return entity.addConstraint(factory({ ...opts }));
+      return r;
+    }
+    if (typeof s.addConstraint === 'function') {
+      const r = s.addConstraint(entity, spec);
+      return (r !== null && r !== false) ? r : s.addConstraint({ entity, ...spec });
+    }
+    if (typeof FOUR.addConstraint === 'function') return FOUR.addConstraint(s, entity, spec);
+    return null;
+  };
+  const worldPos = (e) => [e.world?.[12], e.world?.[13], e.world?.[14]];
+  const near = (a, b, eps = 0.05) => a.every((v, i) => Number.isFinite(v) && Math.abs(v - b[i]) <= eps);
+
+  if (!hasCollections) {
+    skip('collections group + visibility', 'no Collection/collection API in dist yet');
+  } else {
+    let ok = false, detail = '';
+    try {
+      const s = createScene();
+      const a = s.add({ name: 'col-a', collection: 'Props', position: [0, 0, 0] });
+      const b = s.add({ name: 'col-b', collection: 'Props', position: [1, 0, 0] });
+      let col = null, mode = 'entity-tag';
+      if (typeof s.createCollection === 'function') { col = s.createCollection('Props'); mode = 'scene.createCollection'; }
+      else if (typeof s.addCollection === 'function') { col = s.addCollection('Props'); mode = 'scene.addCollection'; }
+      else if (typeof FOUR.Collection === 'function') {
+        mode = 'Collection class';
+        for (const args of [[s, 'Props'], ['Props'], [{ name: 'Props', scene: s }]]) {
+          try { col = new FOUR.Collection(...args); if (col) break; } catch { col = null; }
+        }
+      }
+      if (col) {
+        if (typeof col.add === 'function') { col.add(a); col.add(b); }
+        else if (typeof col.addEntity === 'function') { col.addEntity(a); col.addEntity(b); }
+        else if (Array.isArray(col.entities)) col.entities.push(a, b);
+        // Register only a standalone collection; scene-owned ones already are.
+        if (col.scene !== s && s.getCollection?.('Props') !== col) {
+          try { s.add(col); } catch { /* collection may not be a scene entity */ }
+        }
+      }
+      const lookup = s.getCollection?.('Props') || s.collection?.('Props') ||
+        s.collections?.get?.('Props') || s.collections?.Props || col;
+      const members = asList(
+        (typeof lookup?.entities === 'function' ? lookup.entities() : lookup?.entities) ||
+        lookup?.children || lookup?.members || lookup?.items ||
+        (typeof s.findInCollection === 'function' ? s.findInCollection('Props') : null) || lookup);
+      const memberHas = (e) => members.includes(e) || lookup?.has?.(e) === true ||
+        (typeof s.entitiesInCollection === 'function' && asList(s.entitiesInCollection('Props')).includes(e));
+      const grouped = (memberHas(a) && memberHas(b)) ||
+        (a.collection === 'Props' && b.collection === 'Props' && !!lookup) ||
+        (a.collection === 'Props' && b.collection === 'Props' && mode === 'entity-tag');
+      // Visibility toggle only where the API offers one.
+      let visibility = 'n/a';
+      const setVis = (v) => {
+        if (typeof lookup?.setVisible === 'function') lookup.setVisible(v);
+        else if (typeof s.setCollectionVisible === 'function') s.setCollectionVisible('Props', v);
+        else if (lookup && 'visible' in lookup) lookup.visible = v;
+        else return false;
+        return true;
+      };
+      if (setVis(false)) {
+        const hidden = (a.visible === false && b.visible === false) || lookup?.visible === false;
+        setVis(true);
+        const restored = (a.visible !== false && b.visible !== false) || lookup?.visible !== false;
+        visibility = hidden && restored ? 'toggle ok' : `hidden=${hidden} restored=${restored}`;
+        ok = grouped && hidden && restored;
+      } else {
+        ok = grouped;
+      }
+      detail = `mode=${mode} members=${members.length} grouped=${grouped} visibility=${visibility}`;
+    } catch (e) { detail = 'threw: ' + e.message; }
+    check('collections group + visibility', ok, detail);
+  }
+
+  if (!hasConstraints) {
+    for (const n of ['constraint copyLocation/copyRotation', 'constraint limitLocation clamps',
+      'constraint lookAt aims -Z at target']) skip(n, 'no constraint API in dist yet');
+  } else {
+    {
+      let ok = false, detail = '';
+      try {
+        const s = createScene();
+        const target = s.add({ name: 'copy-target', position: [3, 2, 1], rotation: quat.fromEulerDeg([0, 90, 0]) });
+        const follower = s.add({ name: 'copy-follower', position: [0, 0, 0] });
+        addConstraint(s, follower, 'copyLocation', { target, influence: 1 });
+        addConstraint(s, follower, 'copyRotation', { target, influence: 1 });
+        evaluateScene(s);
+        const posOk = near(worldPos(follower), [3, 2, 1]) || near(follower.position, [3, 2, 1]);
+        const dot = Math.abs(follower.rotation.reduce((sum, v, i) => sum + v * target.rotation[i], 0));
+        ok = posOk && dot > 0.99;
+        detail = `pos=${follower.position.map((v) => v.toFixed(2)).join(',')} rotDot=${dot.toFixed(3)}`;
+      } catch (e) { detail = 'threw: ' + e.message; }
+      check('constraint copyLocation/copyRotation', ok, detail);
+    }
+    {
+      let ok = false, detail = '';
+      try {
+        const s = createScene();
+        const e = s.add({ name: 'limited', position: [10, -5, 0] });
+        addConstraint(s, e, 'limitLocation', { min: [-1, 0, -1], max: [1, 2, 1] });
+        evaluateScene(s);
+        const p = worldPos(e).every(Number.isFinite) ? worldPos(e) : e.position;
+        ok = p[0] <= 1.01 && p[0] >= -1.01 && p[1] >= -0.01 && p[1] <= 2.01 && p[2] >= -1.01 && p[2] <= 1.01 &&
+          Math.abs(p[0] - 1) < 0.05 && Math.abs(p[1]) < 0.05;
+        detail = `clamped=${p.map((v) => v.toFixed(2)).join(',')}`;
+      } catch (e) { detail = 'threw: ' + e.message; }
+      check('constraint limitLocation clamps', ok, detail);
+    }
+    {
+      let ok = false, detail = '';
+      try {
+        const s = createScene();
+        const target = s.add({ name: 'look-target', position: [5, 0, 0] });
+        const e = s.add({ name: 'looker', position: [0, 0, 0] });
+        addConstraint(s, e, 'lookAt', { target, trackAxis: '-Z', upAxis: 'Y' });
+        evaluateScene(s);
+        const [x, y, z, w] = e.rotation;
+        // Rotate local -Z by the entity quaternion.
+        const fwd = [
+          -2 * (x * z + w * y),
+          -2 * (y * z - w * x),
+          -(1 - 2 * (x * x + y * y)),
+        ];
+        const dot = fwd[0]; // target direction is +X
+        ok = fwd.every(Number.isFinite) && dot > 0.9;
+        detail = `forward=${fwd.map((v) => v.toFixed(2)).join(',')} dot(+X)=${dot.toFixed(3)}`;
+      } catch (e) { detail = 'threw: ' + e.message; }
+      check('constraint lookAt aims -Z at target', ok, detail);
+    }
+  }
+
+  const hasKeyframes = typeof probeEntity.keyframe === 'function' ||
+    typeof probeScene.addKeyframe === 'function' || typeof probeScene.addKeyframeTrack === 'function' ||
+    typeof FOUR.KeyframeTrack === 'function';
+  if (!hasKeyframes) {
+    skip('keyframes interpolate + hold ends', 'no keyframe API in dist yet');
+  } else {
+    let ok = false, detail = '';
+    try {
+      const s = createScene();
+      const e = s.add({ name: 'keyframed', position: [0, 0, 0] });
+      let sample = null;
+      if (typeof e.keyframe === 'function') {
+        e.keyframe('position.y', 0, 0);
+        e.keyframe('position.y', 4, 2);
+      } else if (typeof s.addKeyframe === 'function') {
+        s.addKeyframe(e, 'position.y', 0, 0);
+        s.addKeyframe(e, 'position.y', 4, 2);
+      } else if (typeof s.addKeyframeTrack === 'function') {
+        const track = s.addKeyframeTrack(e, { target: 'position.y', keys: [[0, 0], [2, 4]] });
+        if (typeof track?.sample === 'function') sample = (t) => track.sample(t);
+      } else if (typeof FOUR.KeyframeTrack === 'function') {
+        const track = new FOUR.KeyframeTrack({ entity: e, target: 'position.y', keys: [[0, 0], [2, 4]] });
+        if (typeof s.addKeyframeTrack === 'function') s.addKeyframeTrack(track);
+        else if (Array.isArray(s.keyframeTracks)) s.keyframeTracks.push(track);
+        if (typeof track.sample === 'function') sample = (t) => track.sample(t);
+      }
+      evaluateScene(s, 1);
+      const mid = e.position[1];
+      evaluateScene(s, 99);
+      const end = e.position[1];
+      evaluateScene(s, 0);
+      const start = e.position[1];
+      const sceneDriven = mid > 1.5 && mid < 2.5 && Math.abs(end - 4) < 0.05 && Math.abs(start) < 0.05;
+      const sampleDriven = sample && Math.abs(sample(1) - 2) < 0.05 &&
+        Math.abs(sample(99) - 4) < 1e-6 && Math.abs(sample(-5)) < 1e-6;
+      ok = sceneDriven || !!sampleDriven;
+      detail = `y@0=${start.toFixed(2)} y@1=${mid.toFixed(2)} y@99=${end.toFixed(2)}${sample ? ` sample@1=${sample(1)}` : ''}`;
+    } catch (e) { detail = 'threw: ' + e.message; }
+    check('keyframes interpolate + hold ends', ok, detail);
+  }
+
+  const hasDrivers = typeof probeEntity.addDriver === 'function' ||
+    typeof probeScene.addDriver === 'function' || typeof FOUR.Driver === 'function';
+  if (!hasDrivers) {
+    skip('drivers drive target path live', 'no driver API in dist yet');
+  } else {
+    // Expression may be a string ('x * 2', codegen form) or a function
+    // (Driver class form); try both on fresh scenes.
+    const attemptDriver = (expression) => {
+      const s = createScene();
+      const src = s.add({ name: 'driver-src', position: [0, 3, 0] });
+      const dst = s.add({ name: 'driver-dst', position: [0, 0, 0] });
+      if (typeof dst.addDriver === 'function') {
+        dst.addDriver('position.x', { target: src, path: 'position.y', expression });
+      } else if (typeof s.addDriver === 'function') {
+        s.addDriver(dst, {
+          source: { entity: src, path: 'position.y' }, path: 'position.x', expression,
+        });
+      } else if (typeof FOUR.Driver === 'function') {
+        const driver = new FOUR.Driver({
+          source: { entity: src, path: 'position.y' },
+          target: dst, path: 'position.x',
+          expression: typeof expression === 'function' ? expression : (x) => x * 2,
+        });
+        if (Array.isArray(s.drivers)) s.drivers.push(driver);
+        else if (typeof driver.evaluate === 'function') driver.evaluate(s);
+      }
+      evaluateScene(s);
+      const first = dst.position[0];
+      src.position = [0, 4, 0];
+      s.touch?.(src);
+      evaluateScene(s);
+      return { first, second: dst.position[0] };
+    };
+    let ok = false, detail = '';
+    for (const expr of ['x * 2', (x) => x * 2]) {
+      try {
+        const { first, second } = attemptDriver(expr);
+        detail = `expr=${typeof expr} x@srcY3=${first} x@srcY4=${second}`;
+        if (Math.abs(first - 6) < 0.05 && Math.abs(second - 8) < 0.05) { ok = true; break; }
+      } catch (e) { detail = 'threw: ' + e.message; }
+    }
+    check('drivers drive target path live', ok, detail);
+  }
+
+  // --- setQuality / setPost (Engine methods; fake-this in Node) ---
+  const engineProto = FOUR.Engine?.prototype;
+  const fakeEngine = () => ({
+    quality: 'high', bloom: true, ssao: true, ssr: true, volumetric: true,
+    fxaa: true, gi: true, shadows: true, _postOverrides: {},
+    log() {}, resize() {},
+  });
+  if (typeof engineProto?.setQuality !== 'function') {
+    skip('engine setQuality presets + unknown keeps', 'Engine.setQuality absent in dist');
+  } else {
+    let ok = false, detail = '';
+    try {
+      const names = FOUR.PRESETS ? Object.keys(FOUR.PRESETS) : ['low', 'high'];
+      const low = names.includes('low') ? 'low' : names[0];
+      const high = names.includes('cinematic') ? 'cinematic' : (names.includes('high') ? 'high' : names[names.length - 1]);
+      const fake = fakeEngine();
+      engineProto.setQuality.call(fake, low);
+      const appliedLow = fake.quality === low;
+      engineProto.setQuality.call(fake, '__no_such_quality__');
+      const keptAfterUnknown = fake.quality === low;
+      engineProto.setQuality.call(fake, high);
+      ok = appliedLow && keptAfterUnknown && fake.quality === high &&
+        [fake.bloom, fake.ssao, fake.shadows].every((v) => typeof v === 'boolean');
+      detail = `presets=${names.join('/')} low=${appliedLow} unknownKept=${keptAfterUnknown} final=${fake.quality}`;
+    } catch (e) { detail = 'threw: ' + e.message; }
+    check('engine setQuality presets + unknown keeps', ok, detail);
+  }
+  if (typeof engineProto?.setPost !== 'function') {
+    skip('engine setPost toggles + unknown key ignored', 'Engine.setPost absent in dist yet');
+  } else {
+    let ok = false, detail = '';
+    try {
+      const fake = fakeEngine();
+      engineProto.setPost.call(fake, { bloom: false, ssao: true, __bogus_pass__: true });
+      const toggled = fake.bloom === false && fake.ssao === true && fake.__bogus_pass__ === undefined;
+      let getPostOk = true;
+      if (typeof engineProto.getPost === 'function') {
+        const post = engineProto.getPost.call(fake);
+        getPostOk = post.bloom === false && post.ssao === true;
+      }
+      ok = toggled && getPostOk;
+      detail = `bloom=${fake.bloom} ssao=${fake.ssao} bogus=${String(fake.__bogus_pass__)} getPost=${getPostOk}`;
+    } catch (e) { detail = 'threw: ' + e.message; }
+    check('engine setPost toggles + unknown key ignored', ok, detail);
+  }
+}
+
+console.log(`\n${pass}/${pass + fail} unit checks passed${skipped ? ` (${skipped} skipped)` : ''}`);
 if (fail) process.exit(1);

@@ -32,6 +32,16 @@
           background:rgba(10,14,24,.7); border:1px solid rgba(234,246,255,.09); transition:transform .18s ease, border-color .18s ease; }
   .card:hover { transform:translateY(-3px); border-color:rgba(56,224,255,.45); }
   .card img { width:100%; aspect-ratio:16/9; object-fit:cover; display:block; background:#0a0f18; }
+  .card .art { aspect-ratio:16/9; display:flex; align-items:flex-end; padding:16px;
+    font:800 22px/1.05 ui-monospace,monospace; letter-spacing:.04em; color:rgba(234,246,255,.92); }
+  .art.four { background:radial-gradient(420px 220px at 20% 0%, rgba(56,224,255,.5), transparent 60%),
+    radial-gradient(420px 260px at 90% 110%, rgba(255,62,165,.45), transparent 60%), #070d18; }
+  .art.three { background:radial-gradient(420px 220px at 85% 0%, rgba(255,255,255,.28), transparent 60%),
+    radial-gradient(420px 260px at 10% 110%, rgba(56,224,255,.3), transparent 60%), #0a0d14; }
+  .art.fight { background:radial-gradient(420px 240px at 15% 110%, rgba(255,62,165,.5), transparent 60%), #0b0714; }
+  .art.editor { background:radial-gradient(420px 240px at 90% 0%, rgba(56,224,255,.4), transparent 60%), #06121a; }
+  .note { margin-top:16px; padding:14px 16px; border-radius:10px; background:rgba(10,14,24,.55);
+    border:1px solid rgba(234,246,255,.08); color:var(--dim); font-size:12px; line-height:1.65; }
   .card .body { padding:14px 16px 16px; }
   .card h3 { margin:0 0 4px; font-size:16px; letter-spacing:-.01em; }
   .card p { margin:0; font-size:12px; line-height:1.55; color:var(--dim); }
@@ -52,6 +62,7 @@
   <nav>
     <div class="logo">FOUR<span>.JS</span></div>
     <div>
+      <a href="showdown-four.html">SHOWDOWN</a>
       <a href="game-four.html">PLAY THE GAME</a>
       <a href="benchmark.html">BENCHMARK</a>
       <a href="https://www.npmjs.com/package/four.js">NPM</a>
@@ -61,12 +72,14 @@
   <section class="hero">
     <div class="kicker">V2.0 // CREATIVE 3D ENGINE // OPEN SOURCE // MIT</div>
     <h1>Unreal-style 3D<br />for the <em>web</em>.</h1>
-    <p class="lede">Four.js is a zero-dependency WebGL2 game engine with Blender DNA: PBR materials,
-      Lumen-style bounce lighting, Nanite-style auto-LOD, ACES filmic tone mapping, SSR, SSAO,
-      volumetric fog, HDR bloom, skeletal rigging and animation, GLB loading, physics,
-      a scene editor, particles and procedural audio — in one ES module.</p>
+    <p class="lede">Four.js is a zero-dependency WebGL2 creative 3D engine: PBR and principled
+      materials, Lumen-style bounce lighting, Nanite-style auto-LOD, ACES filmic tone mapping,
+      SSR, SSAO, volumetric fog and HDR bloom — plus a modifier stack, seeded procedural scatter,
+      collections, constraints and keyframes, skeletal rigging and animation, GLB loading,
+      physics, a scene editor, particles and procedural audio — in one ES module.</p>
     <div class="actions">
-      <a class="btn" href="game-four.html">PLAY NEON DRIFT</a>
+      <a class="btn" href="showdown-four.html">PLAY THE SHOWDOWN</a>
+      <a class="btn ghost" href="game-four.html">PLAY NEON DRIFT</a>
       <a class="btn ghost" href="island.html">BROWSE SHOWCASES</a>
       <a class="btn ghost" href="benchmark.html">FOUR.JS vs THREE.JS</a>
     </div>
@@ -74,30 +87,71 @@
   </section>
 
   <h2>Gallery — build anything</h2>
-  <p class="sub">Every frame below is rendered live in your browser with Four.js. No images, no video.</p>
+  <p class="sub">Cards link to live demos rendered in your browser; thumbnails are screenshots of those demos.</p>
   <div class="grid">
     <a class="card" href="island.html">
-      <img src="screenshots/island.png" alt="Low Poly Island" />
-      <div class="body"><h3>Low Poly Island</h3><p>PBR sand, water, shadows, ACES. Procedural palm trees and rocks.</p><span class="pill">PBR · SHADOWS</span></div>
+      <img src="screenshots/island-marathon.png" alt="Low Poly Island" />
+      <div class="body"><h3>Low Poly Island</h3><p>Golden-hour PBR sand and water, real-time shadows, ACES sunset grade.</p><span class="pill">PBR · SHADOWS</span></div>
     </a>
     <a class="card" href="arena.html">
-      <img src="screenshots/arena.png" alt="Sci-Fi Arena" />
-      <div class="body"><h3>Sci-Fi Arena</h3><p>Glossy floor, emissive neon grid, 16 coloured lights and HDR bloom.</p><span class="pill">SSR · BLOOM · GI</span></div>
+      <img src="screenshots/arena-marathon.png" alt="Sci-Fi Arena" />
+      <div class="body"><h3>Sci-Fi Arena</h3><p>Glossy obsidian floor, emissive neon grid, coloured lights and HDR bloom.</p><span class="pill">SSR · BLOOM · GI</span></div>
     </a>
     <a class="card" href="neon.html">
-      <img src="screenshots/neon.png" alt="Neon District" />
-      <div class="body"><h3>Neon District</h3><p>Rain-slick street, 20+ lights, emissive signage and coloured GI bounce.</p><span class="pill">VOLUMETRIC · ACES</span></div>
+      <img src="screenshots/neon-marathon.png" alt="Neon District" />
+      <div class="body"><h3>Neon District</h3><p>Rain-slick street, emissive signage and coloured GI bounce.</p><span class="pill">VOLUMETRIC · ACES</span></div>
+    </a>
+    <a class="card" href="atelier.html">
+      <img src="screenshots/atelier-marathon.png" alt="Atelier Garden" />
+      <div class="body"><h3>Atelier Garden</h3><p>Creative tools in one scene: subdivision, mirror and radial array modifiers, seeded scatter and collections.</p><span class="pill">MODIFIERS · SCATTER · COLLECTIONS</span></div>
     </a>
     <a class="card" href="fight.html">
+      <img src="screenshots/fight-marathon.png" alt="Fight Arena" />
       <div class="body"><h3>Fight — Skeletal Animation</h3><p>Rigged fighters with built-in clips, bone hitboxes, combat, hit-stop and camera shake.</p><span class="pill">RIG · ANIMATOR · COMBAT</span></div>
     </a>
     <a class="card" href="editor.html">
+      <div class="art editor">EDITOR</div>
       <div class="body"><h3>Scene Editor</h3><p>The in-engine SceneEditor overlay — select and tweak entities live. Toggle with F1 or ~.</p><span class="pill">EDITOR · F1 / ~</span></div>
     </a>
     <a class="card" href="asteroids.html">
-      <img src="screenshots/asteroids.png" alt="Asteroid Belt" />
+      <img src="screenshots/asteroids-marathon.png" alt="Asteroid Belt" />
       <div class="body"><h3>Asteroid Belt</h3><p>70 instanced asteroids, ringed planet, starfield and glowing crystals.</p><span class="pill">INSTANCING · LOD</span></div>
     </a>
+  </div>
+
+  <h2>SHOWDOWN — NEON DRIFT: Crystal Rush</h2>
+  <p class="sub">One full arena game, built twice from the identical spec: hover vehicle, 24 seeded
+    crystals, 6 drones, boost, hull, timer, waves, HUD and procedural audio. Same rules, same layout,
+    same camera — no thumb on the scale.</p>
+  <div class="grid">
+    <a class="card" href="showdown-four.html">
+      <img src="screenshots/showdown-four.png" alt="SHOWDOWN in Four.js" />
+      <div class="body"><h3>SHOWDOWN — Four.js</h3><p>The complete game in Four.js: GI bounce, HDR bloom, ACES, instanced set dressing and dynamic resolution from one import.</p><span class="pill">FOUR.JS BUILD · SAME SPEC</span></div>
+    </a>
+    <a class="card" href="showdown-three.html">
+      <img src="screenshots/showdown-three.png" alt="SHOWDOWN in Three.js" />
+      <div class="body"><h3>SHOWDOWN — Three.js</h3><p>The exact same game rebuilt in Three.js from the same prompt — same seed, same crystal layout, same waypoint bench circuit.</p><span class="pill">THREE.JS BUILD · SAME SPEC</span></div>
+    </a>
+  </div>
+  <p class="note">Fair by construction: identical spec (<code>showdown-spec.md</code>), seeded layout
+    (seed 1234), deterministic bench mode (<code>?bench=1&amp;seed=1234</code>), matched quality
+    (<code>?quality=low|medium|high</code>) and <code>?post=off</code> for post-free comparison —
+    never full post-processing on one side against plain rendering on the other. Benchmark numbers:
+    see <code>docs/benchmark.json</code> + <code>docs/showdown-benchmark.json</code> — wins and losses
+    reported as measured, no victory claimed without the data. Measured honestly: Four wins
+    payload and load-to-ready; Three wins SHOWDOWN draw calls/triangles and software-GL FPS in
+    the creative scene; SHOWDOWN FPS samples were 0–3 frames/run (SwiftShader), so no FPS
+    victory is claimed there.</p>
+
+  <h2>Creative tools</h2>
+  <p class="sub">Make things, not just render them — clean-room reimplementations of familiar creative concepts.</p>
+  <div class="feat">
+    <div><b>Modifier stack</b><span>Subdivision, mirror, array, solidify, bevel and decimate as a non-destructive stack — <code>applyModifiers(geo, [...])</code> returns new geometry, input untouched.</span></div>
+    <div><b>Procedural scatter</b><span>Seeded, reproducible set dressing: scatter on surfaces or in volumes, align to normals, radial/grid arrays — instanced, so thousands of props stay cheap.</span></div>
+    <div><b>Principled materials</b><span>Base color, metallic, roughness, clearcoat, sheen, subsurface, transmission and emission — plus shader-evaluated noise, voronoi, ramp, checker and brick surfaces.</span></div>
+    <div><b>Collections + constraints</b><span>Named groups with shared visibility; copy/limit/track/look-at constraints, keyframe tracks and drivers, evaluated deterministically.</span></div>
+    <div><b>Quality + post controls</b><span>Low → cinematic presets in one call, per-pass toggles (<code>setPost</code>) for bloom, SSAO, SSR, volumetric, FXAA, GI and shadows — disabled passes are truly skipped.</span></div>
+    <div><b>Editor + agents</b><span>SceneEditor overlay (F1 / ~) for humans; headed/headless/hybrid render modes, step/capture and MCP creation tools for AI agents.</span></div>
   </div>
 
   <h2>One game, two engines</h2>
@@ -124,10 +178,14 @@
     <div><b>Particles + audio</b><span>Pooled GPU particles and procedural WebAudio SFX/music, built in — no assets, no add-ons.</span></div>
     <div><b>Physics + editor</b><span>Rigid bodies, a character controller and the SceneEditor overlay (F1 / ~) for live scene tweaking.</span></div>
     <div><b>Render modes + agents</b><span>Headed for humans, headless/hybrid for AI agents and tests: step, renderOnce, captureFrame, plus MCP creation tools.</span></div>
-    <div><b>Zero-lag scaling</b><span>GPU sniffing caps devicePixelRatio, dynamic resolution steps 1.0 → 0.55, and heavy effects drop before frame rate does.</span></div>
+    <div><b>Modifiers + scatter</b><span>Non-destructive modifier stack and seeded procedural scatter for building worlds, not just rendering them.</span></div>
+    <div><b>Adaptive scaling</b><span>GPU sniffing caps devicePixelRatio, dynamic resolution steps 1.0 → 0.55, and heavy effects drop before frame rate does.</span></div>
   </div>
 
-  <footer>Four.js v2.0.0 · MIT · Built for the open web. Three.js is a trademark of its respective owners; Four.js is an independent project.</footer>
+  <footer>Four.js v2.0.0 · MIT · Built for the open web. Three.js is a trademark of its respective owners;
+    Four.js is an independent project. Blender-inspired concepts are clean-room reimplementations in
+    original code; Blender itself is GPL, and the optional external .blend converter is GPL-2.0-or-later,
+    separate from the MIT engine.</footer>
 </div>
 </body>
 </html>

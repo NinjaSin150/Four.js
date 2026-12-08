@@ -3,7 +3,23 @@
 //   node scripts/benchmark.mjs [--out <path>] [--stdout] [--seconds 5]
 //                              [--warmup 2] [--width 1600] [--height 900]
 //                              [--scenario game|characters|all]
+//                              [--fair | --mode fair|showcase]
 //                              [--executable <chromium path>]
+//
+// Modes:
+//  - showcase (default): Four.js medium post stack ON (bloom/volumetric/
+//    FXAA/GI/shadows) vs Three.js plain forward. Feature sets differ —
+//    Four.js does more per-frame work. This is the "what it looks like
+//    out of the box" number, not a matched-feature race.
+//  - fair (--fair): Four.js post stack OFF via ?fair=1 (bloom/SSAO/SSR/
+//    volumetric/FXAA/GI off, 1024px shadows kept on) to match Three.js
+//    plain forward + 1024px shadows. Still not identical pipelines: Four.js
+//    renders to an HDR target + ACES composite pass, Three.js tone-maps in
+//    its forward pass; auto-batching/LOD stay on (that is the claim being
+//    measured) and Three.js gets no manual InstancedMesh.
+//  --seconds sets the measured window per page (default 5). On software GL
+//  frame counts are tiny and medians unreliable — the JSON flags lowSample
+//  (<30 frames); use e.g. --seconds 15 for a longer, steadier window.
 //
 // Methodology (also printed into the JSON output):
 //  - Both engines render the SAME scene spec: identical object count (89
@@ -60,6 +76,7 @@ function parseArgs(argv) {
     width: 1600,
     height: 900,
     scenario: 'all',
+    fair: false,
     executable: process.env.CHROMIUM_PATH || null,
     seed: 1234,
   };
@@ -73,10 +90,19 @@ function parseArgs(argv) {
     else if (a === '--width') opts.width = Number(next());
     else if (a === '--height') opts.height = Number(next());
     else if (a === '--scenario') opts.scenario = next();
+    else if (a === '--fair') opts.fair = true;
+    else if (a === '--mode') {
+      const m = next();
+      if (m === 'fair') opts.fair = true;
+      else if (m === 'showcase') opts.fair = false;
+      else { console.error(`--mode must be fair|showcase, got "${m}"`); process.exit(2); }
+    }
     else if (a === '--executable') opts.executable = next();
     else if (a === '--seed') opts.seed = Number(next());
     else if (a === '--help' || a === '-h') {
-      console.log('Usage: node scripts/benchmark.mjs [--out path] [--stdout] [--seconds N] [--warmup N] [--width N] [--height N] [--scenario game|characters|all] [--executable path] [--seed N]');
+      console.log('Usage: node scripts/benchmark.mjs [--out path] [--stdout] [--seconds N] [--warmup N] [--width N] [--height N] [--scenario game|characters|all] [--fair | --mode fair|showcase] [--executable path] [--seed N]');
+      console.log('  --fair          matched-feature mode: Four.js post stack off (?fair=1), shadows on, vs Three.js plain forward.');
+      console.log('  --seconds N     measured window per page (default 5; longer = steadier medians, e.g. --seconds 15).');
       process.exit(0);
     } else {
       console.error(`Unknown argument: ${a} (try --help)`);
@@ -224,7 +250,7 @@ async function measure(browser, pagePath, scenario) {
   const errors = [];
   page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
   page.on('pageerror', (e) => errors.push(e.message));
-  const url = `http://127.0.0.1:${PORT}/${pagePath}?bench=1&scenario=${scenario}&seed=${opts.seed}`;
+  const url = `http://127.0.0.1:${PORT}/${pagePath}?bench=1&scenario=${scenario}&seed=${opts.seed}${opts.fair ? '&fair=1' : ''}`;
   const t0 = Date.now();
   let bench = null;
   try {
@@ -289,7 +315,7 @@ try {
 const scenarios = {};
 try {
   if (opts.scenario === 'game' || opts.scenario === 'all') {
-    log('Measuring game scenario: Four.js…');
+    log(`Measuring game scenario (${opts.fair ? 'fair: Four post off' : 'showcase: Four post on'}): Four.js…`);
     const four = await measure(browser, 'examples/game-four.html', 'game');
     log('Measuring game scenario: Three.js…');
     const three = await measure(browser, 'examples/game-three.html', 'game');
@@ -326,8 +352,10 @@ const rows = [
   { metric: 'Engine payload actually loaded, gzip (bytes)', four: pay.four.loadedGzipBytes, three: pay.three.loadedGzipBytes, winner: winner(pay.four.loadedGzipBytes, pay.three.loadedGzipBytes, true) },
 ];
 
+const mode = opts.fair ? 'fair' : 'showcase';
 const result = {
   generatedAt: new Date().toISOString(),
+  mode,
   environment: {
     browser: `Chromium ${browser.version()} (headless)`,
     executablePath,
@@ -340,13 +368,20 @@ const result = {
     warmupSeconds: opts.warmup,
     measuredSeconds: opts.seconds,
     seed: opts.seed,
+    mode,
   },
-  note: 'Measured by scripts/benchmark.mjs. Same scene spec both engines; seeded spawns; Four.js medium post stack on, Three.js plain forward + shadows (feature sets differ — Four.js does more work). Software rasterisation exaggerates per-draw/per-pixel cost; absolute FPS is environment-specific.',
+  note: opts.fair
+    ? 'Measured by scripts/benchmark.mjs in FAIR mode (--fair). Same scene spec both engines; seeded spawns; Four.js post stack OFF (bloom/SSAO/SSR/volumetric/FXAA/GI off, 1024px shadows on, ACES composite still runs) vs Three.js plain forward + 1024px shadows — matched features, not identical pipelines. Software rasterisation exaggerates per-draw/per-pixel cost; absolute FPS is environment-specific.'
+    : 'Measured by scripts/benchmark.mjs in SHOWCASE mode (default; use --fair for matched features). Same scene spec both engines; seeded spawns; Four.js medium post stack on, Three.js plain forward + shadows (feature sets differ — Four.js does more work). Software rasterisation exaggerates per-draw/per-pixel cost; absolute FPS is environment-specific.',
   methodology: [
     'FPS from in-page requestAnimationFrame deltas over the measured window after warm-up.',
-    'Draw calls/triangles are engine-reported medians over the same window (Four: engine.stats; Three: renderer.info.render), including shadow/post passes as each engine counts them.',
+    'Draw calls/triangles are engine-reported medians over the same window (Four: engine.stats, post passes included; Three: renderer.info.render), including shadow/post passes as each engine counts them.',
     'Payload is exact bytes of files each page loads; Three.js loaded payload = three.module.js + three.core.js (its import). No minified Three.js is vendored, so no minified-vs-minified claim is made.',
     'Characters scenario runs only if Four.js exposes createFighter/Rig/Fighter at runtime; otherwise it is reported skipped and Three.js is not run alone.',
+    opts.fair
+      ? 'Fair mode: Four.js loaded with ?fair=1 (post off, shadows on); Three.js unchanged (already plain forward). Four.js auto-batching/LOD remain on; Three.js uses no manual InstancedMesh.'
+      : 'Showcase mode: Four.js medium post stack on; Three.js plain forward. Run with --fair for the matched-feature comparison.',
+    `Measured window ${opts.seconds}s per page after ${opts.warmup}s warm-up (--seconds/--warmup). Results with lowSample=true (<30 frames) have unreliable medians — rerun with a longer --seconds.`,
   ],
   payload: pay,
   scenarios,

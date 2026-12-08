@@ -18,6 +18,7 @@
     create, material, geo, math, buildDemo, DEMOS,
     Rig, Animator, createFightClips, createFighter, attachFighterBoxes,
   } from '../dist/four.js';
+  import * as FOUR from '../dist/four.js';
 
   const app = create('#c', { quality: 'high', hud: false, demo: 'none', adaptive: false, controls: false });
   let frames = 0;
@@ -332,7 +333,10 @@
       const during = app.renderer.vaoCache.size;
       for (const e of entities) app.remove(e);
       const after = app.renderer.vaoCache.size;
-      const pass = during > before && after <= before + 2 && app.scene.entities.size === 0;
+      // Canonical-geometry batching means 1000 identical cubes may share one
+      // VAO, so cache growth is no longer required; the invariant is that
+      // removal releases everything back to (near) the starting size.
+      const pass = during >= before && after <= before + 2 && app.scene.entities.size === 0;
       return { pass, detail: `vao ${before}->${during}->${after} entities=${app.scene.entities.size}` };
     },
 
@@ -522,6 +526,185 @@
         detail: `warnings=${warnings.length} threw=${threw.length}${threw.length ? ' [' + threw.join('; ') + ']' : ''} ` +
           `invalidHitbox=${String(invalidHitbox)} errors=${errDelta} pixelRange=${rendered ? rendered.min.toFixed(0) + '..' + rendered.max.toFixed(0) : 'n/a'} ` +
           `firstWarning=${warnings[0] ? warnings[0].slice(0, 80) : 'none'}`,
+      };
+    },
+
+    // Creative APIs (v2.1): modifier stack + seeded scatter + constraints
+    // (with collection + keyframed target) under live rendering. Each leg
+    // feature-detects: a leg absent from dist is reported as missing in
+    // the detail (and the stage SKIPs clean if none landed yet), a leg
+    // present must produce finite geometry/transforms and a real frame.
+    async creative() {
+      reset();
+      // Logic/finiteness stage, not a beauty shot: low preset + no heavy
+      // post passes keeps SwiftShader frame times (and shader compiles)
+      // from dominating the gauntlet. reset() restores flags next stage.
+      app.setQuality?.('low');
+      app.ssao = false; app.ssr = false; app.volumetric = false;
+      const err0 = window.__ERR.length;
+      const exercised = [], missing = [], problems = [];
+      const finiteArr = (a) => !!a && Array.from(a).every(Number.isFinite);
+      app.spawn({ geo: geo.plane(40, 40, 2), material: material({ color: [0.03, 0.04, 0.06], roughness: 0.5 }), position: [0, 0, 0] });
+
+      // --- modifier stack: mirror -> array -> subdivision on a cube ---
+      let modTris = 0;
+      const applyModifiers = FOUR.applyModifiers || FOUR.Modifiers?.applyModifiers || FOUR.Modifiers?.apply;
+      if (typeof applyModifiers === 'function') {
+        exercised.push('modifiers');
+        try {
+          const g = applyModifiers(geo.cube(), [
+            { type: 'mirror', axis: 'x' },
+            { type: 'array', count: 3, offset: [1.8, 0, 0] },
+            { type: 'subdivision', levels: 1 },
+          ]);
+          modTris = (g?.indices?.length || 0) / 3;
+          if (!finiteArr(g?.positions) || !finiteArr(g?.normals) || modTris <= 12) {
+            problems.push(`modifier geometry tris=${modTris} finite=${finiteArr(g?.positions)}`);
+          } else {
+            app.spawn({ name: 'creative-modifier', geo: g, material: mats[1], position: [-4, 1, -2] });
+          }
+        } catch (e) { problems.push('modifiers threw: ' + (e && e.message || e)); }
+      } else if (typeof FOUR.ModifierStack === 'function' && FOUR.modifiers) {
+        exercised.push('modifiers');
+        try {
+          const e = app.spawn({ name: 'creative-modifier', geo: geo.cube(), material: mats[1], position: [-4, 1, -2] });
+          const stack = new FOUR.ModifierStack(e);
+          stack.add(FOUR.modifiers.mirror({ axis: 'x' }));
+          stack.add(FOUR.modifiers.array({ count: 3, offset: [1.8, 0, 0] }));
+          stack.add(FOUR.modifiers.subdivision({ levels: 1 }));
+          stack.apply();
+          const g = e.mesh?.geo;
+          modTris = (g?.indices?.length || 0) / 3;
+          if (!finiteArr(g?.positions) || modTris <= 12) problems.push(`modifier stack tris=${modTris}`);
+          app.scene.touch?.(e);
+        } catch (e) { problems.push('modifier stack threw: ' + (e && e.message || e)); }
+      } else {
+        missing.push('modifiers');
+      }
+
+      // --- seeded scatter: deterministic points, spawned as instances ---
+      let scatterCount = 0, scatterDeterministic = false;
+      const Procedural = FOUR.Procedural || null;
+      const scatterCall = (seed) => {
+        if (typeof (FOUR.scatterInVolume || Procedural?.scatterInVolume) === 'function') {
+          return (FOUR.scatterInVolume || Procedural.scatterInVolume)({
+            count: 120, seed, bounds: [[-9, 0, -9], [9, 0, 9]],
+          });
+        }
+        if (typeof (FOUR.scatterOnSurface || Procedural?.scatterOnSurface) === 'function') {
+          return (FOUR.scatterOnSurface || Procedural.scatterOnSurface)(geo.plane(18, 18, 1), { count: 120, seed });
+        }
+        if (typeof FOUR.scatter === 'function') return FOUR.scatter({ count: 120, seed, area: [18, 18] });
+        return null;
+      };
+      let probePoints = null;
+      try { probePoints = scatterCall(7); }
+      catch (e) { exercised.push('scatter'); problems.push('scatter threw: ' + (e && e.message || e)); }
+      if (probePoints) {
+        exercised.push('scatter');
+        try {
+          const again = scatterCall(7);
+          const posOf = (p) => p?.position || p?.pos || p;
+          scatterDeterministic = JSON.stringify(probePoints.map(posOf)) === JSON.stringify(again.map(posOf));
+          const transforms = typeof (FOUR.instanceTransforms || Procedural?.instanceTransforms) === 'function'
+            ? (FOUR.instanceTransforms || Procedural.instanceTransforms)(probePoints, { seed: 7, scaleRange: [0.7, 1.4], rotationY: true })
+            : probePoints;
+          const cone = geo.cone(0.18, 0.55, 8);
+          for (const t of transforms) {
+            const p = posOf(t);
+            if (!p || !finiteArr(p)) { problems.push('scatter non-finite point'); break; }
+            const s = Array.isArray(t.scale) ? t.scale[0] : 1;
+            app.spawn({
+              geo: cone, material: mats[scatterCount % mats.length],
+              position: [p[0], (p[1] || 0) + 0.28 * s, p[2]],
+              rotation: Array.isArray(t.rotation) && t.rotation.length === 4 ? t.rotation : [0, 0, 0, 1],
+              scale: [s, s, s],
+            });
+            scatterCount++;
+          }
+          if (!scatterDeterministic) problems.push('scatter same-seed layout differs');
+          if (scatterCount < 60) problems.push(`scatter spawned only ${scatterCount}`);
+        } catch (e) { problems.push('scatter threw: ' + (e && e.message || e)); }
+      } else if (!exercised.includes('scatter')) {
+        missing.push('scatter');
+      }
+
+      // --- constraints: copy + limit + lookAt on a keyframed target ---
+      let lampPos = null, lookDot = null;
+      const crate = app.spawn({ name: 'creative-crate', geo: shared.cube, material: mats[2], position: [3, 0.5, 0] });
+      const lamp = app.spawn({
+        name: 'creative-lamp', geo: shared.sphere,
+        material: material({ color: [1, 0.82, 0.48], emissive: [1, 0.72, 0.32], emissiveIntensity: 2 }),
+        position: [0, 2, 0], scale: [0.7, 0.7, 0.7],
+      });
+      const turret = app.spawn({ name: 'creative-turret', geo: geo.cylinder(0.3, 1.2, 12), material: mats[0], position: [-2, 0.8, 2] });
+      const addConstraint = (entity, type, opts) => {
+        if (typeof app.scene.addConstraint === 'function') return app.scene.addConstraint(entity, { type, ...opts });
+        if (typeof entity.addConstraint === 'function') return entity.addConstraint({ type, ...opts });
+        return null;
+      };
+      let off = () => {};
+      if (typeof app.scene.addConstraint === 'function' || typeof crate.addConstraint === 'function') {
+        exercised.push('constraints');
+        try {
+          const col = app.scene.createCollection?.('Creative');
+          if (col && typeof col.add === 'function') { col.add(crate); col.add(lamp); col.add(turret); exercised.push('collection'); }
+          addConstraint(lamp, 'copyLocation', { target: crate, influence: 0.5 });
+          addConstraint(lamp, 'limitLocation', { min: [-4, 0.4, -4], max: [4, 3.5, 4] });
+          addConstraint(turret, 'lookAt', { target: crate, trackAxis: '-Z', upAxis: 'Y' });
+          if (typeof app.scene.addKeyframeTrack === 'function') {
+            app.scene.addKeyframeTrack(crate, { target: 'position.x', keys: [[0, 3], [2, -3]] });
+            exercised.push('keyframes');
+          }
+          let t = 0;
+          off = app.onFrame((dt) => {
+            t = Math.min(2, t + (Number.isFinite(dt) && dt > 0 ? Math.min(dt, 0.05) : 1 / 60));
+            try { app.scene.evaluate(t); } catch (e) { if (problems.length < 5) problems.push('evaluate threw: ' + (e && e.message || e)); }
+          });
+        } catch (e) { problems.push('constraints threw: ' + (e && e.message || e)); }
+      } else {
+        missing.push('constraints');
+      }
+
+      app.setCamera({ target: [0, 1, 0], dist: 20, yaw: 0.7, pitch: 0.4, fov: 55 });
+      await new Promise((r) => setTimeout(r, 1800));
+      off();
+      try { app.scene.evaluate(2); } catch { /* reported via finite checks */ }
+
+      if (exercised.includes('constraints')) {
+        lampPos = [...lamp.position];
+        const inLimits = lampPos.every(Number.isFinite) &&
+          lampPos[0] >= -4.01 && lampPos[0] <= 4.01 && lampPos[1] >= 0.39 && lampPos[1] <= 3.51;
+        if (!inLimits) problems.push(`lamp outside limits pos=${lampPos.map((v) => v.toFixed(2)).join(',')}`);
+        const [x, y, z, w] = turret.rotation;
+        const fwd = [-2 * (x * z + w * y), -2 * (y * z - w * x), -(1 - 2 * (x * x + y * y))];
+        const dir = [crate.position[0] - turret.position[0], crate.position[1] - turret.position[1], crate.position[2] - turret.position[2]];
+        const len = Math.hypot(...dir) || 1;
+        lookDot = fwd.reduce((sum, v, i) => sum + v * (dir[i] / len), 0);
+        if (!Number.isFinite(lookDot) || lookDot < 0.5) problems.push(`lookAt dot=${lookDot?.toFixed(3)}`);
+      }
+
+      let finiteEntities = 0, totalEntities = 0;
+      for (const e of app.scene.entities.values()) {
+        totalEntities++;
+        if (finiteArr(e.world) && finiteArr(e.position)) finiteEntities++;
+      }
+      if (finiteEntities !== totalEntities) problems.push(`finite entities ${finiteEntities}/${totalEntities}`);
+      const s = sampleFrame();
+      if (!(s.max > 0 && s.range > 5)) problems.push(`frame pixelRange=${s.min.toFixed(0)}..${s.max.toFixed(0)}`);
+      const errDelta = window.__ERR.length - err0;
+      if (errDelta) problems.push(`page errors=${errDelta}`);
+
+      if (!exercised.length) {
+        return { pass: true, detail: `SKIP creative APIs absent in dist (missing=${missing.join(',')}) entities=${totalEntities} finite=${finiteEntities}` };
+      }
+      return {
+        pass: problems.length === 0,
+        detail: `exercised=${exercised.join('+')} missing=${missing.join(',') || 'none'} modTris=${modTris} ` +
+          `scatter=${scatterCount} deterministic=${scatterDeterministic} ` +
+          `lamp=${lampPos ? lampPos.map((v) => v.toFixed(2)).join(',') : 'n/a'} lookDot=${lookDot === null ? 'n/a' : lookDot.toFixed(3)} ` +
+          `entities=${finiteEntities}/${totalEntities} finite pixelRange=${s.min.toFixed(0)}..${s.max.toFixed(0)}` +
+          (problems.length ? ' problems=[' + problems.join('; ') + ']' : ''),
       };
     },
 

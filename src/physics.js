@@ -11,12 +11,30 @@ const GRAV = -9.81;
 const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
 const len3 = (v) => Math.hypot(v[0], v[1], v[2]);
 const finite = (v, d) => (Number.isFinite(v) ? v : d);
-const vec3 = (v, d = [0, 0, 0]) => [
-  finite(v?.[0], d[0]), finite(v?.[1], d[1]), finite(v?.[2], d[2]),
-];
+const MAX_COORD = 1e7;
+const clampMag = (v) => (v < -MAX_COORD ? -MAX_COORD : v > MAX_COORD ? MAX_COORD : v);
+const vec3 = (v, d = [0, 0, 0]) => {
+  const src = v && typeof v === 'object' && !Array.isArray(v) && !ArrayBuffer.isView(v)
+    && ('x' in v || 'y' in v || 'z' in v) ? [v.x, v.y, v.z] : v;
+  return [clampMag(finite(src?.[0], d[0])), clampMag(finite(src?.[1], d[1])), clampMag(finite(src?.[2], d[2]))];
+};
+// User callbacks must never abort a physics step.
+const safeCall = (fn, a, b) => { if (typeof fn === 'function') { try { fn(a, b); } catch { /* game callback error */ } } };
+const safeFilter = (fn, b) => { try { return !!fn(b); } catch { return false; } };
 const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 
 let NEXT_BODY = 1;
+let NEXT_UID = 1; // internal, always unique (user-supplied ids may repeat)
+
+// Collision filtering: `layer` is the bitmask of layers a body belongs to,
+// `mask` is the bitmask of layers it collides with. A pair interacts only
+// when each body's layer is accepted by the other's mask. Defaults (layer 1,
+// mask all bits) collide with everything, as before layers existed.
+const ALL_LAYERS = 0xffffffff;
+const layerBits = (v, d) => (Number.isFinite(v) ? (v >>> 0) : d);
+export const canCollide = (a, b) => !!a && !!b &&
+  (((a.layer ?? 1) >>> 0) & ((b.mask ?? ALL_LAYERS) >>> 0)) !== 0 &&
+  (((b.layer ?? 1) >>> 0) & ((a.mask ?? ALL_LAYERS) >>> 0)) !== 0;
 
 // Capsule segment endpoints for a body/character centred at `pos` whose
 // cylindrical section has half-length `hh` (axis = world Y, always upright).
@@ -56,7 +74,8 @@ function segmentSegment(p1, q1, p2, q2) {
 }
 // Penetration of a sphere vs an AABB box. Normal points box -> sphere.
 function sphereBoxPen(center, radius, box) {
-  const [lo, hi] = box.aabb;
+  const lo = [box.pos[0] - box.half[0], box.pos[1] - box.half[1], box.pos[2] - box.half[2]];
+  const hi = [box.pos[0] + box.half[0], box.pos[1] + box.half[1], box.pos[2] + box.half[2]];
   const c = [clamp(center[0], lo[0], hi[0]), clamp(center[1], lo[1], hi[1]), clamp(center[2], lo[2], hi[2])];
   const d = [center[0] - c[0], center[1] - c[1], center[2] - c[2]];
   const d2 = dot(d, d);
@@ -77,7 +96,8 @@ function sphereBoxPen(center, radius, box) {
 // Closest segment/AABB point pair by a few clamp iterations — exact for floors
 // and walls, sphere-quality at corners.
 function capsuleBoxPen(pos, hh, radius, box) {
-  const [lo, hi] = box.aabb;
+  const lo = [box.pos[0] - box.half[0], box.pos[1] - box.half[1], box.pos[2] - box.half[2]];
+  const hi = [box.pos[0] + box.half[0], box.pos[1] + box.half[1], box.pos[2] + box.half[2]];
   const [a, b] = segEnds(pos, hh);
   let q = closestOnSegment(box.pos, a, b);
   let c = q;
@@ -106,13 +126,14 @@ export class Body {
   constructor(opts = {}) {
     opts = opts && typeof opts === 'object' ? opts : {};
     this.id = opts.id ?? NEXT_BODY++;
+    this._uid = NEXT_UID++;
     this.shape = opts.shape === 'box' || opts.shape === 'capsule' ? opts.shape : 'sphere';
-    this.radius = Math.max(0.001, finite(opts.radius, 0.5));
-    this.half = vec3(opts.half, [0.5, 0.5, 0.5]).map((v) => Math.max(0.001, v));
+    this.radius = Math.min(1e6, Math.max(0.001, finite(opts.radius, 0.5)));
+    this.half = vec3(opts.half, [0.5, 0.5, 0.5]).map((v) => Math.min(1e6, Math.max(0.001, Math.abs(v))));
     // Capsule height is the TOTAL height (cylinder + both caps). Falls back to
     // half[1]*2 so engine.attachBody({shape:'capsule', half}) works as-is.
     const rawHeight = finite(opts.height, opts.half ? this.half[1] * 2 : this.radius * 2 + 1);
-    this.height = Math.max(this.radius * 2, rawHeight);
+    this.height = Math.min(2e6, Math.max(this.radius * 2, finite(rawHeight, this.radius * 2 + 1)));
     this.halfHeight = Math.max(0, this.height / 2 - this.radius); // segment half-length
     this.pos = vec3(opts.pos ?? opts.position);
     this.vel = vec3(opts.vel ?? opts.velocity);
@@ -121,25 +142,34 @@ export class Body {
     const ql = Math.hypot(...this.quat) || 1;
     this.quat = this.quat.map((v) => v / ql);
     this.dynamic = opts.dynamic ?? true;
-    this.mass = Math.max(0.0001, finite(opts.mass, 1));
+    this.mass = Math.min(1e9, Math.max(0.0001, finite(opts.mass, 1)));
     this.invMass = this.dynamic ? 1 / this.mass : 0;
     this.restitution = clamp(finite(opts.restitution, 0.35), 0, 1);
     this.friction = clamp(finite(opts.friction, 0.55), 0, 2);
     this.linearDamping = clamp(finite(opts.linearDamping, 0.02), 0, 1);
     this.angularDamping = clamp(finite(opts.angularDamping, 0.12), 0, 1);
     this.isTrigger = !!opts.isTrigger;
+    this.layer = layerBits(opts.layer ?? opts.collisionLayer, 1);
+    this.mask = layerBits(opts.mask ?? opts.collisionMask, ALL_LAYERS);
+    this.canSleep = opts.canSleep !== false;
+    // Per-body sleep tuning; null falls back to the world's thresholds.
+    this.sleepSpeed = Number.isFinite(opts.sleepSpeed) ? Math.max(0, opts.sleepSpeed) : null;
+    this.sleepTime = Number.isFinite(opts.sleepTime) ? Math.max(0, opts.sleepTime) : null;
     this.entity = opts.entity ?? null;
-    this.onCollide = opts.onCollide || null;
-    this.onTriggerEnter = opts.onTriggerEnter || null;
-    this.onTriggerExit = opts.onTriggerExit || null;
+    this.onCollide = typeof opts.onCollide === 'function' ? opts.onCollide : null;
+    this.onTriggerEnter = typeof opts.onTriggerEnter === 'function' ? opts.onTriggerEnter : null;
+    this.onTriggerExit = typeof opts.onTriggerExit === 'function' ? opts.onTriggerExit : null;
     this.sleeping = false;
     this.sleepTimer = 0;
     this._touching = new Set();
   }
   get position() { return this.pos; }
-  set position(v) { this.pos = vec3(v, this.pos); }
+  set position(v) { this.pos = vec3(v, this.pos); this.wake(); }
   get velocity() { return this.vel; }
-  set velocity(v) { this.vel = vec3(v, this.vel); }
+  set velocity(v) {
+    this.vel = vec3(v, this.vel);
+    if (this.vel[0] || this.vel[1] || this.vel[2]) this.wake();
+  }
   get aabb() {
     const r = this.shape === 'sphere'
       ? [this.radius, this.radius, this.radius]
@@ -153,13 +183,18 @@ export class Body {
   }
   applyImpulse(imp) {
     if (!this.dynamic || !imp) return;
-    this.vel[0] += finite(imp[0], 0) * this.invMass;
-    this.vel[1] += finite(imp[1], 0) * this.invMass;
-    this.vel[2] += finite(imp[2], 0) * this.invMass;
+    this.vel[0] = clampMag(this.vel[0] + clampMag(finite(imp[0], 0)) * this.invMass);
+    this.vel[1] = clampMag(this.vel[1] + clampMag(finite(imp[1], 0)) * this.invMass);
+    this.vel[2] = clampMag(this.vel[2] + clampMag(finite(imp[2], 0)) * this.invMass);
     this.sleeping = false; // note: sleepTimer kept — resting-contact impulses
     // fire every step and must not stop a settled body from sleeping.
   }
   wake() { this.sleeping = false; this.sleepTimer = 0; }
+  // Force applied over dt seconds (default: one 60 Hz tick).
+  applyForce(force, dt = 1 / 60) {
+    if (!force || !Number.isFinite(dt) || dt <= 0) return;
+    this.applyImpulse([finite(force[0], 0) * dt, finite(force[1], 0) * dt, finite(force[2], 0) * dt]);
+  }
   contains(p) {
     if (!p) return false;
     const q = vec3(p, [NaN, NaN, NaN]);
@@ -176,22 +211,54 @@ export class Body {
     return dot(d, d) <= this.radius * this.radius;
   }
   _sanitize() {
-    this.pos = vec3(this.pos);
-    this.vel = vec3(this.vel);
-    this.angVel = vec3(this.angVel);
-    if (!this.quat.every(Number.isFinite) || Math.hypot(...this.quat) < 1e-9) this.quat = [0, 0, 0, 1];
+    // In-place: runs twice per body per step, so no allocation on the happy
+    // path. Public fields may be mutated to NaN/Infinity/huge values; any of
+    // those would poison (or hang) the broadphase.
+    for (const key of ['pos', 'vel', 'angVel']) {
+      const a = this[key];
+      if (!Array.isArray(a) || a.length < 3) { this[key] = vec3(a); continue; }
+      for (let i = 0; i < 3; i++) a[i] = clampMag(finite(a[i], 0));
+    }
+    if (!Array.isArray(this.quat) || this.quat.length < 4
+      || !Number.isFinite(this.quat[0]) || !Number.isFinite(this.quat[1])
+      || !Number.isFinite(this.quat[2]) || !Number.isFinite(this.quat[3])
+      || Math.hypot(this.quat[0], this.quat[1], this.quat[2], this.quat[3]) < 1e-9) this.quat = [0, 0, 0, 1];
+    this.radius = Math.min(1e6, Math.max(0.001, finite(this.radius, 0.5)));
+    if (!Array.isArray(this.half) || this.half.length < 3) this.half = [0.5, 0.5, 0.5];
+    for (let i = 0; i < 3; i++) this.half[i] = Math.min(1e6, Math.max(0.001, Math.abs(finite(this.half[i], 0.5))));
+    this.height = Math.min(2e6, Math.max(this.radius * 2, finite(this.height, this.radius * 2 + 1)));
+    this.halfHeight = Math.max(0, this.height / 2 - this.radius);
+    this.mass = Math.min(1e9, Math.max(0.0001, finite(this.mass, 1)));
+    if (typeof this.onCollide !== 'function') this.onCollide = null;
+    if (typeof this.onTriggerEnter !== 'function') this.onTriggerEnter = null;
+    if (typeof this.onTriggerExit !== 'function') this.onTriggerExit = null;
+    if (!(this._touching instanceof Set)) this._touching = new Set();
+    this.invMass = this.dynamic ? 1 / this.mass : 0; // tracks dynamic/mass edits
+    this.restitution = clamp(finite(this.restitution, 0.35), 0, 1);
+    this.friction = clamp(finite(this.friction, 0.55), 0, 2);
+    this.linearDamping = clamp(finite(this.linearDamping, 0.02), 0, 1);
+    this.angularDamping = clamp(finite(this.angularDamping, 0.12), 0, 1);
+    this.layer = layerBits(this.layer, 1);
+    this.mask = layerBits(this.mask, ALL_LAYERS);
+    if (!this.dynamic) this.sleeping = false;
   }
 }
 
 export class PhysicsWorld {
   constructor(opts = {}) {
     opts = opts && typeof opts === 'object' ? opts : {};
-    this.gravity = opts.gravity ? vec3(opts.gravity, [0, GRAV, 0]) : [0, GRAV, 0];
+    // gravity: array as-is, a number is a downward magnitude, else default.
+    this.gravity = Array.isArray(opts.gravity)
+      ? vec3(opts.gravity, [0, GRAV, 0])
+      : Number.isFinite(opts.gravity) ? [0, -Math.abs(opts.gravity), 0] : [0, GRAV, 0];
     this.bodies = [];
     this.events = [];
     this.iterations = Math.round(clamp(finite(opts.iterations, 4), 1, 12));
-    this.cellSize = Math.max(0.5, finite(opts.cellSize, 5));
+    this.cellSize = Math.min(1e6, Math.max(0.5, finite(opts.cellSize, 5)));
     this.allowSleep = opts.allowSleep !== false;
+    this.sleepSpeed = Math.max(0, finite(opts.sleepSpeed, 0.03)); // m/s
+    this.sleepTime = Math.max(0, finite(opts.sleepTime, 0.6)); // seconds below sleepSpeed
+    this.sleepWakeSpeed = Math.max(0, finite(opts.sleepWakeSpeed, 0.3)); // impact speed that wakes
     this._grid = new Map();
     this._pairs = [];
     this._contactKeys = new Set();
@@ -203,27 +270,53 @@ export class PhysicsWorld {
   }
   addBody(opts) { return this.add(opts); }
   remove(body) {
-    const i = this.bodies.indexOf(body);
+    // Accepts a Body or a user id (first match).
+    const target = body instanceof Body ? body : this.bodies.find((b) => b.id === body);
+    if (!target) return false;
+    const i = this.bodies.indexOf(target);
     if (i >= 0) this.bodies.splice(i, 1);
-    for (const o of this.bodies) o._touching.delete(body?.id);
+    for (const o of this.bodies) {
+      if (o._touching?.delete(target._uid) && o.isTrigger && o.onTriggerExit) safeCall(o.onTriggerExit, target, o);
+    }
+    if (target.isTrigger && target.onTriggerExit) {
+      for (const uid of target._touching) {
+        const other = this.bodies.find((o) => o._uid === uid);
+        if (other) safeCall(target.onTriggerExit, other, target);
+      }
+    }
+    target._touching?.clear();
+    return i >= 0;
   }
-  clear() { this.bodies.length = 0; this.events.length = 0; }
+  clear() {
+    for (const b of [...this.bodies]) this.remove(b);
+    this.events.length = 0;
+    this._pairs = [];
+  }
   step(dt) {
-    dt = clamp(finite(dt, 1 / 60), 0.0001, 1 / 20);
+    dt = clamp(finite(dt, 1 / 60), 0, 1 / 20);
+    if (dt <= 0) return;
+    this.iterations = Math.round(clamp(finite(this.iterations, 4), 1, 12));
+    this.cellSize = Math.min(1e6, Math.max(0.5, finite(this.cellSize, 5)));
+    if (!Array.isArray(this.bodies)) this.bodies = [];
+    if (!Array.isArray(this.events)) this.events = [];
     const g = vec3(this.gravity, [0, GRAV, 0]);
     this.gravity = g;
     for (const b of this.bodies) {
       b._sanitize();
       if (!b.dynamic) continue;
       if (b.sleeping) {
-        // Wake if nothing is near enough to be supporting it any more.
+        // Wake if nothing underneath is supporting it any more (support
+        // removed, slid away, or filtered out by layers). A neighbour beside
+        // or above the body does not count as support. With non-downward
+        // gravity there is no resting support to lose, so stay asleep.
+        if (g[1] > -0.01) continue;
         const [lo, hi] = b.aabb;
         const supported = this.bodies.some((o) => {
-          if (o === b || o.isTrigger) return false;
+          if (o === b || o.isTrigger || !canCollide(b, o)) return false;
           const [olo, ohi] = o.aabb;
-          return olo[0] <= hi[0] + 0.05 && ohi[0] >= lo[0] - 0.05
-            && olo[1] <= hi[1] + 0.05 && ohi[1] >= lo[1] - 0.05
-            && olo[2] <= hi[2] + 0.05 && ohi[2] >= lo[2] - 0.05;
+          return ohi[1] >= lo[1] - 0.1 && ohi[1] <= lo[1] + 0.05
+            && olo[0] <= hi[0] - 0.01 && ohi[0] >= lo[0] + 0.01
+            && olo[2] <= hi[2] - 0.01 && ohi[2] >= lo[2] + 0.01;
         });
         if (supported) continue;
         b.wake();
@@ -252,23 +345,25 @@ export class PhysicsWorld {
     }
     // Sweep stale touches; fire trigger exits for pairs no longer in contact.
     for (const b of this.bodies) {
-      for (const id of [...b._touching]) {
-        const key = b.id < id ? `${b.id}:${id}` : `${id}:${b.id}`;
+      for (const uid of [...b._touching]) {
+        const key = b._uid < uid ? `${b._uid}:${uid}` : `${uid}:${b._uid}`;
         if (this._contactKeys.has(key)) continue;
-        b._touching.delete(id);
+        b._touching.delete(uid);
         if (b.isTrigger && b.onTriggerExit) {
-          const other = this.bodies.find((o) => o.id === id);
-          if (other) b.onTriggerExit(other, b);
+          const other = this.bodies.find((o) => o._uid === uid);
+          if (other) safeCall(b.onTriggerExit, other, b);
         }
       }
     }
     for (const b of this.bodies) {
       b._sanitize();
       if (!b.dynamic || b.sleeping) continue;
+      const speedLimit = b.sleepSpeed ?? this.sleepSpeed;
       const v2 = dot(b.vel, b.vel);
-      if (v2 < 0.0009 && this.allowSleep) {
+      const w2 = dot(b.angVel, b.angVel);
+      if (v2 < speedLimit * speedLimit && w2 < 0.01 && this.allowSleep && b.canSleep) {
         b.sleepTimer += dt;
-        if (b.sleepTimer > 0.6) {
+        if (b.sleepTimer > (b.sleepTime ?? this.sleepTime)) {
           b.sleeping = true;
           b.vel = [0, 0, 0];
           b.angVel = [0, 0, 0];
@@ -282,26 +377,40 @@ export class PhysicsWorld {
     this._grid.clear();
     this._pairs = [];
     const seen = new Set();
+    const large = []; // bodies spanning too many cells pair against everything
+    const consider = (x, y) => {
+      if (x === y || (!x.dynamic && !y.dynamic && !x.isTrigger && !y.isTrigger) || !canCollide(x, y)) return;
+      // A sleeping body resting on a static/sleeping body needs no solver
+      // work (and must not emit a collide event every step). Triggers are
+      // exempt so enter/exit bookkeeping stays exact.
+      if (!x.isTrigger && !y.isTrigger
+        && ((x.sleeping && (!y.dynamic || y.sleeping)) || (y.sleeping && (!x.dynamic || x.sleeping)))) return;
+      const [p, q] = x._uid < y._uid ? [x, y] : [y, x];
+      const pk = `${p._uid}:${q._uid}`;
+      if (seen.has(pk)) return;
+      seen.add(pk);
+      this._pairs.push([p, q]);
+    };
     for (const b of this.bodies) {
       const [lo, hi] = b.aabb;
       const x0 = Math.floor(lo[0] / cs), x1 = Math.floor(hi[0] / cs);
       const y0 = Math.floor(lo[1] / cs), y1 = Math.floor(hi[1] / cs);
       const z0 = Math.floor(lo[2] / cs), z1 = Math.floor(hi[2] / cs);
+      // A floor/wall AABB can span millions of cells; never iterate those.
+      // Cell coords past ~2^31 are unsafe too: at huge magnitudes x++ stops
+      // changing x, which would loop forever.
+      if (Math.abs(x0) > 1e9 || Math.abs(x1) > 1e9 || Math.abs(y0) > 1e9 || Math.abs(y1) > 1e9
+        || Math.abs(z0) > 1e9 || Math.abs(z1) > 1e9
+        || (x1 - x0 + 1) * (y1 - y0 + 1) * (z1 - z0 + 1) > 512) { large.push(b); continue; }
       for (let x = x0; x <= x1; x++) for (let y = y0; y <= y1; y++) for (let z = z0; z <= z1; z++) {
-        const key = `${x},${y},${z}`;
+        const key = ((x * 73856093) ^ (y * 19349663) ^ (z * 83492791)) | 0;
         let cell = this._grid.get(key);
         if (!cell) { cell = []; this._grid.set(key, cell); }
-        for (const other of cell) {
-          if (other === b || (!other.dynamic && !b.dynamic)) continue;
-          const [p, q] = other.id < b.id ? [other, b] : [b, other];
-          const pk = `${p.id}:${q.id}`;
-          if (seen.has(pk)) continue;
-          seen.add(pk);
-          this._pairs.push([p, q]);
-        }
+        for (const other of cell) consider(other, b);
         cell.push(b);
       }
     }
+    for (const b of large) for (const other of this.bodies) consider(b, other);
   }
   // Returns {n, pen} with n pointing a -> b, or null when separated.
   _penetration(a, b) {
@@ -314,12 +423,9 @@ export class PhysicsWorld {
       return { n: [d[0] / dist, d[1] / dist, d[2] / dist], pen: r - dist };
     }
     if (sa === 'box' && sb === 'box') {
-      const [alo, ahi] = a.aabb, [blo, bhi] = b.aabb;
-      const overlap = [
-        Math.min(ahi[0], bhi[0]) - Math.max(alo[0], blo[0]),
-        Math.min(ahi[1], bhi[1]) - Math.max(alo[1], blo[1]),
-        Math.min(ahi[2], bhi[2]) - Math.max(alo[2], blo[2]),
-      ];
+      const overlap = [0, 1, 2].map((i) =>
+        Math.min(a.pos[i] + a.half[i], b.pos[i] + b.half[i])
+        - Math.max(a.pos[i] - a.half[i], b.pos[i] - b.half[i]));
       if (overlap[0] <= 0 || overlap[1] <= 0 || overlap[2] <= 0) return null;
       let axis = 0;
       if (overlap[1] < overlap[axis]) axis = 1;
@@ -368,35 +474,44 @@ export class PhysicsWorld {
     this._contact(a, b, hit.n, hit.pen);
   }
   _contact(a, b, n, pen) {
-    const key = a.id < b.id ? `${a.id}:${b.id}` : `${b.id}:${a.id}`;
+    const key = a._uid < b._uid ? `${a._uid}:${b._uid}` : `${b._uid}:${a._uid}`;
     const firstThisStep = !this._contactKeys.has(key);
     this._contactKeys.add(key);
     if (a.isTrigger || b.isTrigger) {
-      const trig = a.isTrigger ? a : b;
-      const other = a.isTrigger ? b : a;
-      if (!trig._touching.has(other.id)) {
-        trig._touching.add(other.id);
-        if (trig.onTriggerEnter) trig.onTriggerEnter(other, trig);
+      // Both bodies may be triggers; each gets its own enter callback.
+      for (const [trig, other] of [[a, b], [b, a]]) {
+        if (!trig.isTrigger) continue;
+        if (!trig._touching.has(other._uid)) {
+          trig._touching.add(other._uid);
+          safeCall(trig.onTriggerEnter, other, trig);
+        }
+        if (!other.isTrigger) other._touching.add(trig._uid); // trigger other's own pass fires its enter
       }
-      other._touching.add(trig.id);
-      if (firstThisStep) this.events.push({ type: 'trigger', trigger: trig, other });
+      if (firstThisStep) {
+        const trig = a.isTrigger ? a : b;
+        if (this.events.length < 4096) this.events.push({ type: 'trigger', trigger: trig, other: trig === a ? b : a });
+      }
       return;
     }
-    a._touching.add(b.id);
-    b._touching.add(a.id);
-    const invSum = a.invMass + b.invMass;
-    if (invSum <= 0) return;
+    a._touching.add(b._uid);
+    b._touching.add(a._uid);
     const rv = [b.vel[0] - a.vel[0], b.vel[1] - a.vel[1], b.vel[2] - a.vel[2]];
     const vn = dot(rv, n);
-    if (vn < -0.3) { a.wake(); b.wake(); }
+    // A hard impact wakes sleepers; a gentle touch treats a sleeping body
+    // as static instead of shoving it positionally while it stays asleep.
+    if (vn < -this.sleepWakeSpeed) { a.wake(); b.wake(); }
+    const invA = a.sleeping ? 0 : a.invMass;
+    const invB = b.sleeping ? 0 : b.invMass;
+    const invSum = invA + invB;
+    if (invSum <= 0) return;
     const corr = Math.max(pen - 0.0005, 0) * 0.85 / invSum;
-    if (a.dynamic) { a.pos[0] -= n[0] * corr * a.invMass; a.pos[1] -= n[1] * corr * a.invMass; a.pos[2] -= n[2] * corr * a.invMass; }
-    if (b.dynamic) { b.pos[0] += n[0] * corr * b.invMass; b.pos[1] += n[1] * corr * b.invMass; b.pos[2] += n[2] * corr * b.invMass; }
+    if (invA > 0) { a.pos[0] -= n[0] * corr * invA; a.pos[1] -= n[1] * corr * invA; a.pos[2] -= n[2] * corr * invA; }
+    if (invB > 0) { b.pos[0] += n[0] * corr * invB; b.pos[1] += n[1] * corr * invB; b.pos[2] += n[2] * corr * invB; }
     if (vn >= 0) {
       if (firstThisStep) {
-        this.events.push({ type: 'collide', a, b, impulse: 0, normal: [...n] });
-        if (a.onCollide) a.onCollide(b, 0);
-        if (b.onCollide) b.onCollide(a, 0);
+        if (this.events.length < 4096) this.events.push({ type: 'collide', a, b, impulse: 0, normal: [...n], penetration: pen });
+        safeCall(a.onCollide, b, 0);
+        safeCall(b.onCollide, a, 0);
       }
       return;
     }
@@ -405,8 +520,10 @@ export class PhysicsWorld {
     const e = -vn > 1 ? Math.min(a.restitution, b.restitution) : 0;
     const j = -(1 + e) * vn / invSum;
     const imp = [n[0] * j, n[1] * j, n[2] * j];
-    a.applyImpulse([-imp[0], -imp[1], -imp[2]]);
-    b.applyImpulse(imp);
+    a.vel[0] -= imp[0] * invA; a.vel[1] -= imp[1] * invA; a.vel[2] -= imp[2] * invA;
+    b.vel[0] += imp[0] * invB; b.vel[1] += imp[1] * invB; b.vel[2] += imp[2] * invB;
+    if (invA > 0) a.sleeping = false;
+    if (invB > 0) b.sleeping = false;
     const t = [rv[0] - vn * n[0], rv[1] - vn * n[1], rv[2] - vn * n[2]];
     const tl = len3(t);
     if (tl > 1e-5) {
@@ -414,27 +531,64 @@ export class PhysicsWorld {
       const jt = -(rv[0] * tx + rv[1] * ty + rv[2] * tz) / invSum;
       const mu = Math.sqrt(a.friction * b.friction);
       const fj = clamp(jt, -mu * j, mu * j);
-      a.applyImpulse([-tx * fj, -ty * fj, -tz * fj]);
-      b.applyImpulse([tx * fj, ty * fj, tz * fj]);
+      a.vel[0] -= tx * fj * invA; a.vel[1] -= ty * fj * invA; a.vel[2] -= tz * fj * invA;
+      b.vel[0] += tx * fj * invB; b.vel[1] += ty * fj * invB; b.vel[2] += tz * fj * invB;
     }
     if (firstThisStep) {
-      this.events.push({ type: 'collide', a, b, impulse: j, normal: [...n] });
-      if (a.onCollide) a.onCollide(b, j);
-      if (b.onCollide) b.onCollide(a, j);
+      if (this.events.length < 4096) this.events.push({ type: 'collide', a, b, impulse: j, normal: [...n], penetration: pen });
+      safeCall(a.onCollide, b, j);
+      safeCall(b.onCollide, a, j);
     }
   }
-  raycast(origin, dir, maxDist = 100) {
-    if (!origin || !dir) return null;
+  // opts: { mask (layers to hit, default all), includeTriggers (default
+  // true, as before), filter(body) }.
+  raycast(origin, dir, maxDist = 100, opts = {}) {
+    const hits = this._raycastHits(origin, dir, maxDist, opts, true);
+    return hits.length ? hits[0] : null;
+  }
+  raycastAll(origin, dir, maxDist = 100, opts = {}) {
+    return this._raycastHits(origin, dir, maxDist, opts, false);
+  }
+  // Bodies overlapping a sphere (triggers included unless opts says no).
+  overlapSphere(center, radius, opts = {}) {
+    const c = vec3(center, [NaN, NaN, NaN]);
+    const r = finite(radius, NaN);
+    if (!c.every(Number.isFinite) || !(r >= 0)) return [];
+    const mask = layerBits(opts?.mask, ALL_LAYERS);
+    const probe = { shape: 'sphere', pos: c, radius: r, halfHeight: 0, half: [r, r, r] };
+    const filter = typeof opts?.filter === 'function' ? opts.filter : null;
+    return (Array.isArray(this.bodies) ? this.bodies : []).filter((b) => b && ((b.layer ?? 1) & mask) !== 0
+      && (opts?.includeTriggers !== false || !b.isTrigger)
+      && (!filter || safeFilter(filter, b))
+      && this._penetration(probe, b) !== null);
+  }
+  _raycastHits(origin, dir, maxDist = 100, opts = {}, nearestOnly = true) {
+    if (!origin || !dir) return [];
     const o = vec3(origin);
     const raw = vec3(dir);
     const dl = len3(raw);
-    if (dl < 1e-12) return null;
+    if (dl < 1e-12) return [];
     const d = [raw[0] / dl, raw[1] / dl, raw[2] / dl];
-    let best = null, bestT = Math.max(0, finite(maxDist, 100)), bestN = null;
+    const limit = Math.max(0, finite(maxDist, 100));
+    const mask = layerBits(opts?.mask, ALL_LAYERS);
+    const hits = [];
+    const byBody = new Map();
     const consider = (body, t, n) => {
-      if (t !== null && Number.isFinite(t) && t >= 0 && t < bestT) { bestT = t; best = body; bestN = n; }
+      if (t === null || !Number.isFinite(t) || t < 0 || t > limit) return;
+      const hit = {
+        body,
+        point: [o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t],
+        normal: n,
+        distance: t,
+      };
+      if (nearestOnly) { if (!hits.length || t < hits[0].distance) hits[0] = hit; }
+      else if (!byBody.has(body) || t < byBody.get(body).distance) byBody.set(body, hit);
     };
     for (const b of this.bodies) {
+      if (!b.pos?.every(Number.isFinite) || !Number.isFinite(b.radius) || !b.half?.every(Number.isFinite)) continue;
+      if (((b.layer ?? 1) & mask) === 0) continue;
+      if (opts?.includeTriggers === false && b.isTrigger) continue;
+      if (typeof opts?.filter === 'function' && !safeFilter(opts.filter, b)) continue;
       if (b.shape === 'sphere') {
         const oc = [o[0] - b.pos[0], o[1] - b.pos[1], o[2] - b.pos[2]];
         const bq = dot(oc, d);
@@ -500,13 +654,8 @@ export class PhysicsWorld {
         }
       }
     }
-    if (!best) return null;
-    return {
-      body: best,
-      point: [o[0] + d[0] * bestT, o[1] + d[1] * bestT, o[2] + d[2] * bestT],
-      normal: bestN,
-      distance: bestT,
-    };
+    if (!nearestOnly) return [...byBody.values()].sort((x, y) => x.distance - y.distance);
+    return hits;
   }
 }
 
@@ -539,6 +688,12 @@ export class CharacterController {
     this.grounded = false;
     this._input = [0, 0, 0];
     this._facing = [0, 0, -1];
+    this.layer = layerBits(opts.layer ?? opts.collisionLayer, 1);
+    this.mask = layerBits(opts.mask ?? opts.collisionMask, ALL_LAYERS);
+    this.coyoteTime = clamp(finite(opts.coyoteTime, 0.1), 0, 1);
+    this.jumpBufferTime = clamp(finite(opts.jumpBufferTime, 0.12), 0, 1);
+    this._coyote = 0;
+    this._jumpBuffer = 0;
     this._dashVel = [0, 0, 0];
     this._dashTime = 0;
     this._dashCooldown = 0;
@@ -552,25 +707,37 @@ export class CharacterController {
     this.position = vec3(position, this.position);
     this.velocity = [0, 0, 0];
     this.grounded = false;
+    this._coyote = 0;
+    this._jumpBuffer = 0;
     return this;
   }
-  // inputVec: desired move direction (y ignored, magnitude clamped to 1).
-  // With dt, advances one step; without dt, just stores the input.
-  move(inputVec, dt) {
+  _setInput(inputVec) {
     const v = vec3(inputVec);
     v[1] = 0;
     const l = len3(v);
     if (l > 1e-6) this._facing = [v[0] / l, 0, v[2] / l];
     if (l > 1) { v[0] /= l; v[2] /= l; }
     this._input = v;
+  }
+  // inputVec: desired move direction (y ignored, magnitude clamped to 1).
+  // With dt, advances one step; without dt, just stores the input.
+  move(inputVec, dt) {
+    this._setInput(inputVec);
     if (dt != null) this.update(dt);
     return this;
   }
+  // Succeeds on the ground or within coyote time; otherwise the press is
+  // buffered briefly and fires on landing (returns false until it does).
   jump() {
-    if (!this.grounded) return false;
-    this.velocity[1] = this.jumpSpeed;
-    this.grounded = false;
-    return true;
+    if (this.grounded || this._coyote > 0) {
+      this.velocity[1] = this.jumpSpeed;
+      this.grounded = false;
+      this._coyote = 0;
+      this._jumpBuffer = 0;
+      return true;
+    }
+    this._jumpBuffer = this.jumpBufferTime;
+    return false;
   }
   // Fast horizontal burst. power = dash speed (units/s); dir defaults to the
   // current facing. Returns false while on cooldown.
@@ -591,11 +758,23 @@ export class CharacterController {
   }
   update(dt, input) {
     if (input !== undefined) {
-      const v = Array.isArray(input) ? input : (input?.move || input?.axis && [input.axis[0], 0, input.axis[1]] || [input?.x || 0, 0, input?.z || 0]);
-      this._input = vec3(v);
+      const v = Array.isArray(input) ? input
+        : Array.isArray(input?.move) ? input.move
+        : Array.isArray(input?.axis) ? [input.axis[0], 0, input.axis[1]]
+        : [finite(input?.x, 0), 0, finite(input?.z, 0)];
+      this._setInput(v);
       if (input?.jump) this.jump();
     }
     dt = clamp(finite(dt, 1 / 60), 0, 0.25);
+    // Public fields may have been mutated to NaN/huge values.
+    this.radius = Math.min(1e4, Math.max(0.01, finite(this.radius, 0.35)));
+    this.height = Math.min(2e4, Math.max(this.radius * 2, finite(this.height, 1.8)));
+    this.halfHeight = Math.max(0, this.height / 2 - this.radius);
+    this.speed = Math.min(1e4, Math.max(0, finite(this.speed, 6)));
+    this.jumpSpeed = Math.min(1e4, Math.max(0, finite(this.jumpSpeed, 8)));
+    this.gravity = clamp(finite(this.gravity, GRAV), -1e4, 1e4);
+    this.stepHeight = Math.min(1e4, Math.max(0, finite(this.stepHeight, 0.45)));
+    this.dashSpeed = Math.min(1e4, Math.max(0, finite(this.dashSpeed, 14)));
     this.position = vec3(this.position, [0, this.height / 2, 0]);
     this.velocity = vec3(this.velocity);
     if (dt <= 0) return this;
@@ -604,14 +783,27 @@ export class CharacterController {
     const speedNow = Math.max(len3(this.velocity), this._dashTime > 0 ? len3(this._dashVel) : 0, this.speed);
     const sub = Math.round(clamp(Math.ceil((speedNow * dt) / (this.radius * 0.5)), 1, 32));
     const h = dt / sub;
-    for (let i = 0; i < sub; i++) this._substep(h);
+    const obstacles = this._obstacles(); // once per update, not per substep
+    for (let i = 0; i < sub; i++) this._substep(h, obstacles);
+    if (this.grounded) {
+      this._coyote = this.coyoteTime;
+      if (this._jumpBuffer > 0) this.jump();
+    } else {
+      this._coyote = Math.max(0, this._coyote - dt);
+      this._jumpBuffer = Math.max(0, this._jumpBuffer - dt);
+    }
     this.position = vec3(this.position, [0, this.height / 2, 0]);
     this.velocity = vec3(this.velocity);
     return this;
   }
   _obstacles() {
-    if (!this.world?.bodies) return [];
-    return this.world.bodies.filter((b) => !b.dynamic && !b.isTrigger);
+    const out = this._obstacleScratch || (this._obstacleScratch = []);
+    out.length = 0;
+    if (!Array.isArray(this.world?.bodies)) return out;
+    for (const b of this.world.bodies) {
+      if (b && !b.dynamic && !b.isTrigger && canCollide(this, b)) out.push(b);
+    }
+    return out;
   }
   // Penetration of this capsule vs one obstacle; normal points obstacle -> character.
   _penVs(ob) {
@@ -633,7 +825,7 @@ export class CharacterController {
     if (dist < 1e-9) return { n: [0, 1, 0], pen: r };
     return { n: [d[0] / dist, d[1] / dist, d[2] / dist], pen: r - dist };
   }
-  _substep(h) {
+  _substep(h, obstacles = this._obstacles()) {
     this._dashCooldown = Math.max(0, this._dashCooldown - h);
     const dashing = this._dashTime > 0;
     if (dashing) this._dashTime = Math.max(0, this._dashTime - h);
@@ -651,7 +843,6 @@ export class CharacterController {
     this.position[1] += this.velocity[1] * h;
     this.position[2] += this.velocity[2] * h;
     this.grounded = false;
-    const obstacles = this._obstacles();
     for (let it = 0; it < 4; it++) {
       let any = false;
       for (const ob of obstacles) {
@@ -724,5 +915,6 @@ export const Physics = {
   Body,
   RigidBody: Body,
   CharacterController,
-  raycast: (world, o, d, m) => world.raycast(o, d, m),
+  raycast: (world, o, d, m, opts) => world.raycast(o, d, m, opts),
+  canCollide,
 };

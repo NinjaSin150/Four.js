@@ -1,17 +1,24 @@
 # Four.js v2.0.0 — AI cheat sheet
 
 Four.js is a zero-dependency WebGL2 creative 3D game engine (MIT) — general-purpose, not
-fight-only; fighting is one flagship showcase of its skeletal animation. One ES module. VERSION = '2.0.0'.
+fight-only; fighting is one flagship showcase of its skeletal animation. Creative tools:
+modifier stack, seeded procedural scatter, principled + procedural materials,
+collections/constraints/keyframes/drivers, quality + post controls. One ES module. VERSION = '2.0.0'.
 Import: `import { create } from 'four.js'` or `import * as FOUR from 'four.js'`.
 CDN: `https://unpkg.com/four.js@2.0.0/dist/four.js` (ESM) or `dist/four.global.js` (window.FOUR).
-Global compatibility alias: `window.VoltForge` points to the same namespace.
+Lean entry: `import { create } from 'four.js/core'` (dist/four.core.js) — same creative engine
+(renderer/scene/materials/modifiers/procedural/collections/constraints/physics/particles/audio)
+without demos/editor/glTF/animation/combat/fighter/rig, no window.FOUR global install,
+side-effect-free/tree-shakeable. Excluded names throw a clear error and are absent from
+four.core.d.ts; `create({ demo })` / `{ editor: true }` warn and no-op in core.
 
 ## Boot
 ```js
 import { create } from 'four.js';
 const app = create('#canvas', {
-  quality: 'high',     // 'low' | 'medium' | 'high' | 'ultra' (auto-detected if omitted)
-  demo: 'neon',        // 'island' | 'arena' | 'neon' | 'asteroids' | 'none'
+  quality: 'high',     // 'low'|'medium'|'high'|'ultra'|'performance'|'cinematic' (GPU-tier auto if omitted)
+  post: { ssr: false }, // per-pass toggles on top of the preset (see Quality / post)
+  demo: 'neon',        // 'island' | 'arena' | 'neon' | 'asteroids' | 'atelier' | 'fight' | 'none'
   hud: true,           // DOM stats overlay
   adaptive: true,      // dynamic resolution
   controls: true,      // orbit / wheel zoom
@@ -31,7 +38,8 @@ app.onFrame((dt, time, engine) => { /* game loop */ });
 - `engine.attachBody(entity, physicsOpts)` -> Body
 - `engine.remove(entityOrId)`, `engine.clear()`, `engine.dispose()`
 - `engine.setCamera({ pos, lookAt, target, fov, dist, yaw, pitch })`
-- `engine.setQuality('low'|'medium'|'high'|'ultra')`, `engine.setAdaptive(bool)`
+- `engine.setQuality('low'|'medium'|'high'|'ultra'|'performance'|'cinematic')`, `engine.setAdaptive(bool)`
+- `engine.setPost({ bloom, ssao, ssr, volumetric, fxaa, gi, shadows })`, `engine.getPost()`
 - `engine.burst(pos, opts)`, `engine.trail(pos, opts)`
 - `engine.capture()` -> PNG data URL
 - `engine.hitStop(seconds)` freeze-frame impact; `engine.shake(amplitude, duration)` camera shake
@@ -44,7 +52,7 @@ app.onFrame((dt, time, engine) => { /* game loop */ });
 ```js
 const e = app.spawn({
   name: 'Player',
-  geoName: 'Cube',                    // Cube, Sphere, Icosphere, Cylinder, Cone, Torus, TorusKnot, Capsule, Plane
+  geoName: 'Cube',                    // Cube, Box, RoundedBox, Sphere, Icosphere, Cylinder, Cone, Torus, TorusKnot, Capsule, Plane, Tube, Lathe
   // or geo: geo.cube(1, 2, 1) / geometry: myGeo
   material: { color: '#19e6ff', metallic: 0.8, roughness: 0.15, emissive: '#0af', emissiveIntensity: 2 },
   position: [0, 1, 0], rotation: [0, 0, 0, 1], scale: [1, 1, 1],
@@ -54,15 +62,35 @@ const e = app.spawn({
 e.position = [1, 2, 3]; app.scene.touch(e);   // mark transform dirty
 app.scene.find('Player'); app.scene.remove(e);
 ```
-Scene: `add`, `remove`, `clear`, `find`, `childrenOf`, `evaluate`, `worldAABB`, `buildGI`.
+Scene: `add`, `remove`, `clear`, `find`, `childrenOf`, `evaluate(time?)`, `worldAABB`, `buildGI`,
+plus collections/constraints/keyframes/drivers (below). `evaluate` order: keyframes -> drivers ->
+hierarchy -> constraints; finite `time` is deterministic and stored on `scene.time`.
 `scene.sky = { top, bottom, sun, sunIntensity, stars }`; `scene.fog = { density, color }`;
 `scene.background = [r,g,b]`.
 
-## Material (PBR)
+## Material (PBR) + principled + procedural
 `material({ color, metallic, roughness, emissive, emissiveIntensity, opacity, transparent, flat, unlit, side, tex, normalMap, normalScale, castShadow })`
 Colors accept `[r,g,b]` 0..1, `'#rrggbb'`, `'#rgb'` or a named colour.
 Textures: `new Texture('url')` or pass a string / image / canvas. Broken URLs fall back to a checker placeholder.
-`MAT.standard()`, `MAT.metal()`, `MAT.plastic()`, `MAT.glass()`, `MAT.neon()`, `MAT.floor()`, `MAT.sand()`, `MAT.rock()`.
+`principled(props)` = material() with Principled vocabulary: `baseColor, metallic, roughness,
+specular` (IOR level 0..1), `ior, transmission, emission, emissionStrength, alpha, clearcoat,
+clearcoatRoughness, sheen, sheenRoughness, sheenColor, subsurface, subsurfaceColor,
+subsurfaceRadius, anisotropy, normalScale`. Display names auto-map too ("Base Color",
+"Coat Weight", "Transmission Weight", "Specular IOR Level"). All fields plain number/string/[r,g,b].
+Procedural surfaces (fragment-shader evaluated, no texture download):
+`material({ procedural: { type: 'noise'|'voronoi'|'ramp'|'checker'|'brick', scale, strength, detail, seed, contrast, colors: [colorA, colorB] } })`
+noise/voronoi/ramp are world-space seamless (scale = features per world unit);
+checker/brick are UV-space (scale = repeats across UV 0..1).
+Node builders: `noiseTexture({scale,detail,seed,strength})` -> {spec, fac, color};
+`voronoiTexture({scale,detail,seed,strength})` -> {spec, distance, fac, color};
+`colorRamp({input, stops:[[pos,color],...]})` -> {color, fac};
+`principledMaterial(opts)` = principled() consuming ramp/node outputs, e.g.
+`principledMaterial({ baseColor: colorRamp({input: noiseTexture({scale:4}).fac, stops:[[0,'#222'],[1,'#ddd']]}).color, roughnessMap: voronoiTexture({scale:6}).distance })`.
+MAT presets (built via principled, overrides accept principled names):
+`standard, metal, plastic, mattePlastic, glass, ice, floor, sand, rock, armor, carbon,
+obsidian, gold, chrome, brushedMetal, neon, wood, marble, ceramic, rubber, leather,
+copper, water, foliage, skin, velvet, wax, visor` — e.g. `MAT.ceramic({ baseColor: '#f2e8dc', clearcoat: 0.8 })`,
+`MAT.neon(colorOrOpts)`, `MAT.gold({ roughness: 0.3 })`.
 
 ## Lights
 `app.addLight('point', { color: [1, 0.1, 0.6], intensity: 30, range: 18, position: [3, 4, 2] })`
@@ -70,10 +98,93 @@ Textures: `new Texture('url')` or pass a string / image / canvas. Broken URLs fa
 Up to 8 point/spot lights are active per frame (sorted by intensity × range); extras are culled.
 
 
+## Modifiers (non-destructive stack)
+`applyModifiers(geometry, stack)` -> NEW geometry (input never mutated; unknown/malformed
+entries warn + skip, never throw; skin carried/blended where well defined).
+Stack entries: `{ type: 'bevel', amount: 0.06, segments: 2 }` | `['mirror', { axis: 'x' }]` | `'bevel'`.
+Types: `subdivision` {levels 0..3, smooth 0..1}, `mirror` {axis 'x'|'y'|'z', offset/center, merge=true},
+`array` {count, offset, rotation (Euler rad), scale} or {mode:'radial', radius, angle},
+`solidify` {thickness}, `bevel` {amount, segments 1..4} (chamfer; best on convex/low-poly),
+`decimate` {ratio 0..1} or {segments}, `smoothNormals`, `weightedNormals`, `computeNormals`.
+Direct calls: `Modifiers.subdivision(geo, opts)` etc.; `Modifiers.apply === applyModifiers`.
+Usage: `app.spawn({ geometry: applyModifiers(geo.cube(1,1,1), [{type:'bevel',amount:0.06},{type:'subdivision',levels:1}]), material: {...} })`
+Convenience: `new ModifierStack(entity)` + descriptors `modifiers.subdivision/mirror/array/
+solidify/bevel/decimate/smoothNormals/weightedNormals(opts)` (same opts as above, e.g.
+bevel `amount` not `width`, mirror `merge` not `clip`); `stack.add(desc)`,
+`stack.setEnabled(type, bool)`, `stack.apply()` bakes enabled descriptors into entity geometry.
+
+## Procedural scatter (seeded, deterministic)
+Same seed + inputs = same output. Malformed input -> [] / sanitized copy, never throws.
+- `createRNG(seed)` -> rng() [0,1) with `.range(min,max) .int(min,max) .pick(arr) .sign() .bool(p)`
+- `scatterOnSurface(geo, { count, seed })` -> [{position, normal, uv}] area-weighted on triangles
+- `scatterInVolume({ count, seed, bounds })` (alias `scatterInBox`); bounds [[min],[max]] | {min,max} | {center,size}
+- `instanceTransforms(points, { seed, scaleRange: [min,max]|number, rotationY: true|[min,max]|number, alignToNormal })`
+  -> [{position, rotation:[x,y,z,w], scale:[x,y,z]}] — spread into spawn: `app.spawn({ geoName:'Icosphere', ...t })`
+  (shared geo/material => automatic GPU instancing + LOD)
+- `radialArray({ count, radius, center, startAngle, angle, axis, scale })` ring facing outward
+- `gridArray({ cols/rows or nx/ny/nz, spacing, center, scale })`
+- `mergeGeometries(list)`, `transformGeometry(geo, { position, rotation (Euler rad or quat), scale })`
+- Namespace: `Procedural = { createRNG, scatterOnSurface, scatterInVolume, scatterInBox, instanceTransforms, radialArray, gridArray, mergeGeometries, transformGeometry }`
+- Convenience: `seededRandom(seed)` alias of createRNG; `scatter({ count, seed, area: [w,d], minDistance, scale: [min,max], rotationY, y })` -> ground transforms; `createInstances({ geoName|geometry, material, transforms, name, position })` -> one merged Entity for `scene.add(...)`.
+
+## Collections / constraints / keyframes / drivers
+Collections (named groups, shared visibility; deleting one never deletes members):
+`const c = scene.createCollection('Props'); c.add(entityOrIdOrName); c.remove(e); c.entities();`
+`c.setVisible(bool); c.show(); c.hide(); c.toggleVisible(); c.size; c.has(e); c.rename(name)`
+`scene.getCollection(name)`, `scene.findInCollection(name)`, `scene.renameCollection(a,b)`,
+`scene.deleteCollection(name)`. Spawn-time: `entity.collection = 'Props'` / props `{ collection }`.
+Constraints (non-destructive, world-space, blend from remembered base pose):
+`scene.addConstraint(entity, { type, target, influence, axes, min, max, axis, up, offset, enabled })`
+types: `copyLocation, copyRotation, copyScale, limitLocation, limitRotation` (min/max Euler
+DEGREES; limitLocation world units; scalar or [x,y,z], null component = unbounded),
+`dampedTrack, lookAt` (forward = local -Z; axis '+Z'|'-X'|... overrides).
+target: entity | id | name | [x,y,z] point. `scene.constraintsFor(e)`, `scene.removeConstraint(recordOrIdOrEntity)`,
+`scene.clearConstraints(entity?)` (restores base pose).
+Keyframes: `scene.addKeyframeTrack(entity, { target: 'position.y', keys: [[t,v],...], interpolation: 'linear'|'smooth'|'step' })`
+paths dotted: 'position.y', 'rotation.z' (Euler degrees), 'quaternion.x' (raw); end values hold outside range.
+`new KeyframeTrack({ entity, target, keys, interpolation })`, `track.sample(t)` pure/deterministic.
+Drivers: `scene.addDriver(entity, { source, sourcePath, path, expression | scale + offset })`
+source: `() => number` or `{ entity, path }`. `new Driver({...})`.
+Exports: `Collection, SceneCollection, Constraints, constraints, CONSTRAINT_TYPES, KeyframeTrack, Driver, updateConstraints`.
+Convenience: standalone `const col = new Collection('Props'); col.add(e); scene.add(col)`
+(adopted as a scene collection; `SceneCollection` = class from `scene.createCollection`);
+`entity.addConstraint(constraints.copyLocation({target, influence}))` (factories for every
+CONSTRAINT_TYPES entry; `trackAxis` maps to `axis`, lookAt up is `up: [0,1,0]`);
+`entity.keyframe('position', [x,y,z], time)` or `entity.keyframe(path, value, time)`;
+`entity.addDriver(path, { target, path, expression })` (expression: function or safe linear
+string 'x * 0.5 + 1', no eval); `updateConstraints(scene, dt)` = scene.evaluate(scene.time+dt).
+
+## Quality / post controls
+`create('#c', { quality: 'cinematic', post: { ssr: false } })`
+`engine.setQuality('low'|'medium'|'high'|'ultra'|'performance'|'cinematic')` — full preset
+(resolution scale, shadow size, post stack, DPR cap); resets setPost toggles. No explicit
+quality => GPU tier picks low/medium/high. 'performance' keeps bloom+FXAA+shadows+GI, drops
+volumetric/SSAO/SSR, 0.75x resolution. 'cinematic' = everything on, stronger grade.
+`engine.setPost({ bloom, ssao, ssr, volumetric, fxaa, gi, shadows })` — toggle passes on top
+of preset; disabled passes are skipped by renderer (no draw/target), unknown keys warn+ignore.
+`engine.getPost()` -> current toggles. `PRESETS`, `POST_KEYS` exported.
+
+## SHOWDOWN game + fair benchmark (Four.js vs Three.js)
+NEON DRIFT: Crystal Rush — full arena game built in both engines from the IDENTICAL spec
+`examples/showdown-spec.md`: `examples/showdown-four.html`, `examples/showdown-three.html`.
+Hover vehicle, WASD/arrows + Shift boost + Space hop, 24 seeded crystals (mulberry32 seed 1234,
+same placement both engines), 6 drones, 120s timer, HUD/start/pause/game-over, procedural audio,
+particles, cinematic neon. Bench: `?bench=1&seed=1234` auto-start, AI drives same waypoint circuit,
+muted, DPR 1, exposes `window.__GAME_STATS={fps,frameMs,drawCalls,triangles,entities,crystals,score,errors}`
++ `window.__READY`. Matched settings: `?quality=low|medium|high`, `?post=off` disables post for
+fair comparison (never full-post vs plain-forward called fair). Benchmark numbers: see
+docs/benchmark.json + docs/showdown-benchmark.json. Measured Dec 7 2026 (SwiftShader,
+low-sample FPS unreliable): Four wins payload (697,878 B benchmark build vs 2,133,699 B loaded;
+current dist/four.js 740,059 B, four.min.js 437,461 B, lean four.core.js 418,271 B /
+four.core.min.js 258,861 B; no minified
+Three.js vendored, so no minified-vs-minified claim), creative-scene
+draw calls (20 vs 93 fair) and SHOWDOWN load-to-ready (897ms vs 3980ms); Three wins
+software-GL FPS and SHOWDOWN draw calls (94 vs 272 fair) / triangles. No fake victory.
+
 ## General creation (the engine is not fight-only)
 Build scenes with spawn/addLight, PBR material()/MAT presets, geo generators (Cube, Sphere,
 TorusKnot, Capsule, ...), particles (burst/trail), procedural audio (sfx/music), physics,
-SceneEditor, demos (island/arena/neon/asteroids), render modes and GLB export. Rigging/fighting
+SceneEditor, demos (island/arena/neon/asteroids/atelier/fight), render modes and GLB export. Rigging/fighting
 below is one flagship showcase of the skeletal animation system.
 
 ## Render modes (headed / headless / hybrid)
@@ -121,7 +232,12 @@ hero.animator.play('block', { fade: 0.05, layer: 'upper', mask: ['spine', 'armL'
 
 ## Scene editor
 `create('#stage', { editor: true })` or `new SceneEditor(engine)`; toggle overlay with F1 or ~.
-`editor.toggle()`, `editor.show()`, `editor.hide()`, `editor.select(entity)`, `editor.dispose()`.
+`editor.toggle()/show()/hide()`, `editor.select(entityOrIdOrName)`, `editor.setMode('move'|'rotate'|'scale')`,
+`editor.addPrimitive(geoName)`, `editor.addLight(type)`, `editor.duplicateSelected()`, `editor.deleteSelected()`,
+`editor.burst(opts)`, `editor.capture()` -> PNG data URL, `editor.exportCode()` -> rebuild snippet,
+`await editor.exportGLB()` -> ArrayBuffer, `editor.pick(clientX, clientY)`, `editor.refresh()`, `editor.dispose()`.
+Panels: entities/collections, create, gizmo drag (Alt = depth, Shift = fine), transform, constraints,
+material, animation preview (play/pause + clips), lighting, post, particles/audio, export code/.glb/PNG.
 
 ## Physics
 `engine.attachBody(entity, { dynamic, shape: 'sphere'|'box', radius, half, mass, restitution, friction, vel, isTrigger, onCollide, onTriggerEnter, onTriggerExit })`
@@ -146,11 +262,12 @@ One pooled system, one instanced draw call.
 
 ## Audio (procedural, no assets)
 `app.audio.sfx('pickup'|'jump'|'hit'|'laser'|'explosion'|'ui', { pitch })`
-`app.audio.music('synthwave'|'chill')`, `app.audio.stopMusic()`, `app.audio.setMuted(bool)`.
+`app.audio.music('synthwave'|'chill'|'battle'|'ambient'|'arcade')`, `app.audio.stopMusic()`, `app.audio.setMuted(bool)` / `toggleMute()`; `app.audio.theme` = playing theme or null.
 Audio starts after the first user gesture.
 
 ## Post-processing flags (engine properties)
-`bloom`, `ssao`, `ssr`, `volumetric`, `fxaa`, `shadows`, `gi`, `exposure`.
+Prefer `engine.setQuality(...)` / `engine.setPost({...})` / `engine.getPost()` (see Quality / post).
+Raw flags also exist: `bloom`, `ssao`, `ssr`, `volumetric`, `fxaa`, `shadows`, `gi`, `exposure`.
 Quality presets set these automatically; dynamic resolution lowers `engine._resScale` when FPS < 45.
 `engine.renderer.shaderFailures` lists any shader that fell back.
 
@@ -166,21 +283,33 @@ Quality presets set these automatically; dynamic resolution lowers `engine._resS
 `create('#c', { demo: 'arena' })` — Sci-Fi Arena
 `create('#c', { demo: 'neon' })` — Neon District
 `create('#c', { demo: 'asteroids' })` — Asteroid Belt
-`buildDemo(engine, name)` rebuilds a showcase on an existing engine.
+`create('#c', { demo: 'atelier' })` — Atelier Garden (modifiers/scatter/collections; examples/atelier.html)
+`create('#c', { demo: 'fight' })` — Fight showcase
+`buildDemo(engine, name)` rebuilds a showcase on an existing engine. `DEMOS` lists all six.
 
 ## MCP server
 `node mcp/server.js` (stdio, JSON-RPC 2.0). Tools:
 `get_fourjs_docs({ query })`, `list_blender_presets({})`, `capture_screenshot({ url, output })`,
 `check_console_errors({ url })`, `get_v2_api_docs({ topic })` (rig/animator/physics/render-mode/
-glb/combat/editor), `fourjs_fight_codegen({})`, `fourjs_physics_codegen({})`,
+glb/combat/editor/modifier/procedural/material/collection/quality/geometry/particles/audio/core/showdown),
+`fourjs_fight_codegen({})`, `fourjs_physics_codegen({})`,
 `fourjs_render_mode_codegen({ mode })`, plus general-creation tools
-`fourjs_scene_codegen({ theme })`, `fourjs_look_codegen({ mood })`, `fourjs_export_codegen({})`.
+`fourjs_scene_codegen({ theme })`, `fourjs_look_codegen({ mood })`, `fourjs_export_codegen({})`,
+`fourjs_modifier_codegen({ geoName, modifiers })`, `fourjs_procedural_codegen({ geoName, count, seed })`,
+`fourjs_material_codegen({ style, baseColor })`, `fourjs_collection_constraint_codegen({ name })`,
+`fourjs_geometry_codegen({ geoName })`, `fourjs_fx_codegen({ theme })`. Also installed as the
+`fourjs-mcp` bin.
 Screenshot/console tools need Playwright; docs/codegen do not.
 
 ## Repository
-`npm run build` -> dist/four.js, four.min.js, four.global.js, four.global.min.js, four.d.ts, converter/
-`npm test` -> 10-stage torture gauntlet (fails on any console error)
+`npm run build` -> dist/four.js, four.min.js, four.global.js, four.global.min.js, four.core.js,
+four.core.min.js, four.d.ts, four.core.d.ts, converter/
+`npm test` -> 13-stage torture gauntlet (fails on any console error)
 `npm run bench` -> docs/benchmark.json
 `npm run shots` -> examples/screenshots/*.png
 
-License: MIT. Optional Blender converter: GPL-2.0-or-later (Blender is GPL).
+License: MIT. Blender-inspired concepts (modifiers, collections, constraints, keyframes,
+principled materials, scatter) are clean-room reimplementations in original code — no Blender
+source/shaders/assets in the engine. Blender itself is GPL; the optional external .blend
+converter invokes Blender's bpy in a separate process, is GPL-2.0-or-later, and is not linked
+into the MIT engine.

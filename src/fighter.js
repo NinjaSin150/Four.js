@@ -81,12 +81,17 @@ function boneWorldPos(bone, bones, depth = 0) {
 }
 
 function resolveSkeleton(rig, heightHint) {
-  const bones = rig?.bones || rig?.skeleton?.bones || rig?.joints || rig?.boneList || [];
+  const rawBones = rig?.bones || rig?.skeleton?.bones || rig?.joints || rig?.boneList || [];
+  const bones = Array.isArray(rawBones) ? rawBones : [];
   const joints = {}; // canonical -> { index, pos }
   const byCanon = new Map();
   bones.forEach((bone, i) => {
     const key = canon(bone?.name ?? bone?.id ?? i);
-    if (!byCanon.has(key)) byCanon.set(key, { bone, index: bone?.index ?? i });
+    // Skin indices must address a real bone; a bogus bone.index falls back
+    // to the array position instead of skinning to garbage.
+    const idx = Number.isInteger(bone?.index) && bone.index >= 0 && bone.index < bones.length
+      ? bone.index : i;
+    if (!byCanon.has(key)) byCanon.set(key, { bone, index: idx });
   });
   for (const [joint, names] of Object.entries(ALIASES)) {
     for (const n of names) {
@@ -126,13 +131,14 @@ const add = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
 const mul = (a, s) => [a[0] * s, a[1] * s, a[2] * s];
 const lerp3 = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
 const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
-const norm = (a) => { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
+const norm = (a) => { const l = Math.hypot(a[0], a[1], a[2]); return l > 1e-12 && Number.isFinite(l) ? [a[0] / l, a[1] / l, a[2] / l] : [0, 1, 0]; };
 
 class Bucket {
   constructor() { this.pos = []; this.nor = []; this.uv = []; this.idx = []; this.skin = []; }
   vert(p, n, u, v, bone) {
-    this.pos.push(p[0], p[1], p[2]);
-    this.nor.push(n[0], n[1], n[2]);
+    const f = (x) => (Number.isFinite(x) ? Math.min(1e6, Math.max(-1e6, x)) : 0);
+    this.pos.push(f(p[0]), f(p[1]), f(p[2]));
+    this.nor.push(f(n[0]), f(n[1]), f(n[2]));
     this.uv.push(u, v);
     this.skin.push(bone);
     return this.pos.length / 3 - 1;
@@ -197,7 +203,8 @@ class Bucket {
   }
   /** Squashed icosphere shell — pauldrons, helmet dome, knee guards. */
   shell(center, r, scale, bone) {
-    const g = icosphere(r, 1);
+    scale = scale.map((n) => (Number.isFinite(n) && n !== 0 ? n : 1));
+    const g = icosphere(Number.isFinite(r) && r > 0 ? r : 0.01, 1);
     const base = this.pos.length / 3;
     for (let i = 0; i < g.positions.length; i += 3) {
       const p = [center[0] + g.positions[i] * scale[0],
@@ -219,9 +226,11 @@ class Bucket {
     }
     let x0 = 1e9, y0 = 1e9, z0 = 1e9, x1 = -1e9, y1 = -1e9, z1 = -1e9;
     for (let i = 0; i < positions.length; i += 3) {
+      if (!Number.isFinite(positions[i]) || !Number.isFinite(positions[i + 1]) || !Number.isFinite(positions[i + 2])) continue;
       x0 = Math.min(x0, positions[i]); y0 = Math.min(y0, positions[i + 1]); z0 = Math.min(z0, positions[i + 2]);
       x1 = Math.max(x1, positions[i]); y1 = Math.max(y1, positions[i + 1]); z1 = Math.max(z1, positions[i + 2]);
     }
+    if (x0 > x1) { x0 = y0 = z0 = x1 = y1 = z1 = 0; } // empty bucket: finite aabb
     return {
       name, positions, normals: new Float32Array(this.nor), uvs: new Float32Array(this.uv),
       indices: count > 65535 ? new Uint32Array(this.idx) : new Uint16Array(this.idx),
@@ -240,7 +249,13 @@ class Bucket {
  * color: armor plate color, accent: emissive trim color (array/hex/css).
  * Spawn every part with entity.rig = rig (and lod:false) for the full look.
  */
-export function createFighter({ color, accent, height } = {}) {
+export function createFighter(opts = {}) {
+  const { color, accent } = opts && typeof opts === 'object' ? opts : {};
+  // Malformed height (null/NaN/negative/absurd) falls back to the default
+  // humanoid instead of producing a collapsed or gigantic mesh.
+  const rawHeight = opts && typeof opts === 'object' ? opts.height : undefined;
+  const height = Number.isFinite(rawHeight) && rawHeight > 0
+    ? Math.min(20, Math.max(0.1, rawHeight)) : undefined;
   let rig = height ? Rig.humanoid({ height }) : Rig.humanoid();
   rig?.update?.();
   let { joints, boneCount } = resolveSkeleton(rig, height);
@@ -334,10 +349,13 @@ export function createFighter({ color, accent, height } = {}) {
 
   const armorGeo = armor.build('FighterArmor');
   const trimGeo = trim.build('FighterTrim');
-  const armorMat = MAT.armor(color ? { color } : {});
-  const trimMat = MAT.neon({ emissive: accent ?? [0.1, 0.9, 1], emissiveIntensity: 1.75 });
-  // Keep the accent readable for particle bursts / HUD tinting.
+  const colorOk = typeof color === 'string' || Number.isFinite(color) ||
+    (Array.isArray(color) && color.length >= 3 && color.slice(0, 3).every(Number.isFinite));
+  const armorMat = MAT.armor(colorOk ? { color } : {});
+  // Sanitize the accent once and use the same RGB for material + reporting,
+  // so a malformed accent cannot reach the material system raw.
   const accentRGB = colorToRGB(accent ?? [0.1, 0.9, 1], [0.1, 0.9, 1]);
+  const trimMat = MAT.neon({ emissive: accentRGB, emissiveIntensity: 1.75 });
   return {
     rig,
     geometry: armorGeo,

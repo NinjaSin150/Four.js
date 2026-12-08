@@ -37,12 +37,18 @@ function identityInto(o) { return m4.identity(o); }
 function rawXYZ(v) {
   if (v === undefined || v === null) return null;
   if (isObj(v) && 'x' in v) return [v.x, v.y, v.z];
+  if (isObj(v) && (Array.isArray(v) || ArrayBuffer.isView(v) || typeof v.length === 'number')) {
+    return [v[0], v[1], v[2]];
+  }
   if (isObj(v) && typeof v[Symbol.iterator] === 'function') {
-    const a = Array.from(v);
-    return [a[0], a[1], a[2]];
+    const out = [undefined, undefined, undefined];
+    let i = 0;
+    for (const item of v) { if (i >= 3) break; out[i++] = item; } // bounded: huge iterables can't hang us
+    return out;
   }
   return undefined; // present but unreadable
 }
+const clampCoord = (v) => Math.min(1e6, Math.max(-1e6, v));
 
 function sanitizePosition(v, label, warn) {
   const raw = rawXYZ(v);
@@ -50,7 +56,7 @@ function sanitizePosition(v, label, warn) {
   if (raw === undefined) { warn(`${label}: unreadable position, using [0,0,0]`); return [0, 0, 0]; }
   const out = [0, 0, 0];
   for (let i = 0; i < 3; i++) {
-    if (finite(raw[i])) out[i] = raw[i];
+    if (finite(raw[i])) out[i] = clampCoord(raw[i]);
     else if (raw[i] !== undefined) warn(`${label}: non-finite position component ${i}, using 0`);
   }
   return out;
@@ -60,7 +66,11 @@ function sanitizeRotation(v, label, warn) {
   if (v === undefined || v === null) return [0, 0, 0, 1];
   let raw = null;
   if (isObj(v) && 'x' in v) raw = [v.x, v.y, v.z, v.w];
-  else if (isObj(v) && typeof v[Symbol.iterator] === 'function') raw = Array.from(v);
+  else if (isObj(v) && (Array.isArray(v) || ArrayBuffer.isView(v))) raw = [v[0], v[1], v[2], v[3]].slice(0, v.length);
+  else if (isObj(v) && typeof v[Symbol.iterator] === 'function') {
+    raw = [];
+    for (const item of v) { if (raw.length >= 4) break; raw.push(item); }
+  }
   if (!raw || raw.length < 3) { warn(`${label}: unreadable rotation, using identity`); return [0, 0, 0, 1]; }
   if (raw.length === 3) { // Euler degrees [x,y,z] convenience
     if (!raw.every(finite)) warn(`${label}: non-finite Euler rotation, sanitized`);
@@ -141,9 +151,9 @@ export class Bone {
   get local() { return this.localMatrix; }
   get world() { return this.worldMatrix; }
   resetPose() {
-    this.position = [...this.bindPosition];
-    this.rotation = [...this.bindRotation];
-    this.scale = [...this.bindScale];
+    // In-place: callers may hold references to these arrays.
+    for (let i = 0; i < 3; i++) { this.position[i] = this.bindPosition[i]; this.scale[i] = this.bindScale[i]; }
+    for (let i = 0; i < 4; i++) this.rotation[i] = this.bindRotation[i];
     return this;
   }
   /** Partial local pose update; missing fields keep their current value. */
@@ -151,14 +161,28 @@ export class Bone {
     if (!isObj(pose)) return this;
     const quiet = () => {};
     if ('position' in pose || 'translation' in pose) {
-      this.position = sanitizePosition(pose.position ?? pose.translation, this.name, quiet);
+      const v = pose.position ?? pose.translation;
+      if (isObj(v) && finite(v[0]) && finite(v[1]) && finite(v[2])) {
+        this.position[0] = clampCoord(v[0]); this.position[1] = clampCoord(v[1]); this.position[2] = clampCoord(v[2]);
+      } else this.position = sanitizePosition(v, this.name, quiet);
     }
     if ('rotation' in pose || 'quaternion' in pose || 'quat' in pose) {
-      this.rotation = sanitizeRotation(pose.rotation ?? pose.quaternion ?? pose.quat, this.name, quiet);
+      const v = pose.rotation ?? pose.quaternion ?? pose.quat;
+      const len = isObj(v) && finite(v[0]) && finite(v[1]) && finite(v[2]) && finite(v[3])
+        ? Math.hypot(v[0], v[1], v[2], v[3]) : 0;
+      if (len > EPS) {
+        this.rotation[0] = v[0] / len; this.rotation[1] = v[1] / len;
+        this.rotation[2] = v[2] / len; this.rotation[3] = v[3] / len;
+      } else this.rotation = sanitizeRotation(v, this.name, quiet);
     }
     if ('scale' in pose) {
-      const s = sanitizeScale(pose.scale, this.name, quiet);
-      this.scale = s.map((n) => clamp(Math.abs(n), 1e-4, 1e4));
+      const v = pose.scale;
+      if (isObj(v) && finite(v[0]) && finite(v[1]) && finite(v[2])) {
+        for (let i = 0; i < 3; i++) this.scale[i] = clamp(Math.abs(v[i]), 1e-4, 1e4);
+      } else {
+        const sc = sanitizeScale(v, this.name, quiet);
+        for (let i = 0; i < 3; i++) this.scale[i] = clamp(Math.abs(sc[i]), 1e-4, 1e4);
+      }
     }
     return this;
   }
@@ -179,10 +203,14 @@ export function normalizeSkinWeights(skinIndices, skinWeights, boneCount) {
     if (!v || typeof v !== 'object') return [];
     if (Array.isArray(v) && v.length && isObj(v[0]) && typeof v[0][Symbol.iterator] === 'function') {
       const out = [];
-      for (const row of v) { const r = Array.from(row); for (let i = 0; i < 4; i++) out.push(r[i]); }
+      for (const row of v.slice(0, 4000000)) {
+        if (!isObj(row)) { out.push(undefined, undefined, undefined, undefined); continue; }
+        for (let i = 0; i < 4; i++) out.push(row[i]);
+      }
       return out;
     }
-    return Array.from(v);
+    if (ArrayBuffer.isView(v)) return v;
+    return Array.isArray(v) ? v.slice(0, 16000000) : [];
   };
   const idxIn = flatten(skinIndices);
   const wIn = flatten(skinWeights);
@@ -190,7 +218,7 @@ export function normalizeSkinWeights(skinIndices, skinWeights, boneCount) {
   const messages = [];
   const note = (msg) => { warnings++; if (messages.length < 20) messages.push(msg); };
 
-  const vertexCount = Math.ceil(Math.max(idxIn.length, wIn.length) / 4);
+  const vertexCount = Math.min(4000000, Math.ceil(Math.max(idxIn.length, wIn.length) / 4));
   if (idxIn.length && wIn.length && idxIn.length !== wIn.length) {
     note(`skinIndices/skinWeights length mismatch (${idxIn.length} vs ${wIn.length})`);
   }
@@ -266,6 +294,7 @@ export class Rig {
     this.bones = [];
     this.order = []; // bone indices, parents before children
     this.warnings = [];
+    this.warningCount = 0; // total warnings, including any dropped past the cap
     this.hitboxes = [];
     this.hurtboxes = [];
     this.bounds = { min: [0, 0, 0], max: [0, 0, 0], center: [0, 0, 0], radius: 0 };
@@ -291,7 +320,10 @@ export class Rig {
     if (this.bones.length) this._initBoundsFromJoints();
   }
 
-  _warn(msg) { this.warnings.push(String(msg)); }
+  _warn(msg) {
+    this.warningCount++;
+    if (this.warnings.length < 500) this.warnings.push(String(msg));
+  }
 
   _build(opts) {
     const warn = (m) => this._warn(m);
@@ -310,6 +342,7 @@ export class Rig {
       normalizeScale = true;
       if (targetHeight === undefined) targetHeight = opts.normalizeScale;
     }
+    if (finite(targetHeight) && targetHeight > 0) targetHeight = Math.min(1e6, targetHeight);
     if (targetHeight !== undefined && !(finite(targetHeight) && targetHeight > 0)) {
       warn(`invalid targetHeight ${targetHeight}, ignored`);
       targetHeight = undefined;
@@ -331,9 +364,10 @@ export class Rig {
       : Array.isArray(opts.skeleton) ? opts.skeleton : null;
     if (!bonesIn) { warn('no bones array supplied, rig is empty'); return; }
     if (!bonesIn.length) warn('bones array is empty, rig is empty');
+    if (bonesIn.length > 8192) warn(`bones array has ${bonesIn.length} entries; truncating to 8192`);
 
     // --- parse + sanitize each bone ---------------------------------------
-    const raw = bonesIn.map((input, i) => {
+    const raw = bonesIn.slice(0, 8192).map((input, i) => {
       const b = isObj(input) ? input : {};
       if (!isObj(input)) warn(`bone ${i}: not an object, using defaults`);
       let name = typeof b.name === 'string' ? b.name.trim() : '';
@@ -569,7 +603,9 @@ export class Rig {
     if (typeof nameOrIndex === 'string' && this._boneMap.has(nameOrIndex)) {
       return this._boneMap.get(nameOrIndex);
     }
-    if (nameOrIndex instanceof Bone) return this.boneIndex(nameOrIndex.index);
+    if (nameOrIndex instanceof Bone) {
+      return this.bones[nameOrIndex.index] === nameOrIndex ? nameOrIndex.index : -1;
+    }
     return -1;
   }
 
@@ -580,25 +616,41 @@ export class Rig {
    */
   setPose(pose) {
     if (!isObj(pose)) { this._warn('setPose: pose is not an object, ignored'); return this; }
-    const entries = Array.isArray(pose)
-      ? pose.map((entry, i) => [i, entry])
-      : Object.entries(pose);
-    for (const [key, entry] of entries) {
+    const keys = Array.isArray(pose) ? pose.map((_, i) => i) : Object.keys(pose);
+    for (const key of keys) {
+      const entry = pose[key];
       if (entry === null || entry === undefined) continue;
-      const bone = this.getBone(key);
+      const bone = typeof key === 'string' && this._boneMap.has(key)
+        ? this.bones[this._boneMap.get(key)] : this.getBone(key);
       if (!bone) { this._warn(`setPose: unknown bone "${key}", skipped`); continue; }
       if (!isObj(entry)) { this._warn(`setPose: pose for "${bone.name}" is not an object, skipped`); continue; }
       const warn = (m) => this._warn(m);
+      // Fast path (the per-frame Animator case): finite arrays are copied
+      // component-wise into the bone's existing arrays, no allocation.
       if ('position' in entry || 'translation' in entry) {
-        bone.position = sanitizePosition(entry.position ?? entry.translation, `bone "${bone.name}"`, warn);
+        const v = entry.position ?? entry.translation;
+        if (isObj(v) && finite(v[0]) && finite(v[1]) && finite(v[2])) {
+          bone.position[0] = clampCoord(v[0]); bone.position[1] = clampCoord(v[1]); bone.position[2] = clampCoord(v[2]);
+        } else bone.position = sanitizePosition(v, `bone "${bone.name}"`, warn);
       }
       if ('rotation' in entry || 'quaternion' in entry || 'quat' in entry) {
-        bone.rotation = sanitizeRotation(entry.rotation ?? entry.quaternion ?? entry.quat, `bone "${bone.name}"`, warn);
+        const v = entry.rotation ?? entry.quaternion ?? entry.quat;
+        const len = isObj(v) && finite(v[0]) && finite(v[1]) && finite(v[2]) && finite(v[3])
+          ? Math.hypot(v[0], v[1], v[2], v[3]) : 0;
+        if (len > EPS) {
+          bone.rotation[0] = v[0] / len; bone.rotation[1] = v[1] / len;
+          bone.rotation[2] = v[2] / len; bone.rotation[3] = v[3] / len;
+        } else bone.rotation = sanitizeRotation(v, `bone "${bone.name}"`, warn);
       }
       if ('scale' in entry) {
-        const s = sanitizeScale(entry.scale, `bone "${bone.name}"`, warn);
-        if (s.some((n) => n < 0)) warn(`bone "${bone.name}": negative pose scale made positive`);
-        bone.scale = s.map((n) => clamp(Math.abs(n), 1e-4, 1e4));
+        const v = entry.scale;
+        if (isObj(v) && finite(v[0]) && finite(v[1]) && finite(v[2])) {
+          for (let i = 0; i < 3; i++) bone.scale[i] = clamp(Math.abs(v[i]), 1e-4, 1e4);
+        } else {
+          const sc = sanitizeScale(v, `bone "${bone.name}"`, warn);
+          if (sc.some((n) => n < 0)) warn(`bone "${bone.name}": negative pose scale made positive`);
+          for (let i = 0; i < 3; i++) bone.scale[i] = clamp(Math.abs(sc[i]), 1e-4, 1e4);
+        }
       }
     }
     return this.update();
@@ -608,7 +660,9 @@ export class Rig {
   getPose() {
     const out = {};
     for (const b of this.bones) {
-      out[b.name] = { position: [...b.position], rotation: [...b.rotation], scale: [...b.scale] };
+      const entry = { position: [...b.position], rotation: [...b.rotation], scale: [...b.scale] };
+      if (b.name === '__proto__') Object.defineProperty(out, b.name, { value: entry, writable: true, enumerable: true, configurable: true });
+      else out[b.name] = entry;
     }
     return out;
   }
@@ -630,7 +684,7 @@ export class Rig {
         identityInto(this._rootMatrix);
         this._rootWarned = false;
       } else if (isObj(rootMatrix) && rootMatrix.length >= 16 &&
-                 Array.from({ length: 16 }, (_, i) => rootMatrix[i]).every(finite)) {
+                 (() => { for (let i = 0; i < 16; i++) if (!finite(rootMatrix[i])) return false; return true; })()) {
         for (let i = 0; i < 16; i++) this._rootMatrix[i] = rootMatrix[i];
         this._rootWarned = false;
       } else if (!this._rootWarned) {
@@ -638,9 +692,30 @@ export class Rig {
         this._rootWarned = true;
       }
     }
+    if (!Array.isArray(this.bones)) this.bones = [];
+    if (!Array.isArray(this.order)) this.order = this.bones.map((b) => b.index);
+    if (!(this.skinMatrices instanceof Float32Array) || this.skinMatrices.length < this.bones.length * 16) {
+      this.skinMatrices = new Float32Array(this.bones.length * 16);
+    }
     for (const i of this.order) {
       const bone = this.bones[i];
       if (!bone) continue;
+      // Direct mutation to NaN/huge TRS must not poison skin matrices.
+      if (!Array.isArray(bone.position) || !finite(bone.position[0]) || !finite(bone.position[1]) || !finite(bone.position[2])) {
+        bone.position = sanitizePosition(bone.position, bone.name, () => {});
+      } else {
+        bone.position[0] = clampCoord(bone.position[0]);
+        bone.position[1] = clampCoord(bone.position[1]);
+        bone.position[2] = clampCoord(bone.position[2]);
+      }
+      if (!Array.isArray(bone.rotation) || !finite(bone.rotation[0]) || !finite(bone.rotation[1])
+        || !finite(bone.rotation[2]) || !finite(bone.rotation[3])
+        || Math.hypot(bone.rotation[0], bone.rotation[1], bone.rotation[2], bone.rotation[3]) < EPS) {
+        bone.rotation = sanitizeRotation(bone.rotation, bone.name, () => {});
+      }
+      if (!Array.isArray(bone.scale) || !finite(bone.scale[0]) || !finite(bone.scale[1]) || !finite(bone.scale[2])) {
+        bone.scale = sanitizeScale(bone.scale, bone.name, () => {});
+      }
       m4.fromTRS(bone.localMatrix, bone.position, bone.rotation, bone.scale);
       if (bone.parentIndex >= 0 && this.bones[bone.parentIndex]) {
         m4.mul(bone.worldMatrix, this.bones[bone.parentIndex].worldMatrix, bone.localMatrix);
@@ -650,13 +725,39 @@ export class Rig {
       m4.mul(bone.skinMatrix, bone.worldMatrix, bone.inverseBindMatrix);
       this.skinMatrices.set(bone.skinMatrix, i * 16);
     }
-    for (const box of [...this.hitboxes, ...this.hurtboxes]) {
-      const bone = this.bones[box.boneIndex];
-      if (!bone) continue;
-      const p = m4.transformPoint(bone.worldMatrix, box.offset);
-      box.position[0] = p[0]; box.position[1] = p[1]; box.position[2] = p[2];
+    for (const list of [this.hitboxes, this.hurtboxes]) {
+      if (!Array.isArray(list)) continue;
+      for (const box of list) {
+        if (!box || typeof box !== 'object' || !Array.isArray(box.offset) || !Array.isArray(box.position)) continue;
+        const bone = this.bones[box.boneIndex];
+        if (bone) this._updateBoxWorld(box, bone);
+      }
     }
     return this;
+  }
+
+  /** Refresh a hit/hurt box's world shape from its bone (no allocation). */
+  _updateBoxWorld(box, bone) {
+    const m = bone.worldMatrix;
+    const put = (off, out) => {
+      const w = m[3] * off[0] + m[7] * off[1] + m[11] * off[2] + m[15] || 1;
+      out[0] = (m[0] * off[0] + m[4] * off[1] + m[8] * off[2] + m[12]) / w;
+      out[1] = (m[1] * off[0] + m[5] * off[1] + m[9] * off[2] + m[13]) / w;
+      out[2] = (m[2] * off[0] + m[6] * off[1] + m[10] * off[2] + m[14]) / w;
+    };
+    put(box.offset, box.position);
+    if (box.shape === 'capsule' && box.offsetB && box.positionB) put(box.offsetB, box.positionB);
+    if (box.shape === 'box' && box.axes && box.worldHalfExtents) {
+      // World axes = normalized matrix columns; authored half extents scale
+      // by each column's length (bone scale), so the OBB tracks the bone.
+      for (let c = 0; c < 3; c++) {
+        const x = m[c * 4], y = m[c * 4 + 1], z = m[c * 4 + 2];
+        const len = Math.hypot(x, y, z);
+        const inv = len > EPS ? 1 / len : 0;
+        box.axes[c][0] = x * inv; box.axes[c][1] = y * inv; box.axes[c][2] = z * inv;
+        box.worldHalfExtents[c] = box.halfExtents[c] * (len > EPS ? len : 1);
+      }
+    }
   }
 
   /**
@@ -731,25 +832,80 @@ export class Rig {
       while (list.some((b) => b.name === `${name}.${n}`)) n++;
       name = `${name}.${n}`;
     }
-    const p = m4.transformPoint(bone.worldMatrix, offset);
+    // Shape: 'sphere' (default), 'capsule' (offset..offsetB swept by
+    // radius; or offset + axis*length), 'box'/'obb' (halfExtents, or size).
+    let shape = typeof o.shape === 'string' ? o.shape.toLowerCase() : 'sphere';
+    if (shape === 'obb') shape = 'box';
+    if (shape !== 'sphere' && shape !== 'capsule' && shape !== 'box') {
+      warn(`attach box on "${bone.name}": unknown shape "${o.shape}", using sphere`);
+      shape = 'sphere';
+    }
     const box = {
       bone: bone.name,
       boneIndex: bone.index,
       radius,
       offset,
       active: o.active !== false,
-      position: [p[0], p[1], p[2]],
+      position: [0, 0, 0],
       kind,
       name,
+      shape,
     };
+    if (shape === 'capsule') {
+      if (o.offsetB !== undefined || o.endOffset !== undefined || o.end !== undefined) {
+        box.offsetB = sanitizePosition(o.offsetB ?? o.endOffset ?? o.end, `${kind}box end on "${bone.name}"`, warn);
+      } else {
+        const axis = sanitizePosition(o.axis ?? [0, 1, 0], `${kind}box axis on "${bone.name}"`, warn);
+        const alen = Math.hypot(axis[0], axis[1], axis[2]) || 1;
+        const length = clamp(num(o.length, radius * 2), 0, 100);
+        box.offsetB = offset.map((n, i) => n + (axis[i] / alen) * length);
+      }
+      box.positionB = [0, 0, 0];
+    } else if (shape === 'box') {
+      const rawHalf = o.halfExtents ?? o.extents ??
+        (o.size !== undefined ? sanitizePosition(o.size, `${kind}box size on "${bone.name}"`, warn).map((n) => n / 2) : undefined);
+      const half = sanitizePosition(rawHalf ?? [radius, radius, radius], `${kind}box halfExtents on "${bone.name}"`, warn);
+      box.halfExtents = half.map((n) => clamp(Math.abs(n), 0.001, 100));
+      box.worldHalfExtents = [...box.halfExtents];
+      box.axes = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+      // Bounding-sphere radius, so sphere-only consumers still cover the box.
+      box.radius = Math.hypot(box.halfExtents[0], box.halfExtents[1], box.halfExtents[2]);
+    }
+    // Combat fields pass through so attach-time tuning works without
+    // CombatSystem having to stamp them on afterwards.
+    if (finite(o.damage)) box.damage = o.damage;
+    if (finite(o.cooldown) && o.cooldown >= 0) box.cooldown = o.cooldown;
+    if (o.knockback !== undefined) box.knockback = o.knockback;
+    this._updateBoxWorld(box, bone);
     list.push(box);
     return box;
   }
 
-  /** Attach a spherical hitbox to a bone. Invalid bone warns, returns null. */
+  /** Remove a hitbox by name or object. Returns true if one was removed. */
+  removeHitbox(nameOrBox) { return this._removeBox(this.hitboxes, nameOrBox); }
+  /** Remove a hurtbox by name or object. Returns true if one was removed. */
+  removeHurtbox(nameOrBox) { return this._removeBox(this.hurtboxes, nameOrBox); }
+  _removeBox(list, nameOrBox) {
+    const i = list.findIndex((b) => b === nameOrBox || b.name === nameOrBox);
+    if (i < 0) return false;
+    list.splice(i, 1);
+    return true;
+  }
+  /** Remove all boxes (or only 'hit' / 'hurt'). Returns how many were removed. */
+  clearBoxes(kind) {
+    let n = 0;
+    if (kind !== 'hurt') { n += this.hitboxes.length; this.hitboxes.length = 0; }
+    if (kind !== 'hit') { n += this.hurtboxes.length; this.hurtboxes.length = 0; }
+    return n;
+  }
+
+  /** Attach a hitbox to a bone: opts {radius, offset, active, name,
+   *  shape:'sphere'|'capsule'|'box', offsetB|axis+length (capsule),
+   *  halfExtents|size (box), damage, knockback, cooldown}.
+   *  Invalid bone warns, returns null. */
   attachHitbox(boneName, opts = {}) { return this._attachBox('hit', boneName, opts); }
 
-  /** Attach a spherical hurtbox to a bone. Invalid bone warns, returns null. */
+  /** Attach a hurtbox to a bone (same opts as attachHitbox). */
   attachHurtbox(boneName, opts = {}) { return this._attachBox('hurt', boneName, opts); }
 
   /**
@@ -778,8 +934,8 @@ export class Rig {
   _updateBounds(positions, skinIndices, skinWeights) {
     this.update();
     let warningCount = 0;
-    const vertexCount = isObj(positions) && typeof positions.length === 'number'
-      ? Math.floor(positions.length / 3) : 0;
+    const vertexCount = isObj(positions) && typeof positions.length === 'number' && Number.isFinite(positions.length)
+      ? Math.min(4000000, Math.floor(positions.length / 3)) : 0;
     if (!vertexCount) {
       this.boundsWarningCount = 1;
       this._warn('updateBounds: no positions supplied, bounds reset');
@@ -891,8 +1047,9 @@ export class Rig {
     const o = isObj(opts) ? opts : {};
     let height = o.height ?? o.targetHeight ?? 1.8;
     if (!(finite(height) && height > 0)) height = 1.8;
+    height = Math.min(100, Math.max(0.01, height));
     let factor = height / 1.8;
-    if (finite(o.scale) && o.scale > 0) factor *= o.scale;
+    if (finite(o.scale) && o.scale > 0) factor *= Math.min(100, Math.max(0.001, o.scale));
     const rootPos = sanitizePosition(o.position, 'humanoid root', () => {})
       .map((n) => n / factor);
     const B = (name, parent, position) => ({ name, parent, position });

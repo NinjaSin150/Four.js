@@ -27,15 +27,17 @@ const pages = [
   ['asteroids', 'examples/asteroids.html', 2600],
   ['game-four', 'examples/game-four.html', 3200],
   ['game-three', 'examples/game-three.html', 3200],
+  ['atelier', 'examples/atelier.html', 4200],
+  ['fight-v2', 'examples/fight.html', 4200],
 ];
 for (const [name, path, wait] of pages) {
-  const page = await browser.newPage({ viewport: { width: 1600, height: 900 }, deviceScaleFactor: 1 });
+  const page = await browser.newPage({ viewport: { width: 1280, height: 720 }, deviceScaleFactor: 1 });
   const errors = [];
   page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
   page.on('pageerror', (e) => errors.push(e.message));
   await page.goto(`http://127.0.0.1:${PORT}/${path}?q=high`);
   await page.waitForTimeout(wait);
-  await page.screenshot({ path: join(OUT, `${name}.png`) });
+  await page.screenshot({ path: join(OUT, `${name}.png`), timeout: 90000 });
   console.log(`${name}.png`, errors.length ? `ERRORS: ${errors.join(' | ')}` : 'ok');
   await page.close();
 }

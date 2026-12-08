@@ -1,0 +1,6 @@
+# Raw wasm32 target: export linear memory so JS can place Float32Array
+# views directly over kernel buffers (zero-copy persistent buffers).
+# SIMD is opt-in via scripts/build-wasm.mjs --simd (RUSTFLAGS), so the
+# default artifact instantiates on any engine with WebAssembly MVP.
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "link-arg=--export-memory"]

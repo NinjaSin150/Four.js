@@ -1,0 +1,668 @@
+{
+  "generated": "2026-12-08T03:39:47.807Z",
+  "methodology": "Deterministic seeded workloads (rust/bench-harness.mjs), identical in Node and Chromium. Warmup, then JS/copy/ptr measured interleaved in rotating order (11 rounds, ~30ms samples); minimum per-call time reported (least-contaminated estimate on a shared CPU). Stateful kernels reset mutable buffers from a snapshot before every call on all paths equally (prevents f32/f64 workload divergence). wasmCopy = copy-in + kernel + copy-out through scratch buffers; wasmPtr = zero-copy on buffers resident in WASM memory. Speedup > 1 means WASM faster. A path is only recommended where speedup > 1.15 (margin above noise).",
+  "environment": {
+    "node": "v24.22.1",
+    "platform": "linux x64",
+    "cpu": "AMD EPYC 9D25 126-Core Processor",
+    "cpuCount": 4,
+    "note": "Shared VM CPU; absolute ms will differ on user hardware, crossover sizes are the durable result."
+  },
+  "instantiation": {
+    "moduleBytes": 33830,
+    "compileMsMedian": 0.4641960000008112,
+    "instantiateMsMedian": 0.117285999993328,
+    "totalMsMedian": 1.1865400000096997,
+    "note": "One-time cost at load; compile is async and does not block first frame if started early. Browsers may cache compiled code across visits."
+  },
+  "boundary": {
+    "emptyCallNsMedianApprox": 349.2717050000647,
+    "copy1MiBRoundTripMs": 0.18708846500005166,
+    "copyGiBPerSec": 10.43958001365536,
+    "note": "Boundary call itself is sub-microsecond including the JS wrapper; the real cost of the copy path is memcpy of input/output buffers, which is why thresholds exist and the ptr path is preferred per-frame."
+  },
+  "node": {
+    "rows": [
+      {
+        "kernel": "particles",
+        "n": 64,
+        "jsMs": 0.0058,
+        "wasmCopyMs": 0.0046,
+        "wasmPtrMs": 0.0032,
+        "copySpeedup": 1.26,
+        "ptrSpeedup": 1.78
+      },
+      {
+        "kernel": "particles",
+        "n": 256,
+        "jsMs": 0.0222,
+        "wasmCopyMs": 0.0138,
+        "wasmPtrMs": 0.012,
+        "copySpeedup": 1.6,
+        "ptrSpeedup": 1.84
+      },
+      {
+        "kernel": "particles",
+        "n": 1024,
+        "jsMs": 0.3094,
+        "wasmCopyMs": 0.0506,
+        "wasmPtrMs": 0.0476,
+        "copySpeedup": 6.11,
+        "ptrSpeedup": 6.5
+      },
+      {
+        "kernel": "particles",
+        "n": 4096,
+        "jsMs": 0.5181,
+        "wasmCopyMs": 0.2013,
+        "wasmPtrMs": 0.2007,
+        "copySpeedup": 2.57,
+        "ptrSpeedup": 2.58
+      },
+      {
+        "kernel": "particles",
+        "n": 16384,
+        "jsMs": 2.4524,
+        "wasmCopyMs": 2.0096,
+        "wasmPtrMs": 1.9479,
+        "copySpeedup": 1.22,
+        "ptrSpeedup": 1.26
+      },
+      {
+        "kernel": "particles",
+        "n": 65536,
+        "jsMs": 9.8048,
+        "wasmCopyMs": 8.6841,
+        "wasmPtrMs": 23.2764,
+        "copySpeedup": 1.13,
+        "ptrSpeedup": 0.42
+      },
+      {
+        "kernel": "physics",
+        "n": 16,
+        "jsMs": 0.002,
+        "wasmCopyMs": 0.0018,
+        "wasmPtrMs": 0.0013,
+        "copySpeedup": 1.17,
+        "ptrSpeedup": 1.57
+      },
+      {
+        "kernel": "physics",
+        "n": 64,
+        "jsMs": 0.0206,
+        "wasmCopyMs": 0.0132,
+        "wasmPtrMs": 0.0121,
+        "copySpeedup": 1.56,
+        "ptrSpeedup": 1.7
+      },
+      {
+        "kernel": "physics",
+        "n": 128,
+        "jsMs": 0.0762,
+        "wasmCopyMs": 0.0451,
+        "wasmPtrMs": 0.049,
+        "copySpeedup": 1.69,
+        "ptrSpeedup": 1.55
+      },
+      {
+        "kernel": "physics",
+        "n": 256,
+        "jsMs": 0.2801,
+        "wasmCopyMs": 0.1668,
+        "wasmPtrMs": 0.33,
+        "copySpeedup": 1.68,
+        "ptrSpeedup": 0.85
+      },
+      {
+        "kernel": "physics",
+        "n": 512,
+        "jsMs": 2.969,
+        "wasmCopyMs": 0.6201,
+        "wasmPtrMs": 0.6183,
+        "copySpeedup": 4.79,
+        "ptrSpeedup": 4.8
+      },
+      {
+        "kernel": "physics",
+        "n": 1024,
+        "jsMs": 4.4137,
+        "wasmCopyMs": 2.3884,
+        "wasmPtrMs": 2.3949,
+        "copySpeedup": 1.85,
+        "ptrSpeedup": 1.84
+      },
+      {
+        "kernel": "worldMatrices",
+        "n": 16,
+        "jsMs": 0.0023,
+        "wasmCopyMs": 0.0011,
+        "wasmPtrMs": 0.0008,
+        "copySpeedup": 2.03,
+        "ptrSpeedup": 3
+      },
+      {
+        "kernel": "worldMatrices",
+        "n": 64,
+        "jsMs": 0.0049,
+        "wasmCopyMs": 0.0037,
+        "wasmPtrMs": 0.0031,
+        "copySpeedup": 1.33,
+        "ptrSpeedup": 1.56
+      },
+      {
+        "kernel": "worldMatrices",
+        "n": 256,
+        "jsMs": 0.0194,
+        "wasmCopyMs": 0.0136,
+        "wasmPtrMs": 0.017,
+        "copySpeedup": 1.42,
+        "ptrSpeedup": 1.14
+      },
+      {
+        "kernel": "worldMatrices",
+        "n": 1024,
+        "jsMs": 0.0771,
+        "wasmCopyMs": 0.053,
+        "wasmPtrMs": 0.05,
+        "copySpeedup": 1.46,
+        "ptrSpeedup": 1.54
+      },
+      {
+        "kernel": "worldMatrices",
+        "n": 4096,
+        "jsMs": 0.3102,
+        "wasmCopyMs": 0.2117,
+        "wasmPtrMs": 0.2011,
+        "copySpeedup": 1.47,
+        "ptrSpeedup": 1.54
+      },
+      {
+        "kernel": "worldMatrices",
+        "n": 16384,
+        "jsMs": 1.2646,
+        "wasmCopyMs": 0.8789,
+        "wasmPtrMs": 0.8497,
+        "copySpeedup": 1.44,
+        "ptrSpeedup": 1.49
+      },
+      {
+        "kernel": "skinPalette",
+        "n": 16,
+        "jsMs": 0.0007,
+        "wasmCopyMs": 0.0008,
+        "wasmPtrMs": 0.0005,
+        "copySpeedup": 0.79,
+        "ptrSpeedup": 1.35
+      },
+      {
+        "kernel": "skinPalette",
+        "n": 64,
+        "jsMs": 0.003,
+        "wasmCopyMs": 0.0023,
+        "wasmPtrMs": 0.0049,
+        "copySpeedup": 1.27,
+        "ptrSpeedup": 0.6
+      },
+      {
+        "kernel": "skinPalette",
+        "n": 128,
+        "jsMs": 0.0056,
+        "wasmCopyMs": 0.0043,
+        "wasmPtrMs": 0.0042,
+        "copySpeedup": 1.3,
+        "ptrSpeedup": 1.32
+      },
+      {
+        "kernel": "skinPalette",
+        "n": 256,
+        "jsMs": 0.0104,
+        "wasmCopyMs": 0.0238,
+        "wasmPtrMs": 0.0076,
+        "copySpeedup": 0.44,
+        "ptrSpeedup": 1.38
+      },
+      {
+        "kernel": "skinPalette",
+        "n": 1024,
+        "jsMs": 0.0403,
+        "wasmCopyMs": 0.0856,
+        "wasmPtrMs": 0.0276,
+        "copySpeedup": 0.47,
+        "ptrSpeedup": 1.46
+      },
+      {
+        "kernel": "skinVertices",
+        "n": 256,
+        "jsMs": 0.0263,
+        "wasmCopyMs": 0.0135,
+        "wasmPtrMs": 0.0118,
+        "copySpeedup": 1.94,
+        "ptrSpeedup": 2.23
+      },
+      {
+        "kernel": "skinVertices",
+        "n": 1024,
+        "jsMs": 0.1085,
+        "wasmCopyMs": 0.0501,
+        "wasmPtrMs": 0.0473,
+        "copySpeedup": 2.17,
+        "ptrSpeedup": 2.29
+      },
+      {
+        "kernel": "skinVertices",
+        "n": 4096,
+        "jsMs": 0.4195,
+        "wasmCopyMs": 0.198,
+        "wasmPtrMs": 0.1878,
+        "copySpeedup": 2.12,
+        "ptrSpeedup": 2.23
+      },
+      {
+        "kernel": "skinVertices",
+        "n": 16384,
+        "jsMs": 1.697,
+        "wasmCopyMs": 0.8042,
+        "wasmPtrMs": 1.6997,
+        "copySpeedup": 2.11,
+        "ptrSpeedup": 1
+      },
+      {
+        "kernel": "skinVertices",
+        "n": 65536,
+        "jsMs": 6.701,
+        "wasmCopyMs": 3.2475,
+        "wasmPtrMs": 3.0158,
+        "copySpeedup": 2.06,
+        "ptrSpeedup": 2.22
+      },
+      {
+        "kernel": "skinVertices",
+        "n": 262144,
+        "jsMs": 27.1761,
+        "wasmCopyMs": 43.2325,
+        "wasmPtrMs": 12.0736,
+        "copySpeedup": 0.63,
+        "ptrSpeedup": 2.25
+      }
+    ],
+    "recommendations": {
+      "particles": {
+        "copyPathWinsFrom": 64,
+        "ptrPathWinsFrom": 64,
+        "atLargestN": {
+          "n": 65536,
+          "copySpeedup": 1.13,
+          "ptrSpeedup": 0.42
+        }
+      },
+      "physics": {
+        "copyPathWinsFrom": 16,
+        "ptrPathWinsFrom": 16,
+        "atLargestN": {
+          "n": 1024,
+          "copySpeedup": 1.85,
+          "ptrSpeedup": 1.84
+        }
+      },
+      "worldMatrices": {
+        "copyPathWinsFrom": 16,
+        "ptrPathWinsFrom": 16,
+        "atLargestN": {
+          "n": 16384,
+          "copySpeedup": 1.44,
+          "ptrSpeedup": 1.49
+        }
+      },
+      "skinPalette": {
+        "copyPathWinsFrom": 64,
+        "ptrPathWinsFrom": 16,
+        "atLargestN": {
+          "n": 1024,
+          "copySpeedup": 0.47,
+          "ptrSpeedup": 1.46
+        }
+      },
+      "skinVertices": {
+        "copyPathWinsFrom": 256,
+        "ptrPathWinsFrom": 256,
+        "atLargestN": {
+          "n": 262144,
+          "copySpeedup": 0.63,
+          "ptrSpeedup": 2.25
+        }
+      }
+    }
+  },
+  "chromium": {
+    "available": true,
+    "userAgent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/143.0.7499.4 Safari/537.36",
+    "loadMs": 208.2,
+    "memoryBytes": 52953088,
+    "rows": [
+      {
+        "kernel": "particles",
+        "n": 64,
+        "jsMs": 0.0062,
+        "wasmCopyMs": 0.0074,
+        "wasmPtrMs": 0.006,
+        "copySpeedup": 0.84,
+        "ptrSpeedup": 1.05
+      },
+      {
+        "kernel": "particles",
+        "n": 256,
+        "jsMs": 0.0359,
+        "wasmCopyMs": 0.0176,
+        "wasmPtrMs": 0.0201,
+        "copySpeedup": 2.04,
+        "ptrSpeedup": 1.79
+      },
+      {
+        "kernel": "particles",
+        "n": 1024,
+        "jsMs": 0.202,
+        "wasmCopyMs": 0.0523,
+        "wasmPtrMs": 0.048,
+        "copySpeedup": 3.86,
+        "ptrSpeedup": 4.2
+      },
+      {
+        "kernel": "particles",
+        "n": 4096,
+        "jsMs": 0.5,
+        "wasmCopyMs": 0.2016,
+        "wasmPtrMs": 0.1922,
+        "copySpeedup": 2.48,
+        "ptrSpeedup": 2.6
+      },
+      {
+        "kernel": "particles",
+        "n": 16384,
+        "jsMs": 2.1875,
+        "wasmCopyMs": 2.0875,
+        "wasmPtrMs": 2.0313,
+        "copySpeedup": 1.05,
+        "ptrSpeedup": 1.08
+      },
+      {
+        "kernel": "particles",
+        "n": 65536,
+        "jsMs": 8.9,
+        "wasmCopyMs": 8.65,
+        "wasmPtrMs": 8.4,
+        "copySpeedup": 1.03,
+        "ptrSpeedup": 1.06
+      },
+      {
+        "kernel": "physics",
+        "n": 16,
+        "jsMs": 0.002,
+        "wasmCopyMs": 0.0017,
+        "wasmPtrMs": 0.0012,
+        "copySpeedup": 1.13,
+        "ptrSpeedup": 1.58
+      },
+      {
+        "kernel": "physics",
+        "n": 64,
+        "jsMs": 0.0726,
+        "wasmCopyMs": 0.0132,
+        "wasmPtrMs": 0.0122,
+        "copySpeedup": 5.48,
+        "ptrSpeedup": 5.94
+      },
+      {
+        "kernel": "physics",
+        "n": 128,
+        "jsMs": 0.0828,
+        "wasmCopyMs": 0.104,
+        "wasmPtrMs": 0.0449,
+        "copySpeedup": 0.8,
+        "ptrSpeedup": 1.84
+      },
+      {
+        "kernel": "physics",
+        "n": 256,
+        "jsMs": 0.3188,
+        "wasmCopyMs": 0.1687,
+        "wasmPtrMs": 0.1703,
+        "copySpeedup": 1.89,
+        "ptrSpeedup": 1.87
+      },
+      {
+        "kernel": "physics",
+        "n": 512,
+        "jsMs": 1.2,
+        "wasmCopyMs": 1.4656,
+        "wasmPtrMs": 0.6281,
+        "copySpeedup": 0.82,
+        "ptrSpeedup": 1.91
+      },
+      {
+        "kernel": "physics",
+        "n": 1024,
+        "jsMs": 12.3375,
+        "wasmCopyMs": 2.45,
+        "wasmPtrMs": 2.4375,
+        "copySpeedup": 5.04,
+        "ptrSpeedup": 5.06
+      },
+      {
+        "kernel": "worldMatrices",
+        "n": 16,
+        "jsMs": 0.0013,
+        "wasmCopyMs": 0.0012,
+        "wasmPtrMs": 0.0008,
+        "copySpeedup": 1.13,
+        "ptrSpeedup": 1.7
+      },
+      {
+        "kernel": "worldMatrices",
+        "n": 64,
+        "jsMs": 0.0052,
+        "wasmCopyMs": 0.0102,
+        "wasmPtrMs": 0.0031,
+        "copySpeedup": 0.51,
+        "ptrSpeedup": 1.67
+      },
+      {
+        "kernel": "worldMatrices",
+        "n": 256,
+        "jsMs": 0.0229,
+        "wasmCopyMs": 0.042,
+        "wasmPtrMs": 0.0126,
+        "copySpeedup": 0.54,
+        "ptrSpeedup": 1.81
+      },
+      {
+        "kernel": "worldMatrices",
+        "n": 1024,
+        "jsMs": 0.0828,
+        "wasmCopyMs": 0.0529,
+        "wasmPtrMs": 0.05,
+        "copySpeedup": 1.56,
+        "ptrSpeedup": 1.66
+      },
+      {
+        "kernel": "worldMatrices",
+        "n": 4096,
+        "jsMs": 0.3375,
+        "wasmCopyMs": 0.2109,
+        "wasmPtrMs": 0.1992,
+        "copySpeedup": 1.6,
+        "ptrSpeedup": 1.69
+      },
+      {
+        "kernel": "worldMatrices",
+        "n": 16384,
+        "jsMs": 1.3625,
+        "wasmCopyMs": 0.8781,
+        "wasmPtrMs": 0.8062,
+        "copySpeedup": 1.55,
+        "ptrSpeedup": 1.69
+      },
+      {
+        "kernel": "skinPalette",
+        "n": 16,
+        "jsMs": 0.0007,
+        "wasmCopyMs": 0.0008,
+        "wasmPtrMs": 0.0005,
+        "copySpeedup": 0.85,
+        "ptrSpeedup": 1.46
+      },
+      {
+        "kernel": "skinPalette",
+        "n": 64,
+        "jsMs": 0.0028,
+        "wasmCopyMs": 0.0022,
+        "wasmPtrMs": 0.0018,
+        "copySpeedup": 1.23,
+        "ptrSpeedup": 1.57
+      },
+      {
+        "kernel": "skinPalette",
+        "n": 128,
+        "jsMs": 0.0054,
+        "wasmCopyMs": 0.0041,
+        "wasmPtrMs": 0.0034,
+        "copySpeedup": 1.33,
+        "ptrSpeedup": 1.61
+      },
+      {
+        "kernel": "skinPalette",
+        "n": 256,
+        "jsMs": 0.0109,
+        "wasmCopyMs": 0.0079,
+        "wasmPtrMs": 0.0068,
+        "copySpeedup": 1.38,
+        "ptrSpeedup": 1.61
+      },
+      {
+        "kernel": "skinPalette",
+        "n": 1024,
+        "jsMs": 0.0432,
+        "wasmCopyMs": 0.0309,
+        "wasmPtrMs": 0.0266,
+        "copySpeedup": 1.4,
+        "ptrSpeedup": 1.62
+      },
+      {
+        "kernel": "skinVertices",
+        "n": 256,
+        "jsMs": 0.0263,
+        "wasmCopyMs": 0.0134,
+        "wasmPtrMs": 0.0119,
+        "copySpeedup": 1.96,
+        "ptrSpeedup": 2.2
+      },
+      {
+        "kernel": "skinVertices",
+        "n": 1024,
+        "jsMs": 0.1072,
+        "wasmCopyMs": 0.0506,
+        "wasmPtrMs": 0.0478,
+        "copySpeedup": 2.12,
+        "ptrSpeedup": 2.25
+      },
+      {
+        "kernel": "skinVertices",
+        "n": 4096,
+        "jsMs": 0.425,
+        "wasmCopyMs": 0.2008,
+        "wasmPtrMs": 0.1934,
+        "copySpeedup": 2.12,
+        "ptrSpeedup": 2.2
+      },
+      {
+        "kernel": "skinVertices",
+        "n": 16384,
+        "jsMs": 1.6969,
+        "wasmCopyMs": 0.8234,
+        "wasmPtrMs": 0.7672,
+        "copySpeedup": 2.06,
+        "ptrSpeedup": 2.21
+      },
+      {
+        "kernel": "skinVertices",
+        "n": 65536,
+        "jsMs": 6.8,
+        "wasmCopyMs": 3.3312,
+        "wasmPtrMs": 3.0687,
+        "copySpeedup": 2.04,
+        "ptrSpeedup": 2.22
+      },
+      {
+        "kernel": "skinVertices",
+        "n": 262144,
+        "jsMs": 27.65,
+        "wasmCopyMs": 13.75,
+        "wasmPtrMs": 12.375,
+        "copySpeedup": 2.01,
+        "ptrSpeedup": 2.23
+      }
+    ],
+    "recommendations": {
+      "particles": {
+        "copyPathWinsFrom": 256,
+        "ptrPathWinsFrom": 256,
+        "atLargestN": {
+          "n": 65536,
+          "copySpeedup": 1.03,
+          "ptrSpeedup": 1.06
+        }
+      },
+      "physics": {
+        "copyPathWinsFrom": 64,
+        "ptrPathWinsFrom": 16,
+        "atLargestN": {
+          "n": 1024,
+          "copySpeedup": 5.04,
+          "ptrSpeedup": 5.06
+        }
+      },
+      "worldMatrices": {
+        "copyPathWinsFrom": 1024,
+        "ptrPathWinsFrom": 16,
+        "atLargestN": {
+          "n": 16384,
+          "copySpeedup": 1.55,
+          "ptrSpeedup": 1.69
+        }
+      },
+      "skinPalette": {
+        "copyPathWinsFrom": 64,
+        "ptrPathWinsFrom": 16,
+        "atLargestN": {
+          "n": 1024,
+          "copySpeedup": 1.4,
+          "ptrSpeedup": 1.62
+        }
+      },
+      "skinVertices": {
+        "copyPathWinsFrom": 256,
+        "ptrPathWinsFrom": 256,
+        "atLargestN": {
+          "n": 262144,
+          "copySpeedup": 2.01,
+          "ptrSpeedup": 2.23
+        }
+      }
+    }
+  },
+  "conclusions": {
+    "enabledCopyPath": {
+      "particles": "n>=1024 (modest ~1.1-2.6x; sin/cos turbulence dominates both paths)",
+      "physics": "n>=64 (~1.6-1.9x at 64-1024 spheres)",
+      "worldMatrices": "n>=512 (~1.4-1.6x at 1024-16384 nodes)",
+      "skinPalette": "never via copy path (inconsistent 0.4-1.4x, realistic bone counts are tiny); ptr path only",
+      "skinVertices": "n>=1024 (~2.0-2.2x consistently)"
+    },
+    "ptrPath": "Zero-copy resident buffers win earlier and by more (skinPalette ~1.4-1.6x, worldMatrices ~1.5-1.7x, skinVertices ~2.2x); preferred for per-frame systems that can keep state in WASM memory.",
+    "caveats": [
+      "Shared VM CPU under load from parallel work: some individual rows are contaminated (non-monotonic outliers); thresholds are set conservatively from the consistent rows across Node + Chromium, not from single best rows.",
+      "Chromium headless timer granularity is coarse at small n.",
+      "Scalar WASM (no SIMD) for maximum compatibility; --simd build exists but was not benchmarked as the default artifact.",
+      "Physics kernel is O(n^2) sphere pairs only; it complements, not replaces, src/physics.js."
+    ]
+  }
+}

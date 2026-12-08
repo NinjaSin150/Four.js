@@ -33,7 +33,7 @@ page.on('pageerror', (e) => pageErrors.push(e.message));
 await page.goto(`http://127.0.0.1:${PORT}/tests/torture.html`);
 await page.waitForFunction(() => window.__READY === true, null, { timeout: 20000 });
 
-const order = ['badInputs', 'shaderFailure', 'noWebGL2', 'tsunami', 'spawnDestroy', 'lights50', 'disposal', 'tabSleep', 'contextLoss', 'fighters100', 'brokenRig', 'visual'];
+const order = ['badInputs', 'shaderFailure', 'noWebGL2', 'tsunami', 'spawnDestroy', 'lights50', 'disposal', 'tabSleep', 'contextLoss', 'fighters100', 'brokenRig', 'creative', 'visual'];
 const results = [];
 for (const name of order) {
   const t0 = Date.now();

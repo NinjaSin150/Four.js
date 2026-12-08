@@ -15,11 +15,16 @@
       "default": "./dist/four.js"
     },
     "./core": {
+      "types": "./dist/four.core.d.ts",
+      "import": "./dist/four.core.js",
+      "default": "./dist/four.core.js"
+    },
+    "./package.json": "./package.json",
+    "./wasm": {
       "types": "./dist/four.d.ts",
       "import": "./dist/four.js",
       "default": "./dist/four.js"
-    },
-    "./package.json": "./package.json"
+    }
   },
   "files": [
     "dist/",
@@ -34,7 +39,9 @@
     "test:unit": "node tests/unit.mjs",
     "shots": "node scripts/screenshots.mjs",
     "bench": "node scripts/benchmark.mjs",
-    "mcp": "node mcp/server.js"
+    "mcp": "node mcp/server.js",
+    "build:wasm": "node scripts/build-wasm.mjs",
+    "test:wasm": "node rust/test-wasm.mjs"
   },
   "keywords": [
     "threejs",
@@ -50,7 +57,7 @@
     "physics",
     "editor"
   ],
-  "license": "MIT",
+  "license": "MIT AND GPL-2.0-or-later",
   "author": "NinjaSin150",
   "engines": {
     "node": ">=18"
@@ -69,5 +76,14 @@
   },
   "publishConfig": {
     "access": "public"
+  },
+  "sideEffects": [
+    "./dist/four.js",
+    "./dist/four.min.js",
+    "./dist/four.global.js",
+    "./dist/four.global.min.js"
+  ],
+  "bin": {
+    "fourjs-mcp": "mcp/server.js"
   }
 }

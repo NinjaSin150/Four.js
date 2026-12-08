@@ -32,6 +32,10 @@
   // game-four.html. Secondary flagship scenario = 100 animated characters.
   const params = new URLSearchParams(location.search);
   const BENCH = params.has('bench');
+  // Fair mode (?fair=1): Three.js is already plain forward + shadows with no
+  // post-processing, so there is nothing to turn off — the flag only labels
+  // the run so both pages report the same mode. Four.js drops its post stack.
+  const FAIR = params.get('fair') === '1' || params.get('post') === 'off';
   const SCENARIO = params.get('scenario') || 'game';
   let rngState = (Number(params.get('seed')) || 1234) >>> 0;
   const rng = () => { // mulberry32 — identical sequence in game-four.html
@@ -45,7 +49,8 @@
 
   const canvas = document.getElementById('c');
   const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance' });
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.25));
+  // Bench: pin pixel ratio to 1 for pixel parity with Four.js (resScale 1.0).
+  renderer.setPixelRatio(BENCH ? 1 : Math.min(window.devicePixelRatio || 1, 1.25));
   renderer.setSize(window.innerWidth, window.innerHeight, false);
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = 1.0;
@@ -93,6 +98,8 @@
         width: canvas.width, height: canvas.height,
         devicePixelRatio: window.devicePixelRatio || 1,
         pixelRatio: renderer.getPixelRatio(),
+        mode: FAIR ? 'fair' : 'showcase',
+        post: { bloom: false, ssao: false, ssr: false, volumetric: false, fxaa: false, gi: false, shadows: true },
       }),
       gpu: () => {
         try {
@@ -343,7 +350,9 @@
     exposeBench({
       meshes: 89, materials: 5, lights: 9,
       camera: { pos: [0, 4.4, 11], lookAt: [0, 1.3, -14], fov: 62 },
-      note: 'Three.js plain forward rendering, ACES, 1024px PCF-soft shadows, no post-processing, no manual InstancedMesh.',
+      note: FAIR
+        ? 'Three.js FAIR mode: plain forward rendering, ACES, 1024px PCF-soft shadows, no post-processing, no manual InstancedMesh (unchanged — Four.js post stack is what turns off).'
+        : 'Three.js plain forward rendering, ACES, 1024px PCF-soft shadows, no post-processing, no manual InstancedMesh.',
     });
   }
 

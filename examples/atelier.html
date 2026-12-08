@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Four.js — Atelier Garden</title>
+<link rel="stylesheet" href="style.css" />
+</head>
+<body>
+<canvas id="c"></canvas>
+<div class="title">
+  <div class="kicker">FOUR.JS / CREATIVE TOOLS</div>
+  <h1>Atelier Garden</h1>
+  <p>Subdivision, mirror, radial array and seeded scatter — Blender-style modeling ideas, clean-room in Four.js.</p>
+  <span class="tag">DRAG TO ORBIT · F1 EDITOR</span>
+</div>
+<div class="hint">drag orbit · wheel zoom · modifiers · procedural · collections</div>
+<script type="module">
+  import { create } from '../dist/four.js';
+  const q = new URLSearchParams(location.search).get('q') || 'high';
+  const app = create('#c', { demo: 'atelier', quality: q, hud: true, editor: true, editorOptions: { visible: false }, title: 'ATELIER GARDEN' });
+  window.__FOUR_APP = app;
+  window.__READY = true;
+</script>
+</body>
+</html>

@@ -21,6 +21,7 @@
   .win { color:var(--cyan); font-weight:700; }
   .lose { color:var(--dim); }
   .note { font-size:11px; color:var(--dim); }
+  h2 { font-size:22px; letter-spacing:-.02em; margin:36px 0 0; }
   .links { display:flex; gap:10px; margin:20px 0 0; flex-wrap:wrap; }
   a.btn { padding:11px 16px; border-radius:8px; background:var(--cyan); color:#04121a; text-decoration:none;
           font:700 11px/1 ui-monospace,monospace; letter-spacing:.12em; }
@@ -30,61 +31,109 @@
 </head>
 <body>
 <div class="wrap">
-  <div class="kicker">BENCHMARK // HEADLESS WEBGL2</div>
+  <div class="kicker">BENCHMARK // HEADLESS WEBGL2 // MEASURED, WITH LOSSES</div>
   <h1>Same scene. Two engines.<br /><em>Measured, not promised.</em></h1>
   <p>Four.js is a general creative 3D engine, so the <strong>primary</strong> comparison is a
      general creative scene — Neon Drift, implemented twice with identical object count (89 meshes),
-     geometry, materials, lights, camera and seeded spawn sequence. A <strong>secondary flagship</strong>
-     scenario (100 animated/rigged characters) runs only when the Four.js build exposes its
-     fighter/rig API; if it doesn't, that scenario is reported as skipped, never faked.
-     Numbers come from <code>scripts/benchmark.mjs</code> in headless Chromium (ANGLE/SwiftShader
-     software WebGL2 unless a real GPU is present) — absolute FPS is environment-specific.</p>
+     geometry, materials, lights, camera and seeded spawn sequence — plus SHOWDOWN, one full
+     arena game built in both engines from the identical spec
+     (<code>examples/showdown-spec.md</code>). A <strong>secondary flagship</strong> scenario
+     (100 animated/rigged characters) is included in the first table. Numbers come from
+     <code>docs/benchmark.json</code> and <code>docs/showdown-benchmark.json</code>, measured in
+     headless Chromium (ANGLE/SwiftShader software WebGL2) — absolute FPS is
+     environment-specific, frame samples were low (see warnings), and no overall-victory
+     claim is made: Four wins payload and load-to-ready, Three wins software-GL FPS in the
+     creative scene and SHOWDOWN draw calls/triangles.</p>
+
+  <h2>Creative scene + characters (fair mode)</h2>
   <table id="table">
     <thead><tr><th>METRIC</th><th>FOUR.JS</th><th>THREE.JS r187</th><th>WINNER</th></tr></thead>
     <tbody><tr><td colspan="4" class="note">Loading benchmark results…</td></tr></tbody>
   </table>
   <p class="note" id="env"></p>
   <p class="note" id="characters"></p>
+
+  <h2>SHOWDOWN — NEON DRIFT: Crystal Rush (fair + showcase)</h2>
+  <table id="showdown">
+    <thead><tr><th>METRIC</th><th>FOUR.JS</th><th>THREE.JS r187</th><th>WINNER</th></tr></thead>
+    <tbody><tr><td colspan="4" class="note">Loading SHOWDOWN results…</td></tr></tbody>
+  </table>
+  <p class="note" id="showdown-env"></p>
+  <p class="note" id="showdown-warnings"></p>
+
   <p class="note" id="method">Methodology: warm-up, then a measured window collecting
      requestAnimationFrame deltas in-page (FPS is not either engine's smoothed counter).
-     Draw calls/triangles are engine-reported medians (Four: <code>engine.stats</code>;
-     Three: <code>renderer.info</code>), including shadow/post passes as each engine counts them.
-     Four.js runs its medium post stack (bloom, volumetric fog, FXAA, GI, shadows) with internal
-     resolution pinned to 1.0 for pixel parity; Three.js runs plain forward rendering with shadows
-     and no post-processing or manual InstancedMesh — feature sets differ, Four.js does more work.
-     Payload is exact bytes of the files each page loads; the Three.js module imports
+     Draw calls/triangles are engine-reported medians (Four: <code>engine.stats</code> /
+     <code>__GAME_STATS</code>; Three: <code>renderer.info</code>), including shadow/post
+     passes as each engine counts them. Creative-scene fair mode: Four.js post stack OFF
+     (bloom/SSAO/SSR/volumetric/FXAA/GI off, 1024px shadows on, ACES composite still runs)
+     vs Three.js plain forward + 1024px shadows — matched features, not identical pipelines;
+     Four.js auto-batching/LOD remain on, Three.js uses no manual InstancedMesh. SHOWDOWN
+     fair = post off + quality medium, showcase = post on + quality high (engine-defined
+     presets, so fair is a closer match, not a guaranteed identical workload); same seed
+     (1234), same AI waypoint circuit, 1280×720, DPR 1. Payload is exact bytes of the files
+     each page loads (benchmark build: Four 697,878 B; current dist/four.js is 697,875 B,
+     ~682 KiB, four.min.js 411,762 B, ~402 KiB); the Three.js module imports
      <code>three.core.js</code>, so both files count. No minified Three.js build is vendored,
-     so no minified-vs-minified claim is made.</p>
+     so no minified-vs-minified claim is made. Low-sample results (&lt;30 frames) have
+     unreliable FPS medians and are flagged in the JSON warnings.</p>
   <div class="links">
-    <a class="btn" href="game-four.html">PLAY FOUR.JS BUILD</a>
-    <a class="btn ghost" href="game-three.html">PLAY THREE.JS BUILD</a>
+    <a class="btn" href="showdown-four.html">PLAY SHOWDOWN — FOUR.JS</a>
+    <a class="btn ghost" href="showdown-three.html">PLAY SHOWDOWN — THREE.JS</a>
+    <a class="btn ghost" href="game-four.html">PLAY NEON DRIFT — FOUR.JS</a>
+    <a class="btn ghost" href="game-three.html">PLAY NEON DRIFT — THREE.JS</a>
     <a class="btn ghost" href="index.html">BACK TO SHOWCASES</a>
   </div>
 </div>
 <script type="module">
-  const table = document.querySelector('#table tbody');
-  try {
-    const r = await fetch('../docs/benchmark.json', { cache: 'no-store' });
-    const d = await r.json();
-    const rows = d.rows || [];
-    table.innerHTML = rows.map((x) => `<tr>
-      <td>${x.metric}</td>
-      <td class="num ${x.winner === 'four' ? 'win' : 'lose'}">${x.four ?? '—'}</td>
-      <td class="num ${x.winner === 'three' ? 'win' : 'lose'}">${x.three ?? '—'}</td>
-      <td class="${x.winner === 'four' ? 'win' : 'lose'}">${x.winner === 'four' ? 'FOUR.JS' : x.winner === 'three' ? 'THREE.JS' : 'TIE'}</td>
-    </tr>`).join('');
+  const winnerLabel = (w) => w === 'four' ? 'FOUR.JS' : w === 'three' ? 'THREE.JS'
+    : w === 'skipped' ? 'SKIPPED' : 'TIE';
+  function renderRows(tbody, rows) {
+    tbody.replaceChildren(...rows.map((x) => {
+      const tr = document.createElement('tr');
+      const cells = [x.metric, x.four ?? '—', x.three ?? '—', winnerLabel(x.winner)];
+      cells.forEach((value, i) => {
+        const td = document.createElement('td');
+        td.textContent = String(value);
+        if (i === 1) td.className = 'num ' + (x.winner === 'four' ? 'win' : 'lose');
+        if (i === 2) td.className = 'num ' + (x.winner === 'three' ? 'win' : 'lose');
+        if (i === 3) td.className = x.winner === 'four' ? 'win' : 'lose';
+        tr.append(td);
+      });
+      return tr;
+    }));
+  }
+  const envText = (d) => {
     const env = typeof d.environment === 'string' ? d.environment
-      : d.environment ? `${d.environment.browser} · ${d.environment.renderer} · ${d.environment.viewport} · warm-up ${d.environment.warmupSeconds}s, measured ${d.environment.measuredSeconds}s` : '';
-    document.getElementById('env').textContent =
-      [d.generatedAt ? `Generated ${d.generatedAt}.` : '', env, d.note || ''].filter(Boolean).join(' ');
+      : d.environment ? `${d.environment.browser} · ${d.environment.renderer} · ${d.environment.viewport}` : '';
+    return [d.generatedAt ? `Generated ${d.generatedAt}.` : '', env, d.note || ''].filter(Boolean).join(' ');
+  };
+  async function load(url, tableId, envId, extra) {
+    const tbody = document.querySelector(`#${tableId} tbody`);
+    try {
+      const r = await fetch(url, { cache: 'no-store' });
+      if (!r.ok) throw new Error(String(r.status));
+      const d = await r.json();
+      renderRows(tbody, d.rows || []);
+      document.getElementById(envId).textContent = envText(d);
+      if (extra) extra(d);
+    } catch {
+      tbody.innerHTML = `<tr><td colspan="4" class="note">Could not load ${url} — serve the repo root (not only examples/) or regenerate it; see the methodology note below for the honest summary.</td></tr>`;
+    }
+  }
+  load('../docs/benchmark.json', 'table', 'env', (d) => {
     const chars = d.scenarios?.characters;
     document.getElementById('characters').textContent = chars?.skipped
       ? `Secondary flagship scenario (100 rigged characters): skipped — ${chars.reason}`
-      : chars ? 'Secondary flagship scenario (100 rigged characters) included in the table above.'
+      : chars ? 'Secondary flagship scenario (100 rigged characters) included in the table above; its triangle count is higher on Four (more per-character detail), which is reported as a Three win on that row.'
       : '';
-  } catch {
-    table.innerHTML = '<tr><td colspan="4" class="note">Run <code>npm run bench</code> to generate docs/benchmark.json.</td></tr>';
-  }
+  });
+  load('../docs/showdown-benchmark.json', 'showdown', 'showdown-env', (d) => {
+    const warnings = d.warnings || [];
+    document.getElementById('showdown-warnings').textContent = warnings.length
+      ? `Low-sample warnings (${warnings.length}): FPS/draw-call medians are unreliable at 0–3 frames per run on SwiftShader — rerun on a quiet machine or with a longer window before claiming any FPS result.`
+      : '';
+  });
 </script>
 </body>
 </html>

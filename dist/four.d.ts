@@ -3,21 +3,59 @@
 // skeletal fight animation / rigging + GLB + physics + scene editor.
 
 export const VERSION: '2.0.0';
+export const RENDER_MODES: readonly ['headed', 'headless', 'hybrid'];
+export const WASM_ABI_VERSION: 1;
+export const DEFAULT_THRESHOLDS: Readonly<Record<string, number>>;
+export declare class WasmBuffer { view(): Float32Array | Int32Array | Uint32Array; dispose(): void; }
+export declare class FourCore {
+  readonly wasmAvailable: boolean;
+  readonly loadError: string | null;
+  readonly ptr: Record<string, (...args: any[]) => any>;
+  allocF32(n: number): WasmBuffer;
+  allocI32(n: number): WasmBuffer;
+  allocU32(n: number): WasmBuffer;
+  particlesStep(...args: any[]): number;
+  physicsSpheres(...args: any[]): void;
+  worldMatrices(...args: any[]): void;
+  skinPalette(...args: any[]): void;
+  skinVertices(...args: any[]): void;
+  dispose(): void;
+}
+export declare const jsKernels: Readonly<Record<string, (...args: any[]) => any>>;
+export declare function loadWasmCore(source?: string | URL | ArrayBuffer | Uint8Array, opts?: Record<string, any>): Promise<FourCore>;
+export declare function createCoreFromBytes(source: ArrayBuffer | Uint8Array | WebAssembly.Module, opts?: Record<string, any>): Promise<FourCore>;
+export declare function createJsCore(opts?: Record<string, any>): FourCore;
 
 export type Vec3 = [number, number, number];
 export type Quat = [number, number, number, number];
 export type RGB = [number, number, number];
-export type Quality = 'low' | 'medium' | 'high' | 'ultra';
+export type Quality = 'low' | 'medium' | 'high' | 'ultra' | 'performance' | 'cinematic';
 export type RenderMode = 'headed' | 'headless' | 'hybrid';
+
+export interface ProceduralOptions {
+  type: 'noise' | 'voronoi' | 'ramp' | 'checker' | 'brick';
+  scale?: number;
+  strength?: number;
+  detail?: number;
+  seed?: number;
+  contrast?: number;
+  colors?: [RGB | string | number, RGB | string | number];
+  colorA?: RGB | string | number;
+  colorB?: RGB | string | number;
+}
 
 export interface MaterialOptions {
   color?: RGB | string | number;
+  baseColor?: RGB | string | number;
   metallic?: number;
   metalness?: number;
   roughness?: number;
   emissive?: RGB | string | number;
+  emission?: RGB | string | number;
   emissiveIntensity?: number;
+  emissionStrength?: number;
   opacity?: number;
+  alpha?: number;
   transparent?: boolean;
   flat?: boolean;
   unlit?: boolean;
@@ -25,6 +63,19 @@ export interface MaterialOptions {
   tex?: Texture | HTMLImageElement | HTMLCanvasElement | string;
   normalMap?: Texture | HTMLImageElement | HTMLCanvasElement | string;
   normalScale?: number;
+  specular?: number;
+  ior?: number;
+  transmission?: number;
+  clearcoat?: number;
+  clearcoatRoughness?: number;
+  sheen?: number;
+  sheenRoughness?: number;
+  sheenColor?: RGB | string | number;
+  subsurface?: number;
+  subsurfaceColor?: RGB | string | number;
+  subsurfaceRadius?: number;
+  anisotropy?: number;
+  procedural?: ProceduralOptions | ProceduralOptions['type'] | null;
   castShadow?: boolean;
   name?: string;
   [key: string]: unknown;
@@ -36,6 +87,14 @@ export declare class Material {
   flat: boolean; unlit: boolean; side: 'front' | 'double';
   tex: Texture | null; normalMap: Texture | null; normalScale: number;
   texEnabled: boolean; castShadow: boolean; name: string;
+  specular: number; ior: number; transmission: number;
+  clearcoat: number; clearcoatRoughness: number;
+  sheen: number; sheenRoughness: number; sheenColor: RGB;
+  subsurface: number; subsurfaceColor: RGB; subsurfaceRadius: number;
+  anisotropy: number;
+  procedural: (Required<Omit<ProceduralOptions, 'colors' | 'colorA' | 'colorB'>> & {
+    colorA: RGB; colorB: RGB; colors: [RGB, RGB];
+  }) | null;
   constructor(props?: MaterialOptions);
   set(props: MaterialOptions): this;
   clone(): Material;
@@ -53,17 +112,37 @@ export declare class Texture {
   image: HTMLImageElement | HTMLCanvasElement | null;
   dispose(): void;
 }
-export declare function fallbackTexture(): Texture;
+export declare function fallbackTexture(kind?: string): HTMLCanvasElement | null;
 
 export declare const MAT: {
-  standard(o?: MaterialOptions): Material;
-  metal(o?: MaterialOptions): Material;
-  plastic(o?: MaterialOptions): Material;
-  glass(o?: MaterialOptions): Material;
-  neon(o?: MaterialOptions): Material;
-  floor(o?: MaterialOptions): Material;
-  sand(o?: MaterialOptions): Material;
-  rock(o?: MaterialOptions): Material;
+  standard(o?: MaterialOptions | RGB | string | number): Material;
+  metal(o?: MaterialOptions | RGB | string | number): Material;
+  plastic(o?: MaterialOptions | RGB | string | number): Material;
+  mattePlastic(o?: MaterialOptions | RGB | string | number): Material;
+  glass(o?: MaterialOptions | RGB | string | number): Material;
+  ice(o?: MaterialOptions | RGB | string | number): Material;
+  neon(o?: MaterialOptions | RGB | string | number): Material;
+  floor(o?: MaterialOptions | RGB | string | number): Material;
+  sand(o?: MaterialOptions | RGB | string | number): Material;
+  rock(o?: MaterialOptions | RGB | string | number): Material;
+  armor(o?: MaterialOptions | RGB | string | number): Material;
+  carbon(o?: MaterialOptions | RGB | string | number): Material;
+  obsidian(o?: MaterialOptions | RGB | string | number): Material;
+  gold(o?: MaterialOptions | RGB | string | number): Material;
+  chrome(o?: MaterialOptions | RGB | string | number): Material;
+  brushedMetal(o?: MaterialOptions | RGB | string | number): Material;
+  wood(o?: MaterialOptions | RGB | string | number): Material;
+  marble(o?: MaterialOptions | RGB | string | number): Material;
+  ceramic(o?: MaterialOptions | RGB | string | number): Material;
+  rubber(o?: MaterialOptions | RGB | string | number): Material;
+  leather(o?: MaterialOptions | RGB | string | number): Material;
+  copper(o?: MaterialOptions | RGB | string | number): Material;
+  water(o?: MaterialOptions | RGB | string | number): Material;
+  foliage(o?: MaterialOptions | RGB | string | number): Material;
+  skin(o?: MaterialOptions | RGB | string | number): Material;
+  velvet(o?: MaterialOptions | RGB | string | number): Material;
+  wax(o?: MaterialOptions | RGB | string | number): Material;
+  visor(o?: MaterialOptions | RGB | string | number): Material;
 };
 
 export interface GeometryData {
@@ -73,6 +152,8 @@ export interface GeometryData {
   indices: Uint16Array | Uint32Array;
   aabb: [Vec3, Vec3];
   lods?: GeometryData[] | null;
+  skinIndices?: Uint16Array;
+  skinWeights?: Float32Array;
   _id?: number;
   [key: string]: unknown;
 }
@@ -150,7 +231,7 @@ export declare class Scene {
   find(name: string): Entity | null;
   childrenOf(id: number): Entity[];
   touch(e: Entity): void;
-  evaluate(): void;
+  evaluate(time?: number): void;
   worldAABB(e: Entity): [Vec3, Vec3] | null;
   buildGI(): Array<{ pos: Vec3; color: RGB; radius: number }>;
   uniqueName(base: string): string;
@@ -242,6 +323,8 @@ export declare class Engine {
   stop(): this;
   onFrame(fn: (dt: number, time: number, engine: Engine) => void): () => void;
   setQuality(q: Quality): this;
+  setPost(post: Partial<Record<'bloom'|'ssao'|'ssr'|'volumetric'|'fxaa'|'gi'|'shadows', boolean>>): this;
+  getPost(): Record<string, boolean>;
   setAdaptive(v: boolean): this;
   setCamera(opts: { pos?: Vec3; lookAt?: Vec3; target?: Vec3; fov?: number; dist?: number; yaw?: number; pitch?: number }): this;
   orbit(dx: number, dy: number): void;
@@ -711,6 +794,108 @@ export declare function TorusGeometry(R?: number, r?: number): GeometryData;
 export declare function TorusKnotGeometry(R?: number, r?: number): GeometryData;
 export declare function IcosahedronGeometry(r?: number, sub?: number): GeometryData;
 export declare function IcosphereGeometry(r?: number, sub?: number): GeometryData;
+
+
+// ------------------------------------------------- v2.1 creative tools
+export interface ModifierDescriptor { type: string; enabled?: boolean; [key: string]: unknown }
+export declare const Modifiers: Record<string, (geo: GeometryData, opts?: Record<string, unknown>) => GeometryData> & {
+  apply(geo: GeometryData, stack: Array<ModifierDescriptor | [string, Record<string, unknown>] | string>): GeometryData;
+};
+export declare function applyModifiers(geo: GeometryData, stack: unknown[]): GeometryData;
+export declare const modifiers: Record<string, (opts?: Record<string, unknown>) => ModifierDescriptor>;
+export declare class ModifierStack {
+  constructor(target: Entity | GeometryData);
+  stack: ModifierDescriptor[];
+  add(d: ModifierDescriptor): this;
+  setEnabled(type: string, enabled?: boolean): this;
+  apply(): GeometryData;
+}
+export declare function createRNG(seed?: number | string): (() => number) & {
+  range(min?: number, max?: number): number;
+  int(min?: number, max?: number): number;
+  pick<T>(arr: T[]): T | undefined;
+  sign(): -1 | 1;
+  bool(p?: number): boolean;
+};
+export declare const seededRandom: typeof createRNG;
+export declare function scatterOnSurface(geo: GeometryData, opts?: Record<string, unknown>): Array<{ position: Vec3; normal: Vec3; uv: [number, number] }>;
+export interface ScatterPoint { position: Vec3; normal: Vec3; uv: [number, number] }
+export interface InstanceTransform { position: Vec3; rotation: Quat; scale: Vec3 }
+export declare function scatterInVolume(opts?: Record<string, unknown>): ScatterPoint[];
+export declare const scatterInBox: typeof scatterInVolume;
+export declare function instanceTransforms(points: unknown[], opts?: Record<string, unknown>): InstanceTransform[];
+export declare function radialArray(opts?: Record<string, unknown>): InstanceTransform[];
+export declare function gridArray(opts?: Record<string, unknown>): InstanceTransform[];
+export declare function mergeGeometries(list: GeometryData[]): GeometryData;
+export declare function transformGeometry(geo: GeometryData, opts?: Record<string, unknown>): GeometryData;
+export declare const Procedural: Record<string, Function>;
+export declare function scatter(opts?: Record<string, unknown>): InstanceTransform[];
+export declare function createInstances(opts?: Record<string, unknown>): Entity;
+export declare function principled(opts?: MaterialOptions): Material;
+export declare function principledMaterial(opts?: Record<string, unknown>): Material;
+export declare function noiseTexture(opts?: Record<string, unknown>): Record<string, unknown>;
+export declare function voronoiTexture(opts?: Record<string, unknown>): Record<string, unknown>;
+export declare function colorRamp(opts?: Record<string, unknown>): Record<string, unknown>;
+export declare function normalizeProcedural(spec: unknown, baseColor?: RGB): Record<string, unknown> | null;
+export declare function materialUsesExtended(mat: Material): boolean;
+export declare const PROC_TYPES: Record<string, number>;
+export declare class Collection {
+  constructor(name?: string);
+  name: string; visible: boolean;
+  add(entity: Entity): Entity;
+  remove(entity: Entity): boolean;
+  entities(): Entity[];
+  setVisible(v: boolean): this; show(): this; hide(): this;
+}
+export declare class SceneCollection {
+  name: string; visible: boolean;
+  add(entityOrId: Entity | number | string): Entity | null;
+  remove(entityOrId: Entity | number | string): boolean;
+  entities(): Entity[];
+  setVisible(v: boolean): this;
+  [key: string]: unknown;
+}
+export declare const Constraints: Record<string, unknown>;
+export declare const constraints: Record<string, (opts?: Record<string, unknown>) => Record<string, unknown>>;
+export declare const CONSTRAINT_TYPES: readonly string[];
+export declare class KeyframeTrack {
+  constructor(opts?: Record<string, unknown>);
+  keys: Array<[number, number | number[]]>;
+  enabled: boolean;
+  sample(t: number): number | number[] | undefined;
+  apply(t: number, scene?: Scene | null): boolean;
+  [key: string]: unknown;
+}
+export declare class Driver {
+  constructor(opts?: Record<string, unknown>);
+  enabled: boolean;
+  readSource(scene?: Scene | null): unknown;
+  evaluate(scene?: Scene | null): boolean;
+  [key: string]: unknown;
+}
+export declare function updateConstraints(scene: Scene, dt?: number): Scene;
+export declare const POST_KEYS: readonly string[];
+export declare function shapesOverlap(a: unknown, b: unknown): unknown;
+export declare function setBoxActive(rig: Rig, name: string, active: boolean): unknown;
+export declare function setHitboxActive(rig: Rig, name: string | Hitbox, active: boolean): Hitbox | null;
+export declare function sphereHit(
+  a: { position: Vec3; radius: number }, b: { position: Vec3; radius: number },
+): boolean;
+export declare function canCollide(a: Body, b: Body): boolean;
+export declare const HUMANOID_BONES: readonly string[];
+export declare function normalizeSkinWeights(
+  skinIndices: ArrayLike<number> | number[][],
+  skinWeights: ArrayLike<number> | number[][],
+  boneCount?: number,
+): {
+  indices: Uint16Array | Uint32Array; weights: Float32Array;
+  warnings: number; warningCount: number; messages: string[];
+};
+export declare class ImpactFX {
+  constructor(opts?: { hitStopScale?: number });
+  hitStopScale: number;
+  [key: string]: unknown;
+}
 
 export declare const FOUR: typeof import('./four.js');
 export default create;

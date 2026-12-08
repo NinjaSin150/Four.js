@@ -6,9 +6,13 @@
 //
 // Geometry matches the rest of Four.js: { positions, normals, uvs, indices }
 // typed arrays (plus aabb), with skinIndices (Uint16Array, 4/vertex) and
-// skinWeights (Float32Array, 4/vertex) added on skinned primitives.
+// skinWeights (Float32Array, 4/vertex) added on skinned primitives, and
+// morphTargets [{positions, normals?}] + morphWeights on morph primitives.
+// KHR_lights_punctual lights, cameras, scenes and embedded-image metadata
+// are returned alongside meshes/rigs/animations/nodes.
 
 import { Rig } from './rig.js';
+import { Animator, AnimationClip } from './animation.js';
 import { clamp, colorToRGB, m4, M4, num, quat, quatNorm, vec3 } from './math.js';
 
 const GLB_MAGIC = 0x46546c67; // 'glTF'
@@ -27,6 +31,14 @@ const COMPONENT = {
 const TYPE_COMPONENTS = { SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4, MAT2: 4, MAT3: 9, MAT4: 16 };
 const NORMALIZED_MAX = { 5120: 127, 5121: 255, 5122: 32767, 5123: 65535, 5124: 2147483647, 5125: 4294967295 };
 
+const MAX_NODES = 100000, MAX_MESHES = 10000, MAX_PRIMS_PER_MESH = 1024;
+const MAX_ANIMATIONS = 1024, MAX_CHANNELS = 8192, MAX_MORPH_TARGETS = 64;
+function setOwn(obj, key, value) {
+  if (key === '__proto__') Object.defineProperty(obj, key, { value, writable: true, enumerable: true, configurable: true });
+  else obj[key] = value;
+}
+const clampCoord = (v) => Math.min(1e7, Math.max(-1e7, v));
+
 function toBytes(input) {
   if (input instanceof ArrayBuffer) return new Uint8Array(input);
   if (ArrayBuffer.isView(input)) return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
@@ -40,6 +52,7 @@ function computeAABB(positions) {
   for (let i = 0; i < positions.length; i += 3) {
     for (let k = 0; k < 3; k++) {
       const v = positions[i + k];
+      if (!Number.isFinite(v)) continue;
       if (v < lo[k]) lo[k] = v;
       if (v > hi[k]) hi[k] = v;
     }
@@ -78,7 +91,7 @@ function decomposeMatrix(m) {
     m[4] * (m[1] * m[10] - m[2] * m[9]) +
     m[8] * (m[1] * m[6] - m[2] * m[5]);
   if (det < 0) sx = -sx;
-  const scale = [sx || 1, sy || 1, sz || 1];
+  const scale = [sx, sy, sz].map((v) => (Number.isFinite(v) && v !== 0 ? Math.sign(v) * Math.min(1e6, Math.max(1e-6, Math.abs(v))) : 1));
   // Rotation basis = columns normalized by scale (row-major view for quat).
   const r00 = m[0] / scale[0], r10 = m[1] / scale[0], r20 = m[2] / scale[0];
   const r01 = m[4] / scale[1], r11 = m[5] / scale[1], r21 = m[6] / scale[1];
@@ -106,6 +119,7 @@ function decomposeMatrix(m) {
 // ---------------------------------------------------------------------------
 
 function decodeDataUri(uri) {
+  if (uri.length > 268435456) return null; // 256MB data-URI cap
   const comma = uri.indexOf(',');
   if (comma < 0) return null;
   const meta = uri.slice(0, comma);
@@ -150,14 +164,22 @@ export function parseGLB(arrayBuffer) {
   }
 
   const warnings = [];
-  const warn = (msg) => { if (!warnings.includes(msg)) warnings.push(msg); };
+  const warnedSet = new Set();
+  const warn = (msg) => {
+    const m = String(msg).slice(0, 500);
+    if (warnedSet.has(m) || warnings.length >= 500) return;
+    warnedSet.add(m);
+    warnings.push(m);
+  };
   if (declaredLength < bytes.byteLength) {
     warn(`GLB has ${bytes.byteLength - declaredLength} trailing byte(s) past the declared length; ignored`);
   }
 
+  if (declaredLength % 4 !== 0) warn(`GLB declared length ${declaredLength} is not a multiple of 4`);
   let json = null;
   let bin = null;
   let offset = 12;
+  let chunkIndex = 0;
   while (offset < declaredLength) {
     if (offset + 8 > declaredLength) throw new Error('parseGLB: truncated chunk header at end of file');
     const chunkLength = view.getUint32(offset, true);
@@ -166,7 +188,9 @@ export function parseGLB(arrayBuffer) {
     if (start + chunkLength > declaredLength) {
       throw new Error(`parseGLB: chunk at offset ${offset} overruns the file (length ${chunkLength})`);
     }
+    if (chunkLength % 4 !== 0) warn(`GLB chunk at offset ${offset} has length ${chunkLength}, not a multiple of 4`);
     if (chunkType === CHUNK_JSON) {
+      if (chunkIndex !== 0) warn('GLB JSON chunk is not the first chunk (spec requires it first)');
       if (json) warn('GLB has multiple JSON chunks; using the first');
       else {
         const text = new TextDecoder('utf-8').decode(bytes.subarray(start, start + chunkLength));
@@ -181,18 +205,22 @@ export function parseGLB(arrayBuffer) {
       else bin = bytes.subarray(start, start + chunkLength);
     }
     // Unknown chunk types are skipped per spec.
+    chunkIndex++;
     offset = start + chunkLength;
   }
-  if (!json || typeof json !== 'object') throw new Error('parseGLB: missing JSON chunk');
+  if (!json || typeof json !== 'object' || Array.isArray(json)) throw new Error('parseGLB: missing JSON chunk');
   if (json.asset?.version && !String(json.asset.version).startsWith('2')) {
     warn(`glTF asset version "${json.asset.version}" is not 2.x; parsing as 2.0 anyway`);
   }
-  for (const ext of json.extensionsRequired || []) {
-    warn(`glTF requires extension "${ext}", which Four.js does not implement; affected data may be missing`);
+  const SUPPORTED_EXTENSIONS = new Set(['KHR_lights_punctual', 'KHR_materials_emissive_strength']);
+  for (const ext of (Array.isArray(json.extensionsRequired) ? json.extensionsRequired.slice(0, 128) : [])) {
+    if (!SUPPORTED_EXTENSIONS.has(ext)) {
+      warn(`glTF requires extension "${ext}", which Four.js does not implement; affected data may be missing`);
+    }
   }
 
   // ---- buffers ------------------------------------------------------------
-  const buffers = (Array.isArray(json.buffers) ? json.buffers : []).map((buf, i) => {
+  const buffers = (Array.isArray(json.buffers) ? json.buffers.slice(0, 1024) : []).map((buf, i) => {
     if (buf && typeof buf.uri === 'string') {
       if (buf.uri.startsWith('data:')) {
         const decoded = decodeDataUri(buf.uri);
@@ -204,6 +232,9 @@ export function parseGLB(arrayBuffer) {
     }
     if (i === 0) {
       if (!bin && (buf?.byteLength || 0) > 0) warn('GLB declares a binary buffer but has no BIN chunk');
+      if (bin && Number.isFinite(buf?.byteLength) && buf.byteLength > bin.byteLength) {
+        warn(`buffer 0 declares ${buf.byteLength} bytes but the BIN chunk holds ${bin.byteLength}; reads past the chunk will fail`);
+      }
       return bin;
     }
     warn(`buffer ${i}: only buffer 0 may live in the BIN chunk; skipped`);
@@ -223,7 +254,7 @@ export function parseGLB(arrayBuffer) {
     if (!buffer) throw new Error(`${what}: buffer ${bv.buffer ?? 0} is unavailable`);
     const start = bv.byteOffset || 0;
     const length = bv.byteLength;
-    if (!Number.isFinite(length) || length < 0 || start < 0 || start + length > buffer.byteLength) {
+    if (!Number.isInteger(start) || !Number.isInteger(length) || length < 0 || start < 0 || start + length > buffer.byteLength) {
       throw new Error(`${what}: bufferView ${viewIndex} [${start}, ${start + length}) is outside its buffer (${buffer.byteLength} bytes)`);
     }
     return { buffer, start, length, byteStride: bv.byteStride || 0 };
@@ -244,6 +275,12 @@ export function parseGLB(arrayBuffer) {
     if (!components) throw new Error(`${what}: unknown accessor type "${acc.type}"`);
     const count = acc.count;
     if (!Number.isInteger(count) || count < 0) throw new Error(`${what}: invalid count ${count}`);
+    if (count * components > 67108864) {
+      throw new Error(`${what}: accessor ${index} declares ${count} elements (${count * components} components), over the 64M-component safety cap`);
+    }
+    if (acc.byteOffset !== undefined && (!Number.isInteger(acc.byteOffset) || acc.byteOffset < 0)) {
+      throw new Error(`${what}: invalid byteOffset ${acc.byteOffset}`);
+    }
     const normalized = !!acc.normalized && acc.componentType !== 5126;
     const elemSize = comp.size * components;
     const total = count * components;
@@ -253,6 +290,9 @@ export function parseGLB(arrayBuffer) {
       raw = new comp.Array(total); // sparse-only accessor: base is zeros
     } else {
       const { buffer, start, length, byteStride } = readRawView(acc.bufferView, what);
+      if (byteStride && (!Number.isInteger(byteStride) || byteStride < elemSize || byteStride > 252)) {
+        throw new Error(`${what}: invalid byteStride ${byteStride} for ${elemSize}-byte elements`);
+      }
       const base = start + (acc.byteOffset || 0);
       const stride = byteStride && byteStride !== elemSize ? byteStride : 0;
       const needed = count === 0 ? 0 : stride ? stride * (count - 1) + elemSize : elemSize * count;
@@ -294,10 +334,16 @@ export function parseGLB(arrayBuffer) {
           5123: 'getUint16', 5124: 'getInt32', 5125: 'getUint32', 5126: 'getFloat32',
         }[acc.componentType];
         if (!idxGet || !valGet) throw new Error('unsupported sparse componentType');
+        const idxOff = acc.sparse.indices.byteOffset || 0;
+        const valOff = acc.sparse.values.byteOffset || 0;
+        if (!Number.isInteger(idxOff) || idxOff < 0 || idxOff + acc.sparse.count * idxComp.size > idxView.length
+          || !Number.isInteger(valOff) || valOff < 0 || valOff + acc.sparse.count * elemSize > valView.length) {
+          throw new Error('sparse indices/values overrun their bufferViews');
+        }
         for (let s = 0; s < acc.sparse.count; s++) {
-          const target = idxDv[idxGet](idxView.start + (acc.sparse.indices.byteOffset || 0) + s * idxComp.size, true);
+          const target = idxDv[idxGet](idxView.start + idxOff + s * idxComp.size, true);
           if (target >= count) continue;
-          const vBase = valView.start + (acc.sparse.values.byteOffset || 0) + s * elemSize;
+          const vBase = valView.start + valOff + s * elemSize;
           for (let c = 0; c < components; c++) {
             raw[target * components + c] = valDv[valGet](vBase + c * comp.size, true);
           }
@@ -353,27 +399,32 @@ export function parseGLB(arrayBuffer) {
       warn(`material "${m.name || index}": textures are not loaded by parseGLB; using factor values only`);
     }
     const opacity = clamp(num(base[3], 1), 0, 1);
+    const emissiveStrength = clamp(num(m.extensions?.KHR_materials_emissive_strength?.emissiveStrength, 1), 0, 1024);
     return {
       name: m.name || null,
       color: [clamp(num(base[0], 1), 0, 1), clamp(num(base[1], 1), 0, 1), clamp(num(base[2], 1), 0, 1)],
       metallic: clamp(num(pbr.metallicFactor, 1), 0, 1),
       roughness: clamp(num(pbr.roughnessFactor, 1), 0, 1),
       emissive: Array.isArray(m.emissiveFactor)
-        ? [num(m.emissiveFactor[0]), num(m.emissiveFactor[1]), num(m.emissiveFactor[2])]
+        ? [num(m.emissiveFactor[0]) * emissiveStrength, num(m.emissiveFactor[1]) * emissiveStrength, num(m.emissiveFactor[2]) * emissiveStrength]
         : [0, 0, 0],
+      emissiveIntensity: emissiveStrength,
       opacity,
+      alphaMode: ['OPAQUE', 'MASK', 'BLEND'].includes(m.alphaMode) ? m.alphaMode : 'OPAQUE',
+      alphaCutoff: clamp(num(m.alphaCutoff, 0.5), 0, 1),
       transparent: m.alphaMode === 'BLEND' || opacity < 0.999,
       side: m.doubleSided ? 'double' : 'front',
     };
   }
 
   // ---- nodes --------------------------------------------------------------
-  const jsonNodes = Array.isArray(json.nodes) ? json.nodes : [];
+  const jsonNodes = Array.isArray(json.nodes) ? json.nodes.slice(0, MAX_NODES) : [];
+  if (Array.isArray(json.nodes) && json.nodes.length > MAX_NODES) warn(`nodes truncated to ${MAX_NODES}`);
   const nodes = jsonNodes.map((n, i) => {
     const node = n && typeof n === 'object' ? n : {};
-    let position = vec3(node.translation, [0, 0, 0]);
+    let position = vec3(node.translation, [0, 0, 0], -1e7, 1e7);
     let rotation = quatNorm(Array.isArray(node.rotation) ? node.rotation : [0, 0, 0, 1]);
-    let scale = vec3(node.scale, [1, 1, 1]);
+    let scale = vec3(node.scale, [1, 1, 1], -1e6, 1e6);
     let matrix = null;
     if (Array.isArray(node.matrix) && node.matrix.length === 16) {
       matrix = Float32Array.from(node.matrix.map((v) => num(v)));
@@ -386,9 +437,13 @@ export function parseGLB(arrayBuffer) {
       index: i,
       name: node.name || `node_${i}`,
       parent: -1,
-      children: Array.isArray(node.children) ? node.children.filter((c) => Number.isInteger(c)) : [],
+      children: Array.isArray(node.children) ? node.children.slice(0, MAX_NODES).filter((c) => Number.isInteger(c)) : [],
       mesh: Number.isInteger(node.mesh) ? node.mesh : null,
       skin: Number.isInteger(node.skin) ? node.skin : null,
+      camera: Number.isInteger(node.camera) ? node.camera : null,
+      light: Number.isInteger(node.extensions?.KHR_lights_punctual?.light)
+        ? node.extensions.KHR_lights_punctual.light : null,
+      weights: Array.isArray(node.weights) ? node.weights.slice(0, MAX_MORPH_TARGETS).map((v) => num(v)) : null,
       position,
       translation: position,
       rotation,
@@ -411,36 +466,43 @@ export function parseGLB(arrayBuffer) {
       nodes[c].parent = node.index;
     }
   }
-  // World matrices, cycle-safe.
+  // World matrices, iterative + cycle-safe (deep hierarchies must not
+  // overflow the call stack).
   const worldDone = new Set();
-  function computeWorld(index, stack) {
-    if (worldDone.has(index)) return nodes[index].worldMatrix;
-    if (stack.has(index)) {
-      warn(`node hierarchy has a cycle at "${nodes[index].name}"; treating it as a root`);
-      nodes[index].worldMatrix.set(nodes[index].localMatrix);
-      worldDone.add(index);
-      return nodes[index].worldMatrix;
+  for (const startNode of nodes) {
+    if (worldDone.has(startNode.index)) continue;
+    const chain = [];
+    const inChain = new Set();
+    let cur = startNode;
+    while (cur && !worldDone.has(cur.index)) {
+      if (inChain.has(cur.index)) {
+        warn(`node hierarchy has a cycle at "${cur.name}"; treating it as a root`);
+        cur.parent = -1;
+        break;
+      }
+      inChain.add(cur.index);
+      chain.push(cur);
+      cur = cur.parent >= 0 ? nodes[cur.parent] : null;
     }
-    stack.add(index);
-    const node = nodes[index];
-    if (node.parent >= 0 && nodes[node.parent]) {
-      m4.mul(node.worldMatrix, computeWorld(node.parent, stack), node.localMatrix);
-    } else {
-      node.worldMatrix.set(node.localMatrix);
+    for (let i = chain.length - 1; i >= 0; i--) {
+      const node = chain[i];
+      const parent = node.parent >= 0 ? nodes[node.parent] : null;
+      if (parent && worldDone.has(parent.index)) {
+        m4.mul(node.worldMatrix, parent.worldMatrix, node.localMatrix);
+      } else {
+        node.worldMatrix.set(node.localMatrix);
+      }
+      worldDone.add(node.index);
     }
-    stack.delete(index);
-    worldDone.add(index);
-    return node.worldMatrix;
   }
-  for (const node of nodes) computeWorld(node.index, new Set());
 
   // ---- skins / rigs ---------------------------------------------------------
-  const jsonSkins = Array.isArray(json.skins) ? json.skins : [];
+  const jsonSkins = Array.isArray(json.skins) ? json.skins.slice(0, 1024) : [];
   const rigs = [];
   const rigBySkin = new Map();
   jsonSkins.forEach((skin, skinIndex) => {
     try {
-      const joints = Array.isArray(skin?.joints) ? skin.joints.filter((j) => Number.isInteger(j)) : [];
+      const joints = Array.isArray(skin?.joints) ? skin.joints.slice(0, 8192).filter((j) => Number.isInteger(j)) : [];
       if (!joints.length) throw new Error('skin has no joints');
       let ibm = null;
       if (skin.inverseBindMatrices !== undefined && skin.inverseBindMatrices !== null) {
@@ -505,7 +567,7 @@ export function parseGLB(arrayBuffer) {
   });
 
   // ---- meshes ---------------------------------------------------------------
-  const jsonMeshes = Array.isArray(json.meshes) ? json.meshes : [];
+  const jsonMeshes = Array.isArray(json.meshes) ? json.meshes.slice(0, MAX_MESHES) : [];
   const meshes = [];
 
   function parsePrimitive(prim, label) {
@@ -518,6 +580,7 @@ export function parseGLB(arrayBuffer) {
     let bad = 0;
     for (let i = 0; i < positions.length; i++) {
       if (!Number.isFinite(positions[i])) { positions[i] = 0; bad++; }
+      else positions[i] = clampCoord(positions[i]);
     }
     if (bad) warn(`${label}: ${bad} non-finite position component(s) replaced with 0`);
 
@@ -552,7 +615,8 @@ export function parseGLB(arrayBuffer) {
     let dropped = 0;
     for (let i = 0; i + 2 < triIndices.length; i += 3) {
       const a = triIndices[i], b = triIndices[i + 1], c = triIndices[i + 2];
-      if (a >= vertexCount || b >= vertexCount || c >= vertexCount || a < 0 || b < 0 || c < 0) { dropped++; continue; }
+      if (!Number.isInteger(a) || !Number.isInteger(b) || !Number.isInteger(c)
+        || a >= vertexCount || b >= vertexCount || c >= vertexCount || a < 0 || b < 0 || c < 0) { dropped++; continue; }
       clean.push(a, b, c);
     }
     if (dropped) warn(`${label}: dropped ${dropped} triangle(s) with out-of-range indices`);
@@ -635,7 +699,37 @@ export function parseGLB(arrayBuffer) {
         }
       }
     }
-    if (prim.targets?.length) warn(`${label}: morph targets are not supported; base geometry used`);
+    if (Array.isArray(prim.targets) && prim.targets.length) {
+      const morphTargets = [];
+      prim.targets.slice(0, MAX_MORPH_TARGETS).forEach((target, ti) => {
+        try {
+          if (target?.POSITION === undefined) throw new Error(`morph target ${ti} has no POSITION deltas`);
+          const tp = readFloats(target.POSITION, 3, `${label} morph target ${ti} POSITION`);
+          if (tp.count !== vertexCount) throw new Error(`morph target ${ti} has ${tp.count} vertices, base has ${vertexCount}`);
+          const entry = { positions: new Float32Array(tp.data) };
+          for (let i = 0; i < entry.positions.length; i++) {
+            if (!Number.isFinite(entry.positions[i])) entry.positions[i] = 0;
+          }
+          if (target.NORMAL !== undefined) {
+            const tn = readFloats(target.NORMAL, 3, `${label} morph target ${ti} NORMAL`);
+            if (tn.count === vertexCount) {
+              entry.normals = new Float32Array(tn.data);
+              for (let i = 0; i < entry.normals.length; i++) {
+                if (!Number.isFinite(entry.normals[i])) entry.normals[i] = 0;
+              }
+            } else warn(`${label}: morph target ${ti} NORMAL count mismatch; normal deltas dropped`);
+          }
+          morphTargets.push(entry);
+        } catch (e) {
+          warn(`${label}: morph target skipped (${e.message})`);
+        }
+      });
+      if (morphTargets.length) {
+        geometry.morphTargets = morphTargets;
+        const declared = Array.isArray(prim._weights) ? prim._weights : null;
+        geometry.morphWeights = morphTargets.map((_, i) => num(declared?.[i]));
+      }
+    }
     return geometry;
   }
 
@@ -645,7 +739,7 @@ export function parseGLB(arrayBuffer) {
       warn(`node "${node?.name || '?'}": mesh ${meshIndex} does not exist; skipped`);
       return;
     }
-    const prims = Array.isArray(meshDef.primitives) ? meshDef.primitives : [];
+    const prims = Array.isArray(meshDef.primitives) ? meshDef.primitives.slice(0, MAX_PRIMS_PER_MESH) : [];
     if (!prims.length) warn(`mesh ${meshIndex} ("${meshDef.name || ''}") has no primitives`);
     const rig = node && node.skin !== null ? (rigBySkin.get(node.skin) ?? null) : null;
     if (node && node.skin !== null && !rig) {
@@ -655,12 +749,15 @@ export function parseGLB(arrayBuffer) {
       const baseName = node?.name || meshDef.name || `mesh_${meshIndex}`;
       const label = prims.length > 1 ? `${baseName} primitive ${primIndex}` : baseName;
       try {
-        const geometry = parsePrimitive(prim, label);
+        const geometry = parsePrimitive(
+          { ...prim, _weights: node?.weights ?? meshDef.weights }, label);
         meshes.push({
           name: label,
           geometry,
           material: parseMaterial(prim?.material),
           rig: geometry.skinIndices ? rig : null,
+          morphWeights: geometry.morphWeights ? [...geometry.morphWeights] : null,
+          weights: geometry.morphWeights ? [...geometry.morphWeights] : null,
           nodeIndex: node ? node.index : null,
           meshIndex,
           primitiveIndex: primIndex,
@@ -687,7 +784,7 @@ export function parseGLB(arrayBuffer) {
   });
 
   // ---- animations -----------------------------------------------------------
-  const jsonAnimations = Array.isArray(json.animations) ? json.animations : [];
+  const jsonAnimations = Array.isArray(json.animations) ? json.animations.slice(0, MAX_ANIMATIONS) : [];
   const PATHS = { translation: ['positions', 3], rotation: ['rotations', 4], scale: ['scales', 3] };
   const animations = [];
   jsonAnimations.forEach((anim, animIndex) => {
@@ -695,23 +792,45 @@ export function parseGLB(arrayBuffer) {
     const tracks = {};
     let duration = 0;
     const samplers = Array.isArray(anim?.samplers) ? anim.samplers : [];
-    const channels = Array.isArray(anim?.channels) ? anim.channels : [];
+    const channels = Array.isArray(anim?.channels) ? anim.channels.slice(0, MAX_CHANNELS) : [];
     for (const channel of channels) {
       try {
         const sampler = samplers[channel?.sampler];
         if (!sampler) throw new Error(`sampler ${channel?.sampler} does not exist`);
         const target = channel.target || {};
         const path = target.path;
-        if (path === 'weights') {
-          warn(`animation "${name}": morph-weight channels are not supported; channel skipped`);
-          continue;
-        }
-        if (!PATHS[path]) throw new Error(`unknown channel path "${path}"`);
+        if (!PATHS[path] && path !== 'weights') throw new Error(`unknown channel path "${path}"`);
         const node = nodes[target.node];
         if (!node) throw new Error(`target node ${target.node} does not exist`);
-        const [field, components] = PATHS[path];
+        // Morph weights: component count = target count of the node's mesh
+        // (inferred from value/time counts when the mesh is unknown).
+        let field, components;
+        if (path === 'weights') {
+          field = 'weights';
+          const meshDef = node.mesh !== null ? jsonMeshes[node.mesh] : null;
+          components = meshDef?.primitives?.[0]?.targets?.length || 0;
+        } else {
+          [field, components] = PATHS[path];
+        }
         const timesAcc = readFloats(sampler.input, 1, `animation "${name}" times`);
-        const valuesAcc = readFloats(sampler.output, components, `animation "${name}" ${path} values`);
+        let valuesAcc;
+        if (path === 'weights' && !components) {
+          const raw = readAccessor(sampler.output, `animation "${name}" weights values`);
+          if (!timesAcc.count || raw.count % timesAcc.count !== 0) {
+            throw new Error(`weights channel on "${node.name}" has ${raw.count} values for ${timesAcc.count} times`);
+          }
+          components = raw.count / timesAcc.count;
+          valuesAcc = { data: raw.data instanceof Float32Array ? raw.data : Float32Array.from(raw.data), count: timesAcc.count };
+        } else if (path === 'weights') {
+          const raw = readAccessor(sampler.output, `animation "${name}" weights values`);
+          if (raw.components !== 1 || raw.count !== timesAcc.count * components
+            && !(sampler.interpolation === 'CUBICSPLINE' && raw.count === timesAcc.count * components * 3)) {
+            throw new Error(`weights channel on "${node.name}" has ${raw.count} values, expected ${timesAcc.count * components}`);
+          }
+          valuesAcc = { data: raw.data instanceof Float32Array ? raw.data : Float32Array.from(raw.data), count: raw.count / components };
+        } else {
+          valuesAcc = readFloats(sampler.output, components, `animation "${name}" ${path} values`);
+        }
         const interpolation = sampler.interpolation || 'LINEAR';
         if (!['LINEAR', 'STEP', 'CUBICSPLINE'].includes(interpolation)) {
           warn(`animation "${name}": unknown interpolation "${interpolation}"; treating as LINEAR`);
@@ -751,10 +870,10 @@ export function parseGLB(arrayBuffer) {
         } else {
           for (let i = 0; i < out.length; i++) if (!Number.isFinite(out[i])) out[i] = path === 'scale' ? 1 : 0;
         }
-        let track = tracks[node.name];
+        let track = Object.prototype.hasOwnProperty.call(tracks, node.name) ? tracks[node.name] : null;
         if (!track) {
           track = { times, interpolations: {}, timesByField: {} };
-          tracks[node.name] = track;
+          setOwn(tracks, node.name, track);
         }
         if (track[field]) warn(`animation "${name}": duplicate ${path} channel for "${node.name}"; keeping the last`);
         // Channels for one bone usually share a time base. If they don't,
@@ -776,39 +895,174 @@ export function parseGLB(arrayBuffer) {
     animations.push({ name, duration, tracks });
   });
 
+  // ---- punctual lights / cameras / scenes / images (metadata) -------------
+  const lightDefs = Array.isArray(json.extensions?.KHR_lights_punctual?.lights)
+    ? json.extensions.KHR_lights_punctual.lights : [];
+  const lights = [];
+  for (const node of nodes) {
+    if (node.light === null) continue;
+    const def = lightDefs[node.light];
+    if (!def) { warn(`node "${node.name}": light ${node.light} does not exist; skipped`); continue; }
+    const type = ['directional', 'point', 'spot'].includes(def.type) ? def.type : null;
+    if (!type) { warn(`light ${node.light} ("${def.name || ''}"): unknown type "${def.type}"; skipped`); continue; }
+    lights.push({
+      name: def.name || node.name,
+      type,
+      color: Array.isArray(def.color)
+        ? [clamp(num(def.color[0], 1), 0, 1), clamp(num(def.color[1], 1), 0, 1), clamp(num(def.color[2], 1), 0, 1)]
+        : [1, 1, 1],
+      intensity: Math.max(0, num(def.intensity, 1)),
+      range: Number.isFinite(def.range) && def.range > 0 ? def.range : null,
+      innerConeAngle: type === 'spot' ? clamp(num(def.spot?.innerConeAngle), 0, Math.PI / 2) : null,
+      outerConeAngle: type === 'spot' ? clamp(num(def.spot?.outerConeAngle, Math.PI / 4), 0, Math.PI / 2) : null,
+      nodeIndex: node.index,
+      position: [...node.position],
+      rotation: [...node.rotation],
+      worldMatrix: Float32Array.from(node.worldMatrix),
+    });
+  }
+  const cameras = (Array.isArray(json.cameras) ? json.cameras.slice(0, 1024) : []).map((cam, i) => ({
+    index: i,
+    name: cam?.name || `camera_${i}`,
+    type: cam?.type === 'orthographic' ? 'orthographic' : 'perspective',
+    yfov: num(cam?.perspective?.yfov, Math.PI / 4),
+    aspectRatio: Number.isFinite(cam?.perspective?.aspectRatio) ? cam.perspective.aspectRatio : null,
+    znear: num(cam?.perspective?.znear ?? cam?.orthographic?.znear, 0.1),
+    zfar: Number.isFinite(cam?.perspective?.zfar ?? cam?.orthographic?.zfar)
+      ? (cam.perspective?.zfar ?? cam.orthographic.zfar) : null,
+    xmag: num(cam?.orthographic?.xmag, 1),
+    ymag: num(cam?.orthographic?.ymag, 1),
+    nodeIndex: nodes.find((n) => n.camera === i)?.index ?? null,
+  }));
+  const scenes = (Array.isArray(json.scenes) ? json.scenes.slice(0, 1024) : []).map((sc, i) => ({
+    index: i,
+    name: sc?.name || `scene_${i}`,
+    nodes: Array.isArray(sc?.nodes) ? sc.nodes.filter((n) => nodes[n]) : [],
+  }));
+  const images = (Array.isArray(json.images) ? json.images.slice(0, 4096) : []).map((img, i) => {
+    let data = null;
+    if (Number.isInteger(img?.bufferView)) {
+      try {
+        const { buffer, start, length } = readRawView(img.bufferView, `image ${i}`);
+        data = buffer.subarray(start, start + length);
+      } catch (e) { warn(`image ${i} ("${img?.name || ''}"): ${e.message}`); }
+    }
+    return {
+      index: i,
+      name: img?.name || `image_${i}`,
+      mimeType: img?.mimeType || null,
+      uri: typeof img?.uri === 'string' && !img.uri.startsWith('data:') ? img.uri : null,
+      data, // embedded bytes (not decoded); null for external/data-URI images
+    };
+  });
+
   return {
     json,
     meshes,
     rigs,
     animations,
     nodes,
+    lights,
+    cameras,
+    scenes,
+    images,
     warnings,
     scene: Number.isInteger(json.scene) ? json.scene : 0,
   };
 }
 
+
+/** Convert parsed glTF animations to AnimationClips (flat typed arrays -> key lists). */
+function toClips(animations) {
+  const clips = {};
+  for (const anim of animations || []) {
+    const tracks = {};
+    for (const [bone, track] of Object.entries(anim.tracks || {})) {
+      const times = Array.from(track.times || []);
+      const out = { times };
+      const conv = (flat, n) => {
+        if (!flat) return undefined;
+        const arr = [];
+        for (let i = 0; i + n <= flat.length; i += n) arr.push(Array.from(flat.slice(i, i + n)));
+        return arr;
+      };
+      out.positions = conv(track.positions, 3);
+      out.rotations = conv(track.rotations, 4);
+      out.scales = conv(track.scales, 3);
+      setOwn(tracks, bone, out);
+    }
+    setOwn(clips, anim.name, new AnimationClip({ name: anim.name, duration: anim.duration, loop: true, tracks }));
+  }
+  return clips;
+}
+
+/**
+ * Attach a parsed GLB to an engine/scene: spawns mesh entities (skinned
+ * where a rig exists), builds an Animator from the clips, registers it.
+ * Adds {entities, rig, animator, clips} to the parse result.
+ */
+function attachGLB(result, opts) {
+  const engine = opts.engine || null;
+  const scene = opts.scene || engine?.scene || null;
+  result.clips = toClips(result.animations);
+  result.rig = result.rigs?.[0] || null;
+  result.animator = result.rig ? new Animator(result.rig, result.clips) : null;
+  result.entities = [];
+  if (!scene) return result;
+  for (const mesh of (result.meshes || []).slice(0, MAX_MESHES)) {
+    try {
+    const props = {
+      name: mesh.name, position: mesh.position, rotation: mesh.rotation, scale: mesh.scale,
+      mesh: { geo: mesh.geometry, material: mesh.material },
+    };
+    const e = engine?.spawn
+      ? engine.spawn({ geo: mesh.geometry, material: mesh.material, position: mesh.position, rotation: mesh.rotation, scale: mesh.scale, name: mesh.name, lod: false })
+      : scene.add(props);
+    if (e && typeof e === 'object') {
+      if (mesh.rig) e.rig = mesh.rig;
+      if (result.animator) e.animator = result.animator;
+      result.entities.push(e);
+    }
+    } catch { /* one bad mesh must not abort attaching the rest */ }
+  }
+  for (const light of result.lights || []) {
+    const type = light.type === 'directional' ? 'sun' : light.type;
+    if (engine?.addLight) engine.addLight(type, { color: light.color, intensity: light.intensity, range: light.range || undefined, position: light.position, name: light.name });
+  }
+  if (result.animator && typeof engine?.addAnimator === 'function') {
+    engine.addAnimator(result.animator, result.entities[0] || null);
+  }
+  return result;
+}
+
 /**
  * Load a GLB from a URL (fetch) or an in-memory buffer.
  * @param {string|ArrayBuffer|Uint8Array|Blob} urlOrBuffer
- * @param {{fetchImpl?:Function, headers?:object, signal?:AbortSignal}} [opts]
+ * @param {{fetchImpl?:Function, headers?:object, signal?:AbortSignal, engine?:object, scene?:object}} [opts]
+ * With opts.engine/scene, meshes attach to the scene and the result gains
+ * {entities, rig, animator, clips}.
  */
 export async function loadGLB(urlOrBuffer, opts = {}) {
+  opts = opts && typeof opts === 'object' ? opts : {};
   if (typeof urlOrBuffer === 'string') {
-    const fetchImpl = opts.fetchImpl || (typeof fetch !== 'undefined' ? fetch : null);
+    const fetchImpl = typeof opts.fetchImpl === 'function' ? opts.fetchImpl : (typeof fetch !== 'undefined' ? fetch : null);
     if (!fetchImpl) throw new Error('loadGLB: no fetch implementation available in this environment');
     const response = await fetchImpl(urlOrBuffer, { headers: opts.headers, signal: opts.signal });
     if (!response || response.ok === false) {
       throw new Error(`loadGLB: failed to fetch "${urlOrBuffer}"${response ? ` (HTTP ${response.status})` : ''}`);
     }
+    if (typeof response.arrayBuffer !== 'function') {
+      throw new Error(`loadGLB: response for "${urlOrBuffer}" has no arrayBuffer()`);
+    }
     const buffer = await response.arrayBuffer();
-    const result = parseGLB(buffer);
+    const result = attachGLB(parseGLB(buffer), opts);
     result.url = urlOrBuffer;
     return result;
   }
   if (urlOrBuffer && typeof urlOrBuffer.arrayBuffer === 'function') {
-    return parseGLB(await urlOrBuffer.arrayBuffer()); // Blob / File
+    return attachGLB(parseGLB(await urlOrBuffer.arrayBuffer()), opts); // Blob / File
   }
-  return parseGLB(urlOrBuffer);
+  return attachGLB(parseGLB(urlOrBuffer), opts);
 }
 
 // ---------------------------------------------------------------------------
@@ -816,15 +1070,61 @@ export async function loadGLB(urlOrBuffer, opts = {}) {
 // ---------------------------------------------------------------------------
 
 function collectEntities(input) {
+  // A parseGLB result: rebuild entities from its nodes + mesh primitives so
+  // exportGLB(parseGLB(bytes)) round-trips instead of writing an empty node.
+  if (input && typeof input === 'object' && !Array.isArray(input)
+    && Array.isArray(input.meshes) && Array.isArray(input.nodes)
+    && input.meshes.every((m) => m && typeof m === 'object' && 'geometry' in m)) {
+    const byNode = new Map();
+    const entities = input.nodes.map((node, i) => {
+      const entity = {
+        id: `node_${i}`, name: node.name,
+        position: node.position, rotation: node.rotation, scale: node.scale,
+        parent: node.parent >= 0 ? `node_${node.parent}` : null,
+        children: [],
+      };
+      byNode.set(i, entity);
+      return entity;
+    });
+    const extra = [];
+    for (const mesh of input.meshes) {
+      const holder = mesh.nodeIndex !== null && byNode.has(mesh.nodeIndex)
+        ? byNode.get(mesh.nodeIndex) : null;
+      if (holder && !holder.geometry) {
+        holder.geometry = mesh.geometry;
+        holder.material = mesh.material;
+      } else {
+        // Extra primitive on a node (or unreferenced mesh): child entity
+        // carrying the geometry, inheriting the holder's transform via parent.
+        extra.push({
+          name: mesh.name, geometry: mesh.geometry, material: mesh.material,
+          position: holder ? [0, 0, 0] : mesh.position,
+          rotation: holder ? [0, 0, 0, 1] : mesh.rotation,
+          scale: holder ? [1, 1, 1] : mesh.scale,
+          parent: holder || null,
+        });
+      }
+    }
+    for (const light of input.lights || []) {
+      const holder = byNode.get(light.nodeIndex);
+      if (holder) holder.light = light;
+    }
+    return [...entities, ...extra];
+  }
   const out = [];
   const seen = new Set();
-  const visit = (entity) => {
-    if (!entity || typeof entity !== 'object' || seen.has(entity)) return;
-    seen.add(entity);
-    out.push(entity);
-    if (Array.isArray(entity.children)) {
-      for (const child of entity.children) {
-        if (child && typeof child === 'object') visit(child);
+  const visit = (root) => {
+    const stack = [root];
+    while (stack.length && out.length < 100000) {
+      const entity = stack.pop();
+      if (!entity || typeof entity !== 'object' || seen.has(entity)) continue;
+      seen.add(entity);
+      out.push(entity);
+      if (Array.isArray(entity.children)) {
+        for (let i = entity.children.length - 1; i >= 0; i--) {
+          const child = entity.children[i];
+          if (child && typeof child === 'object') stack.push(child);
+        }
       }
     }
   };
@@ -863,7 +1163,8 @@ function toFloat32(data, components, vertexCount, fill) {
  * Reads entity.mesh.geo {positions,normals,uvs,indices}, entity
  * position/rotation(quaternion)/scale, and material color/metallic/roughness
  * (+ emissive/opacity when present). Parent links (object or id) are kept.
- * Round-trips through parseGLB. Skinning/animation are not written.
+ * Morph targets/weights and entity.light (KHR_lights_punctual) are written;
+ * a parseGLB result may be passed back in. Skinning/animation are not written.
  * @returns {ArrayBuffer}
  */
 export function exportGLB(entitiesOrScene) {
@@ -912,7 +1213,12 @@ export function exportGLB(entitiesOrScene) {
 
   const nodeIndexByEntity = new Map(entities.map((e, i) => [e, i]));
   const nodeIndexById = new Map();
-  entities.forEach((e, i) => { if (e.id !== undefined && e.id !== null) nodeIndexById.set(e.id, i); });
+  entities.forEach((e, i) => {
+    if (e.id === undefined || e.id === null) return;
+    if (nodeIndexById.has(e.id)) {
+      if (typeof console !== 'undefined') console.warn(`Four.js exportGLB: duplicate entity id "${e.id}"; parent links resolve to the first`);
+    } else nodeIndexById.set(e.id, i);
+  });
 
   entities.forEach((entity, i) => {
     const node = { name: String(entity.name || `entity_${i}`) };
@@ -931,7 +1237,7 @@ export function exportGLB(entitiesOrScene) {
     if (scale.some((v) => v !== 1)) node.scale = scale;
 
     const geo = entityGeometry(entity);
-    if (geo && geo.positions && geo.positions.length >= 3) {
+    if (geo && geo.positions && geo.positions.length >= 3 && geo.positions.length <= 12000000) {
       const vertexCount = Math.floor(geo.positions.length / 3);
       const positions = toFloat32(geo.positions, 3, vertexCount, [0, 0, 0]);
       let indices;
@@ -939,7 +1245,8 @@ export function exportGLB(entitiesOrScene) {
         const clean = [];
         for (let k = 0; k + 2 < geo.indices.length; k += 3) {
           const a = geo.indices[k], b = geo.indices[k + 1], c = geo.indices[k + 2];
-          if (a < vertexCount && b < vertexCount && c < vertexCount && a >= 0 && b >= 0 && c >= 0) {
+          if (Number.isInteger(a) && Number.isInteger(b) && Number.isInteger(c)
+            && a < vertexCount && b < vertexCount && c < vertexCount && a >= 0 && b >= 0 && c >= 0) {
             clean.push(a, b, c);
           }
         }
@@ -952,6 +1259,11 @@ export function exportGLB(entitiesOrScene) {
         const normals = geo.normals && geo.normals.length >= vertexCount * 3
           ? toFloat32(geo.normals, 3, vertexCount, [0, 1, 0])
           : computeNormals(positions, indexArray);
+        for (let k = 0; k < normals.length; k += 3) {
+          const l = Math.hypot(normals[k], normals[k + 1], normals[k + 2]);
+          if (l > 1e-12) { normals[k] /= l; normals[k + 1] /= l; normals[k + 2] /= l; }
+          else { normals[k] = 0; normals[k + 1] = 1; normals[k + 2] = 0; }
+        }
         const uvs = toFloat32(geo.uvs, 2, vertexCount, [0, 0]);
 
         const mat = entityMaterial(entity) || {};
@@ -970,23 +1282,40 @@ export function exportGLB(entitiesOrScene) {
         if (emissive.some((v) => v > 0)) {
           materialDef.emissiveFactor = emissive.map((v) => clamp(v * emissiveIntensity, 0, 1));
         }
-        if (opacity < 0.999 || mat.transparent) materialDef.alphaMode = 'BLEND';
+        if (mat.alphaMode === 'MASK') {
+          materialDef.alphaMode = 'MASK';
+          materialDef.alphaCutoff = clamp(num(mat.alphaCutoff, 0.5), 0, 1);
+        } else if (opacity < 0.999 || mat.transparent) materialDef.alphaMode = 'BLEND';
         if (mat.side === 'double' || mat.side === 2) materialDef.doubleSided = true;
         materials.push(materialDef);
 
-        meshes.push({
-          name: node.name,
-          primitives: [{
-            attributes: {
-              POSITION: addAccessor(positions, 5126, 'VEC3', true),
-              NORMAL: addAccessor(normals, 5126, 'VEC3'),
-              TEXCOORD_0: addAccessor(uvs, 5126, 'VEC2'),
-            },
-            indices: addAccessor(indexArray, vertexCount > 65535 ? 5125 : 5123, 'SCALAR'),
-            material: materials.length - 1,
-            mode: 4,
-          }],
-        });
+        const primitive = {
+          attributes: {
+            POSITION: addAccessor(positions, 5126, 'VEC3', true),
+            NORMAL: addAccessor(normals, 5126, 'VEC3'),
+            TEXCOORD_0: addAccessor(uvs, 5126, 'VEC2'),
+          },
+          indices: addAccessor(indexArray, vertexCount > 65535 ? 5125 : 5123, 'SCALAR'),
+          material: materials.length - 1,
+          mode: 4,
+        };
+        const meshDef = { name: node.name, primitives: [primitive] };
+        if (Array.isArray(geo.morphTargets) && geo.morphTargets.length) {
+          primitive.targets = geo.morphTargets.slice(0, MAX_MORPH_TARGETS).map((target) => {
+            const def = {
+              POSITION: addAccessor(
+                toFloat32(target?.positions, 3, vertexCount, [0, 0, 0]), 5126, 'VEC3', true),
+            };
+            if (target?.normals) {
+              def.NORMAL = addAccessor(
+                toFloat32(target.normals, 3, vertexCount, [0, 0, 0]), 5126, 'VEC3');
+            }
+            return def;
+          });
+          const weights = geo.morphWeights || entity.morphWeights || entity.weights;
+          meshDef.weights = primitive.targets.map((_, ti) => num(weights?.[ti]));
+        }
+        meshes.push(meshDef);
         node.mesh = meshes.length - 1;
       } else if (typeof console !== 'undefined') {
         console.warn(`Four.js exportGLB: entity "${node.name}" has no valid triangles; exported as an empty node`);
@@ -995,20 +1324,60 @@ export function exportGLB(entitiesOrScene) {
     nodes.push(node);
   });
 
-  // Hierarchy from parent links (object reference or entity id).
-  const roots = [];
+  // Punctual lights from entity.light {type,color,intensity,range,spot...}.
+  const lightDefs = [];
   entities.forEach((entity, i) => {
+    const light = entity.light;
+    if (!light || typeof light !== 'object') return;
+    const type = light.type === 'sun' ? 'directional'
+      : ['directional', 'point', 'spot'].includes(light.type) ? light.type : 'point';
+    const color = colorToRGB(light.color, [1, 1, 1]);
+    const def = {
+      name: String(light.name || nodes[i].name),
+      type,
+      color,
+      intensity: Math.max(0, num(light.intensity, 1)),
+    };
+    if (Number.isFinite(light.range) && light.range > 0) def.range = light.range;
+    if (type === 'spot') {
+      def.spot = {
+        innerConeAngle: clamp(num(light.innerConeAngle ?? light.spot?.innerConeAngle), 0, Math.PI / 2),
+        outerConeAngle: clamp(num(light.outerConeAngle ?? light.spot?.outerConeAngle, Math.PI / 4), 0, Math.PI / 2),
+      };
+    }
+    nodes[i].extensions = { KHR_lights_punctual: { light: lightDefs.length } };
+    lightDefs.push(def);
+  });
+
+  // Hierarchy from parent links (object reference or entity id). Parent
+  // cycles are broken (the repeated node becomes a root) so the output is
+  // always a valid forest.
+  const parentOf = entities.map((entity, i) => {
     let parentIndex = -1;
     if (entity.parent && typeof entity.parent === 'object') {
       parentIndex = nodeIndexByEntity.get(entity.parent) ?? -1;
     } else if (entity.parent !== null && entity.parent !== undefined) {
       parentIndex = nodeIndexById.get(entity.parent) ?? -1;
     }
-    if (parentIndex >= 0 && parentIndex !== i) {
-      (nodes[parentIndex].children ||= []).push(i);
-    } else {
-      roots.push(i);
+    return parentIndex === i ? -1 : parentIndex;
+  });
+  for (let i = 0; i < parentOf.length; i++) {
+    const seen = new Set([i]);
+    let cur = parentOf[i];
+    while (cur >= 0) {
+      if (seen.has(cur)) {
+        if (typeof console !== 'undefined') console.warn('Four.js exportGLB: parent cycle broken at node ' + i);
+        parentOf[i] = -1;
+        break;
+      }
+      seen.add(cur);
+      cur = parentOf[cur];
     }
+  }
+  const roots = [];
+  parentOf.forEach((parentIndex, i) => {
+    if (parentIndex >= 0) (nodes[parentIndex].children ||= []).push(i);
+    else roots.push(i);
   });
 
   const gltf = {
@@ -1017,6 +1386,10 @@ export function exportGLB(entitiesOrScene) {
     scenes: [{ name: 'Scene', nodes: roots }],
     nodes,
   };
+  if (lightDefs.length) {
+    gltf.extensionsUsed = ['KHR_lights_punctual'];
+    gltf.extensions = { KHR_lights_punctual: { lights: lightDefs } };
+  }
   if (meshes.length) gltf.meshes = meshes;
   if (materials.length) gltf.materials = materials;
   if (accessors.length) {

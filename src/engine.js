@@ -10,6 +10,23 @@
 //                                 and read pixels with engine.captureFrame().
 //   'hybrid'   (alias 'both')   — RAF loop for the human + step()/captureFrame()
 //                                 agent control on the same engine.
+//
+// Quality / post controls:
+//   engine.setQuality('low'|'medium'|'high'|'ultra'|'performance'|'cinematic')
+//     — apply a full preset (resolution scale, shadow size, post stack, DPR
+//       cap). Defaults are unchanged and stay good-looking: with no explicit
+//       quality the GPU tier picks low/medium/high. 'performance' keeps the
+//       signature look (bloom + FXAA + shadows + GI) but drops the expensive
+//       volumetric/SSAO/SSR work and renders at 0.75x; 'cinematic' is the
+//       everything-on showcase preset (like ultra, slightly stronger grade).
+//   engine.setPost({ bloom, ssao, ssr, volumetric, fxaa, gi, shadows })
+//     — toggle individual passes on top of the current preset. Disabled
+//       passes are actually skipped by the renderer (no draw, no target
+//       allocation), not merely strength-zeroed. Unknown keys warn + ignore.
+//       setQuality() resets post toggles back to that preset's values.
+//   engine.getPost() — current toggles as a plain object.
+//   Constructor equivalents: create(canvas, { quality: 'cinematic',
+//     post: { ssr: false } }).
 
 import { Renderer } from './renderer.js';
 import { Scene } from './scene.js';
@@ -46,7 +63,25 @@ export const PRESETS = {
     fxaa: true, gi: true, giEvery: 2, giStrength: 1.0, exposure: 1.0, dprCap: 1.5,
     grain: 0.008, vignette: 0.3, chromatic: 0.0008,
   },
+  // Fast but still styled: bloom/FXAA/shadows/GI stay (they carry the look),
+  // volumetric fog + SSAO + SSR go, internal resolution drops to 0.75x.
+  performance: {
+    resolutionScale: 0.75, shadows: true, shadowSize: 512, bloom: true, bloomStrength: 0.95,
+    bloomThreshold: 0.8, ssao: false, ssr: false, volumetric: false, volumetricStrength: 0.6,
+    fxaa: true, gi: true, giEvery: 10, giStrength: 0.7, exposure: 1.06, dprCap: 1.0,
+    grain: 0.003, vignette: 0.22, chromatic: 0,
+  },
+  // Showcase: everything on at full resolution with a slightly stronger grade.
+  cinematic: {
+    resolutionScale: 1, shadows: true, shadowSize: 2048, bloom: true, bloomStrength: 1.1,
+    bloomThreshold: 0.7, ssao: true, ssr: true, volumetric: true, volumetricStrength: 1.1,
+    fxaa: true, gi: true, giEvery: 3, giStrength: 0.95, exposure: 1.0, dprCap: 1.5,
+    grain: 0.006, vignette: 0.3, chromatic: 0.0007,
+  },
 };
+
+/** Post-pass toggle keys accepted by engine.setPost() / opts.post. */
+export const POST_KEYS = ['bloom', 'ssao', 'ssr', 'volumetric', 'fxaa', 'gi', 'shadows'];
 
 const RENDER_MODES = {
   headed: 'headed', head: 'headed',
@@ -69,6 +104,7 @@ export function detectGPU(gl) {
   const cores = (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 4;
   const ua = (typeof navigator !== 'undefined' && navigator.userAgent) || '';
   const mobile = /Mobi|Android|iPhone|iPad|iPod/i.test(ua);
+  name = typeof name === 'string' ? name : String(name ?? 'unknown');
   const software = /swiftshader|llvmpipe|software|basic render/i.test(name);
   const integrated = /intel.*(hd|uhd|iris)|mali-4|powervr|adreno [1-4]/i.test(name);
   const tier = software ? 'low' : mobile || integrated || cores <= 4 ? 'medium' : 'high';
@@ -116,7 +152,7 @@ export class Engine {
       this.gpu = detectGPU(this.renderer.gl || {});
     }
     this.adaptive = opts.adaptive !== false;
-    this.quality = opts.quality || this.gpu.tier;
+    this.quality = typeof opts.quality === 'string' ? opts.quality.trim().toLowerCase() : opts.quality || this.gpu.tier;
     if (!PRESETS[this.quality]) this.quality = 'high';
     this.preset = { ...PRESETS[this.quality] };
     this._baseScale = this.preset.resolutionScale;
@@ -131,6 +167,11 @@ export class Engine {
     this.volumetric = this.preset.volumetric;
     this.fxaa = this.preset.fxaa;
     this.gi = this.preset.gi;
+    // Explicit setPost() overrides (key -> bool). Tracked so an explicitly
+    // enabled SSAO/SSR is honoured even when dynamic resolution dips below
+    // the automatic cut-off in _renderState(). Cleared by setQuality().
+    this._postOverrides = {};
+    if (opts.post && typeof opts.post === 'object') this.setPost(opts.post);
     this._qualityLocked = !!opts.quality;
     this._fps = 60;
     this._frameAcc = 0;
@@ -193,11 +234,24 @@ export class Engine {
     }
     this._bindInput();
     this.resize();
-    this.renderer.onContextLost = () => this.log('GPU context lost — render loop paused safely.', 'warn');
+    this._contextLost = !!this.renderer.noGL;
+    const prevLost = this.renderer.onContextLost;
+    const prevRestored = this.renderer.onContextRestored;
+    this.renderer.onContextLost = () => {
+      this._contextLost = true;
+      this.log('GPU context lost — rendering paused safely, simulation continues.');
+      try { prevLost?.(); } catch { /* user callback */ }
+    };
     this.renderer.onContextRestored = () => {
+      this._contextLost = false;
       this.log('GPU context restored — resources rebuilt automatically.');
       this._last = performance.now();
+      this.resize();
+      try { prevRestored?.(); } catch { /* user callback */ }
     };
+    if (Array.isArray(this.renderer.shaderFailures) && this.renderer.shaderFailures.length) {
+      this.log(`Shader fallback active for: ${this.renderer.shaderFailures.map((f) => f?.name || '?').join(', ')}`);
+    }
     if (opts.editor === true) this._attachEditor(opts);
     // autoStart is respected per mode: headed/hybrid start the RAF loop,
     // headless only marks the engine running — stepping stays manual.
@@ -208,6 +262,7 @@ export class Engine {
   _attachEditor(opts = {}) {
     this.editorReady = import('./editor.js')
       .then((mod) => {
+        if (this._disposed) return null;
         const Cls = mod?.SceneEditor || mod?.Editor || mod?.default;
         if (typeof Cls !== 'function') throw new Error('editor.js does not export a SceneEditor class');
         this.editor = new Cls(this, opts.editorOptions || {});
@@ -225,13 +280,14 @@ export class Engine {
     if (typeof document === 'undefined') return;
     const el = document.createElement('div');
     el.style.cssText = 'position:fixed;inset:0;display:grid;place-items:center;background:#05070c;color:#eaf6ff;font:14px/1.6 ui-monospace,monospace;text-align:center;padding:24px;z-index:99';
-    el.textContent = msg;
-    (this.canvas.parentElement || document.body).appendChild(el);
+    el.textContent = String(msg).slice(0, 500);
+    this._fallbackEl = el;
+    (this.canvas.parentElement || document.body)?.appendChild?.(el);
   }
 
   log(msg, type = 'info') {
     if (!this._logs) this._logs = [];
-    this._logs.push({ t: new Date().toLocaleTimeString(), msg: String(msg), type });
+    this._logs.push({ t: new Date().toLocaleTimeString(), msg: String(msg).slice(0, 500), type });
     if (this._logs.length > 200) this._logs.shift();
     if (type === 'error') console.error('Four.js:', msg);
     else if (type === 'warn') console.warn('Four.js:', msg);
@@ -244,20 +300,31 @@ export class Engine {
     if (!c.clientWidth && !c.clientHeight && c.width >= 2 && c.height >= 2) {
       return { w: c.width, h: c.height };
     }
-    const dpr = Math.min((typeof window !== 'undefined' && window.devicePixelRatio) || 1, this.dprCap);
+    const rawDpr = (typeof window !== 'undefined' && window.devicePixelRatio) || 1;
+    const dpr = Math.min(Number.isFinite(rawDpr) && rawDpr > 0 ? rawDpr : 1, num(this.dprCap, 1.25, 0.25, 4));
     let w = Math.floor((c.clientWidth || c.width || (typeof window !== 'undefined' && window.innerWidth) || 800) * dpr);
     let h = Math.floor((c.clientHeight || c.height || (typeof window !== 'undefined' && window.innerHeight) || 600) * dpr);
     if (!Number.isFinite(w) || w < 2) w = 2;
     if (!Number.isFinite(h) || h < 2) h = 2;
+    w = Math.min(w, 8192); h = Math.min(h, 8192);
     if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
     return { w, h };
   }
 
+  /**
+   * Apply a quality preset: 'low' | 'medium' | 'high' | 'ultra' |
+   * 'performance' | 'cinematic' (case-insensitive). Resets any setPost()
+   * overrides to the preset's toggles. Unknown names warn and keep the
+   * current preset. Locks dynamic-resolution adaptation, as before: an
+   * explicit quality choice is honoured exactly.
+   */
   setQuality(q) {
-    if (!PRESETS[q]) { this.log(`Unknown quality "${q}" — use low, medium, high or ultra.`, 'warn'); return this; }
-    this.quality = q;
-    this.preset = { ...PRESETS[q] };
+    const name = typeof q === 'string' ? q.trim().toLowerCase() : q;
+    if (!PRESETS[name]) { this.log(`Unknown quality "${q}" — use low, medium, high, ultra, performance or cinematic.`, 'warn'); return this; }
+    this.quality = name;
+    this.preset = { ...PRESETS[name] };
     this._qualityLocked = true;
+    this._postOverrides = {};
     this._baseScale = this.preset.resolutionScale;
     this._scale = this._baseScale;
     this._resScale = this._baseScale;
@@ -271,36 +338,74 @@ export class Engine {
     this.fxaa = this.preset.fxaa;
     this.gi = this.preset.gi;
     this.resize();
-    this.log(`Quality preset: ${q.toUpperCase()}`);
+    this.log(`Quality preset: ${name.toUpperCase()}`);
     return this;
+  }
+
+  /**
+   * Toggle individual post/lighting passes on top of the current preset:
+   *   engine.setPost({ bloom: false, ssr: false, shadows: true })
+   * Keys: bloom, ssao, ssr, volumetric, fxaa, gi, shadows. Values are
+   * coerced to boolean; unknown keys warn and are ignored. A disabled pass
+   * is skipped entirely by the renderer (no draw calls, no render-target
+   * allocation for it). Turning every post pass off leaves the plain
+   * forward + ACES composite path. Returns the engine for chaining.
+   */
+  setPost(opts = {}) {
+    if (!opts || typeof opts !== 'object') {
+      this.log('setPost: expected an object like { bloom: false, fxaa: true }. Ignoring.', 'warn');
+      return this;
+    }
+    if (!this._postOverrides) this._postOverrides = {};
+    for (const [key, value] of Object.entries(opts)) {
+      if (!POST_KEYS.includes(key)) {
+        this.log(`setPost: unknown key "${key}" — use ${POST_KEYS.join(', ')}. Ignoring it.`, 'warn');
+        continue;
+      }
+      this[key] = !!value;
+      this._postOverrides[key] = !!value;
+    }
+    return this;
+  }
+
+  /** Current post-pass toggles as a plain object (see setPost). */
+  getPost() {
+    return {
+      bloom: !!this.bloom, ssao: !!this.ssao, ssr: !!this.ssr,
+      volumetric: !!this.volumetric, fxaa: !!this.fxaa,
+      gi: !!this.gi, shadows: !!this.shadows,
+    };
   }
 
   setAdaptive(v) { this.adaptive = !!v; return this; }
 
   /** Current decaying shake offset (world units); [0,0,0] when not shaking. */
   _currentShakeOffset() {
+    const o = this._shakeOffset;
     if (this._shakeRemaining <= 0 || this._shakeAmount <= 0 || this._shakeDuration <= 0) {
-      this._shakeOffset = [0, 0, 0];
-      return this._shakeOffset;
+      o[0] = o[1] = o[2] = 0;
+      return o;
     }
     const decay = this._shakeRemaining / this._shakeDuration;
     const amp = this._shakeAmount * decay * decay;
     const t = this._shakeElapsed;
     // Deterministic multi-frequency noise: same elapsed => same offset, so
     // headless stepping/capture reproduces exactly. No Math.random.
-    this._shakeOffset = [
-      amp * (Math.sin(t * 91.7) * 0.7 + Math.sin(t * 47.3 + 1.3) * 0.3),
-      amp * (Math.sin(t * 83.1 + 4.1) * 0.7 + Math.sin(t * 59.9 + 0.7) * 0.3),
-      amp * (Math.sin(t * 71.3 + 2.2) * 0.7 + Math.sin(t * 53.7 + 5.0) * 0.3),
-    ];
-    return this._shakeOffset;
+    o[0] = amp * (Math.sin(t * 91.7) * 0.7 + Math.sin(t * 47.3 + 1.3) * 0.3);
+    o[1] = amp * (Math.sin(t * 83.1 + 4.1) * 0.7 + Math.sin(t * 59.9 + 0.7) * 0.3);
+    o[2] = amp * (Math.sin(t * 71.3 + 2.2) * 0.7 + Math.sin(t * 53.7 + 5.0) * 0.3);
+    return o;
   }
 
   updateCamera() {
     const c = this.camera;
-    c.pitch = clamp(c.pitch, -1.52, 1.52);
-    c.dist = Math.max(0.2, c.dist);
-    c.fov = clamp(c.fov, 8, 150);
+    c.pitch = clamp(num(c.pitch, 0.42), -1.52, 1.52);
+    c.dist = clamp(num(c.dist, 13), 0.2, 500);
+    c.yaw = num(c.yaw, 0.75);
+    c.fov = clamp(num(c.fov, 52), 8, 150);
+    c.near = clamp(num(c.near, 0.1), 0.001, 100);
+    c.far = clamp(num(c.far, 800), c.near + 0.01, 100000);
+    if (!c.lookAt) c.target = vec3(c.target, [0, 1.2, 0]);
     let eye, target;
     if (c.lookAt) {
       eye = vec3(c.pos, [0, 2, 10]);
@@ -369,24 +474,28 @@ export class Engine {
       try { c.setPointerCapture?.(e.pointerId); } catch { /* ignore */ }
     };
     const move = (e) => {
-      if (!dragging) return;
+      if (!dragging || (id != null && e.pointerId !== id)) return;
       const dx = e.clientX - px, dy = e.clientY - py;
       px = e.clientX; py = e.clientY;
       this.orbit(dx, dy);
     };
     const up = (e) => {
-      dragging = false;
-      if (id != null) { try { c.releasePointerCapture?.(e.pointerId); } catch { /* ignore */ } }
+      if (id != null && e.pointerId !== id) return;
+      dragging = false; id = null;
+      try { c.releasePointerCapture?.(e.pointerId); } catch { /* ignore */ }
     };
+    const wheel = (e) => { e.preventDefault(); this.zoom(e.deltaY); };
     c.addEventListener('pointerdown', down);
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', up);
-    c.addEventListener('wheel', (e) => { e.preventDefault(); this.zoom(e.deltaY); }, { passive: false });
+    window.addEventListener('pointercancel', up);
+    c.addEventListener('wheel', wheel, { passive: false });
     this._unbindInput = () => {
       c.removeEventListener('pointerdown', down);
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', up);
-      c.removeEventListener('wheel', this);
+      window.removeEventListener('pointercancel', up);
+      c.removeEventListener('wheel', wheel);
     };
   }
 
@@ -506,8 +615,12 @@ export class Engine {
       let dt = (t - this._last) / 1000;
       this._last = t;
       if (!Number.isFinite(dt) || dt <= 0) dt = 1 / 60;
+      // Simulation dt is capped for stability, but dynamic resolution must
+      // see the REAL frame time — measuring the capped dt floors the
+      // observed FPS at 20 and the scaler never reacts to a truly slow frame.
+      const frameDt = Math.min(dt, 1);
       dt = Math.min(dt, 0.05);
-      try { this._tick(dt, { measure: true }); }
+      try { this._tick(dt, { measure: true, frameDt }); }
       catch (err) {
         if (performance.now() - this._scriptErrT > 1000) {
           this._scriptErrT = performance.now();
@@ -567,10 +680,11 @@ export class Engine {
       mime = 'image/png';
     }
     this._renderFrame();
-    try { return this.canvas.toDataURL(mime, quality); } catch { return null; }
+    const q = Number.isFinite(quality) ? Math.min(1, Math.max(0, quality)) : undefined;
+    try { return typeof this.canvas.toDataURL === 'function' ? this.canvas.toDataURL(mime, q) : null; } catch { return null; }
   }
 
-  _tick(rawDt, { render = true, measure = false } = {}) {
+  _tick(rawDt, { render = true, measure = false, frameDt = null } = {}) {
     // Hit-stop consumes real/stepped time first; any remainder of this frame
     // runs at timeScale, so recovery is exact rather than frame-quantized.
     let dt;
@@ -601,14 +715,22 @@ export class Engine {
         this.world.step(dt);
         for (const b of this.world.bodies) {
           if (!b.entity) continue;
-          b.entity.position = [...b.pos];
-          b.entity.rotation = [...b.quat];
+          if (Array.isArray(b.entity.position) && b.entity.position.length >= 3) {
+            b.entity.position[0] = b.pos[0]; b.entity.position[1] = b.pos[1]; b.entity.position[2] = b.pos[2];
+          } else b.entity.position = [...b.pos];
+          if (Array.isArray(b.entity.rotation) && b.entity.rotation.length >= 4) {
+            b.entity.rotation[0] = b.quat[0]; b.entity.rotation[1] = b.quat[1];
+            b.entity.rotation[2] = b.quat[2]; b.entity.rotation[3] = b.quat[3];
+          } else b.entity.rotation = [...b.quat];
           this.scene.touch(b.entity);
         }
       }
       this.particles.update(dt);
     }
-    for (const animator of [...this.animators]) {
+    const animatorScratch = this._animatorScratch || (this._animatorScratch = []);
+    animatorScratch.length = 0;
+    for (const a of this.animators) animatorScratch.push(a);
+    for (const animator of animatorScratch) {
       const entity = this._animatorEntities.get(animator) || animator.entity || null;
       try {
         if (typeof animator === 'function') animator(dt, entity, this);
@@ -621,11 +743,18 @@ export class Engine {
       }
     }
     if (render) this._renderFrame();
-    if (measure) this._measure(rawDt);
+    if (measure) this._measure(frameDt ?? rawDt);
   }
 
   _renderFrame() {
+    if (this._disposed) return;
     this.updateCamera();
+    // Context lost / no WebGL2 / shader fallback exhausted: never call into
+    // the renderer with a dead context (it would spam GL errors).
+    if (this._contextLost || this.renderer.noGL || this.renderer.lost) {
+      if (this.hud) this.hud.update(this._stats, this.quality, this._resScale);
+      return;
+    }
     this.renderer.render(this.scene, this.camera, this._renderState());
     this._stats.drawCalls = this.renderer.stats.drawCalls;
     this._stats.tris = this.renderer.stats.tris;
@@ -637,55 +766,68 @@ export class Engine {
 
   _renderState() {
     const p = this.preset;
-    return {
-      shadows: this.shadows,
-      shadowSize: p.shadowSize,
-      shadowExtent: 42,
-      bloom: this.bloom,
-      bloomStrength: p.bloomStrength,
-      bloomThreshold: p.bloomThreshold,
-      ssao: this.ssao && this._resScale > 0.62,
-      ssaoStrength: 0.72,
-      ssaoRadius: 1.4,
-      ssr: this.ssr && this._resScale > 0.7,
-      ssrStrength: 0.35,
-      volumetric: this.volumetric,
-      volumetricStrength: p.volumetricStrength,
-      fxaa: this.fxaa,
-      gi: this.gi,
-      giEvery: p.giEvery,
-      giStrength: p.giStrength,
-      exposure: this.exposure,
-      vignette: p.vignette,
-      grain: p.grain,
-      chromatic: p.chromatic,
-      resolutionScale: this._resScale,
-      time: this._time,
-      renderMode: this._renderMode,
-      timeScale: this._timeScale,
-      hitStop: this._hitStopRemaining > 0,
-      shake: { amount: this._shakeRemaining > 0 ? this._shakeAmount * (this._shakeRemaining / Math.max(this._shakeDuration, 1e-6)) : 0, offset: [...this._currentShakeOffset()] },
-      lines: this.lines.length ? this.lines : null,
-      culling: true,
-      batching: true,
-      lod: true,
-      fogScale: 1,
-      sky: true,
-    };
+    // Reused state object: renderer reads it synchronously and never retains
+    // it, so per-frame allocation here is pure GC pressure.
+    const st = this._stateScratch || (this._stateScratch = { shake: { amount: 0, offset: [0, 0, 0] } });
+    st.shadows = this.shadows;
+    st.shadowSize = p.shadowSize;
+    st.shadowExtent = 42;
+    st.bloom = this.bloom;
+    st.bloomStrength = p.bloomStrength;
+    st.bloomThreshold = p.bloomThreshold;
+    // SSAO/SSR auto-shed when dynamic resolution dips, unless explicitly
+    // enabled via setPost() — an explicit toggle is honoured at any scale.
+    st.ssao = this.ssao && (this._postOverrides?.ssao === true || this._resScale > 0.62);
+    st.ssaoStrength = 0.72;
+    st.ssaoRadius = 1.4;
+    st.ssr = this.ssr && (this._postOverrides?.ssr === true || this._resScale > 0.7);
+    st.ssrStrength = 0.35;
+    st.volumetric = this.volumetric;
+    st.volumetricStrength = p.volumetricStrength;
+    st.fxaa = this.fxaa;
+    st.gi = this.gi;
+    st.giEvery = p.giEvery;
+    st.giStrength = p.giStrength;
+    st.exposure = this.exposure;
+    st.vignette = p.vignette;
+    st.grain = p.grain;
+    st.chromatic = p.chromatic;
+    st.resolutionScale = this._resScale;
+    st.time = this._time;
+    st.renderMode = this._renderMode;
+    st.timeScale = this._timeScale;
+    st.hitStop = this._hitStopRemaining > 0;
+    st.lines = this.lines?.length ? this.lines : null;
+    st.culling = true;
+    st.batching = true;
+    st.lod = true;
+    st.fogScale = 1;
+    st.sky = true;
+    st.shake.amount = this._shakeRemaining > 0
+      ? this._shakeAmount * (this._shakeRemaining / Math.max(this._shakeDuration, 1e-6)) : 0;
+    const so = this._currentShakeOffset();
+    st.shake.offset[0] = so[0]; st.shake.offset[1] = so[1]; st.shake.offset[2] = so[2];
+    return st;
   }
 
   _measure(dt) {
     this._frameAcc += dt;
     this._frameCount++;
-    if (this._frameCount >= 30) {
+    // Time-based window (~0.5s, at least 5 frames): a fixed 30-frame window
+    // takes 18s to fill at 1.6fps, so the scaler reacted far too late on the
+    // machines that need it most. At 60fps this is the same 30 frames.
+    if (this._frameAcc >= 0.5 && (this._frameCount >= 5 || this._frameAcc / this._frameCount > 0.25)) {
       const avg = this._frameAcc / this._frameCount;
       this._fps = 1 / Math.max(avg, 0.0001);
       this._frameAcc = 0;
       this._frameCount = 0;
       if (!this.adaptive || this._qualityLocked) return;
       const now = performance.now();
-      if (this._fps < 45 && this._resScale > 0.56 && now - this._lastAdjust > 900) {
-        this._resScale = Math.max(0.55, this._resScale - 0.1);
+      if (this._fps < 45 && this._resScale > 0.41 && now - this._lastAdjust > 900) {
+        // Severe overload (software GL / weak GPU): drop faster and lower so
+        // smoothness recovers in seconds, not tens of seconds.
+        const step = this._fps < 10 ? 0.25 : this._fps < 25 ? 0.15 : 0.1;
+        this._resScale = Math.max(0.4, this._resScale - step);
         this._lastAdjust = now;
         this.log(`Dynamic resolution: ${this._resScale.toFixed(2)}x (fps ${Math.round(this._fps)})`);
       } else if (this._fps > 57 && this._resScale < this._baseScale && now - this._lastAdjust > 2200) {
@@ -697,8 +839,13 @@ export class Engine {
 
   // ---------- content helpers ----------
   spawn(opts = {}) {
+    if (!opts || typeof opts !== 'object') opts = {};
     let g = opts.geo || opts.geometry || null;
-    if (!g && opts.geoName) g = GENERATORS[opts.geoName]?.() || null;
+    if (!g && typeof opts.geoName === 'string'
+      && Object.prototype.hasOwnProperty.call(GENERATORS, opts.geoName)
+      && typeof GENERATORS[opts.geoName] === 'function') {
+      try { g = GENERATORS[opts.geoName]() || null; } catch { g = null; }
+    }
     if (!g) g = GENERATORS.Cube();
     if (opts.lod !== false && !g.lods) { try { buildLods(g, opts.lodLevels ?? 4); } catch { /* optional */ } }
     const mat = opts.material ? material(opts.material) : material(MAT.standard());
@@ -706,7 +853,7 @@ export class Engine {
       name: opts.name || this.scene.uniqueName(opts.geoName || 'Entity'),
       position: opts.position, rotation: opts.rotation, scale: opts.scale,
       mesh: { geo: g, material: mat },
-      userData: { ...opts.userData, ownGeo: !!opts.ownGeo },
+      userData: { ...(opts.userData && typeof opts.userData === 'object' ? opts.userData : {}), ownGeo: !!opts.ownGeo },
       visible: opts.visible !== false,
     });
     if (opts.physics) this.attachBody(e, opts.physics);
@@ -719,6 +866,8 @@ export class Engine {
   }
 
   addLight(type = 'point', opts = {}) {
+    if (!opts || typeof opts !== 'object') opts = {};
+    if (!['point', 'sun', 'directional', 'spot', 'ambient', 'hemisphere'].includes(type)) type = 'point';
     return this.scene.add({
       name: opts.name || this.scene.uniqueName(type === 'sun' ? 'Sun' : `${type} light`),
       light: { type, color: opts.color, intensity: opts.intensity, range: opts.range, direction: opts.direction, castShadow: opts.castShadow },
@@ -727,7 +876,9 @@ export class Engine {
   }
 
   attachBody(entity, opts = {}) {
-    if (!entity) return null;
+    if (!entity || typeof entity !== 'object') return null;
+    if (!opts || typeof opts !== 'object') opts = {};
+    if (entity.id === undefined || entity.id === null) return null;
     let b = this._bodies.get(entity.id);
     if (b) return b;
     b = this.world.add({
@@ -740,12 +891,13 @@ export class Engine {
       onCollide: opts.onCollide, onTriggerEnter: opts.onTriggerEnter, onTriggerExit: opts.onTriggerExit,
     });
     this._bodies.set(entity.id, b);
+    if (!Array.isArray(entity.onDispose)) entity.onDispose = [];
     entity.onDispose.push(() => { this.world.remove(b); this._bodies.delete(entity.id); });
     return b;
   }
 
   remove(idOrEntity) {
-    const e = typeof idOrEntity === 'object' ? idOrEntity : this.scene.entities.get(idOrEntity);
+    const e = idOrEntity && typeof idOrEntity === 'object' ? idOrEntity : this.scene.entities.get(idOrEntity);
     if (!e) return false;
     if (e.animator) this.removeAnimator(e.animator);
     if (e.userData?.ownGeo && e.mesh?.geo) this.renderer.releaseGeo(e.mesh.geo);
@@ -766,9 +918,11 @@ export class Engine {
   /** Render one frame and return a PNG data URL. Alias of captureFrame(). */
   capture(type = 'image/png') { return this.captureFrame(type); }
 
-  get stats() { return { ...this._stats, fps: this._fps, resolutionScale: this._resScale, quality: this.quality, gpu: this.gpu.name, renderMode: this._renderMode, timeScale: this._timeScale, time: this._time }; }
+  get stats() { return { ...this._stats, fps: this._fps, resolutionScale: this._resScale, quality: this.quality, post: this.getPost(), gpu: this.gpu.name, renderMode: this._renderMode, timeScale: this._timeScale, time: this._time }; }
 
   dispose() {
+    if (this._disposed) return;
+    this._disposed = true;
     this.stop();
     if (typeof window !== 'undefined') {
       window.removeEventListener('resize', this._onResize);
@@ -782,6 +936,10 @@ export class Engine {
     this.animators.length = 0;
     this._animatorEntities.clear();
     if (this.hud) this.hud.dispose();
+    if (this._fallbackEl?.parentElement) {
+      try { this._fallbackEl.parentElement.removeChild(this._fallbackEl); } catch { /* detached */ }
+      this._fallbackEl = null;
+    }
     this.audio.dispose();
     this.scene.clear();
     this.world.clear();

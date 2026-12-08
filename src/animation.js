@@ -54,14 +54,23 @@ const TRACK_CHANNELS = [['positions', 'position'], ['rotations', 'rotation'], ['
 
 function sanitizeChannelValue(channel, v) {
   if (channel === 'rotation') return quatNorm(v);
-  if (channel === 'scale') return vec3(v, [1, 1, 1]);
-  return vec3(v, [0, 0, 0]);
+  const out = channel === 'scale' ? vec3(v, [1, 1, 1]) : vec3(v, [0, 0, 0]);
+  for (let i = 0; i < 3; i++) out[i] = Math.min(1e7, Math.max(-1e7, out[i]));
+  return out;
 }
 
 function blendChannel(channel, a, b, t) {
   if (channel === 'rotation') return quat.slerp(quatNorm(a), quatNorm(b), clamp(t, 0, 1));
   return v3.lerp(vec3(a), vec3(b), t);
 }
+
+// Bone/clip names are untrusted strings: '__proto__' must become a real own
+// entry, not mutate the object's prototype and vanish.
+function setOwn(obj, key, value) {
+  if (key === '__proto__') Object.defineProperty(obj, key, { value, writable: true, enumerable: true, configurable: true });
+  else obj[key] = value;
+}
+const MAX_TRACK_BONES = 1024, MAX_KEYS_PER_CHANNEL = 100000, MAX_EVENTS = 4096;
 
 function clonePoseEntry(e) {
   const out = {};
@@ -84,7 +93,9 @@ export class AnimationClip {
     this.tracks = {};
     let maxTime = 0;
     const src = o.tracks && typeof o.tracks === 'object' ? o.tracks : {};
+    let boneCount = 0, totalKeys = 0;
     for (const [bone, track] of Object.entries(src)) {
+      if (++boneCount > MAX_TRACK_BONES || totalKeys > 500000) break;
       if (!track || typeof track !== 'object' || !Array.isArray(track.times)) continue;
       const clean = { times: [] };
       // Per-channel key lists, so a channel shorter than `times` (or with
@@ -93,24 +104,53 @@ export class AnimationClip {
         const values = track[srcKey];
         if (!Array.isArray(values) || values.length === 0) continue;
         const keys = [];
-        const n = Math.min(track.times.length, values.length);
+        const n = Math.min(track.times.length, values.length, MAX_KEYS_PER_CHANNEL);
         for (let i = 0; i < n; i++) {
           const t = track.times[i];
           if (!Number.isFinite(t) || values[i] == null) continue;
-          keys.push({ t: Math.max(0, t), v: sanitizeChannelValue(channel, values[i]) });
+          keys.push({ t: Math.min(86400, Math.max(0, t)), v: sanitizeChannelValue(channel, values[i]) });
         }
         if (!keys.length) continue;
+        totalKeys += keys.length;
         keys.sort((a, b) => a.t - b.t);
         clean[channel] = keys;
         maxTime = Math.max(maxTime, keys[keys.length - 1].t);
       }
       if (CHANNELS.some((ch) => clean[ch])) {
         clean.times = [...new Set(CHANNELS.flatMap((ch) => (clean[ch] || []).map((k) => k.t)))].sort((a, b) => a - b);
-        this.tracks[bone] = clean;
+        setOwn(this.tracks, bone, clean);
       }
     }
+    this._trackEntries = Object.entries(this.tracks); // cached for sample()
     const d = num(o.duration, NaN);
-    this.duration = Number.isFinite(d) && d > 0 ? d : maxTime;
+    this.duration = Math.min(86400, Number.isFinite(d) && d > 0 ? d : maxTime);
+    // Timed events: [{ time, name, data? }] (t/type aliases accepted).
+    // Malformed entries are dropped; looping clips wrap times into range.
+    this.events = [];
+    if (Array.isArray(o.events)) {
+      for (const e of o.events.slice(0, MAX_EVENTS)) {
+        if (!e || typeof e !== 'object') continue;
+        const name = typeof e.name === 'string' && e.name ? e.name
+          : typeof e.type === 'string' && e.type ? e.type : null;
+        let t = num(e.time ?? e.t, NaN);
+        if (!name || !Number.isFinite(t) || t < 0) continue;
+        if (this.loop && this.duration > EPS) t %= this.duration;
+        this.events.push({ time: t, name, data: e.data });
+      }
+      this.events.sort((a, b) => a.time - b.time);
+    }
+  }
+
+  /** Add a timed event (see constructor). Returns this. */
+  addEvent(time, name, data) {
+    if (this.events.length >= MAX_EVENTS) return this;
+    const t = num(time, NaN);
+    if (typeof name === 'string' && name && Number.isFinite(t) && t >= 0) {
+      const at = this.loop && this.duration > EPS ? t % this.duration : t;
+      this.events.push({ time: at, name, data });
+      this.events.sort((a, b) => a.time - b.time);
+    }
+    return this;
   }
 
   /** Clip-local time for an elapsed time, honouring loop/clamp. */
@@ -129,8 +169,9 @@ export class AnimationClip {
   sample(time, outPose = {}, loopOverride) {
     const out = outPose && typeof outPose === 'object' ? outPose : {};
     const t = this.localTime(time, loopOverride === undefined ? this.loop : !!loopOverride);
-    for (const [bone, track] of Object.entries(this.tracks)) {
-      const entry = out[bone] && typeof out[bone] === 'object' ? out[bone] : (out[bone] = {});
+    for (const [bone, track] of this._trackEntries) {
+      let entry = Object.prototype.hasOwnProperty.call(out, bone) && out[bone] && typeof out[bone] === 'object' ? out[bone] : null;
+      if (!entry) { entry = {}; try { setOwn(out, bone, entry); } catch { continue; } }
       for (const ch of CHANNELS) {
         const keys = track[ch];
         if (!keys) continue;
@@ -153,7 +194,32 @@ function sampleKeys(keys, t, channel) {
   const a = keys[lo], b = keys[hi];
   const span = b.t - a.t;
   const f = span > EPS ? (t - a.t) / span : 0;
-  return blendChannel(channel, a.v, b.v, f);
+  // Keys were sanitized at construction: slerp/lerp directly, no re-checks.
+  if (channel === 'rotation') return quat.slerp(a.v, b.v, f);
+  return [
+    a.v[0] + (b.v[0] - a.v[0]) * f,
+    a.v[1] + (b.v[1] - a.v[1]) * f,
+    a.v[2] + (b.v[2] - a.v[2]) * f,
+  ];
+}
+
+/** Blend two sampled poses channel-wise; fallback supplies missing channels. */
+function blendPoses(from, to, fallbackPose, alpha) {
+  const out = {};
+  const bones = new Set([...Object.keys(from), ...Object.keys(to)]);
+  for (const bone of bones) {
+    const a0 = from[bone], b0 = to[bone], fb = fallbackPose?.[bone];
+    const entry = {};
+    for (const ch of CHANNELS) {
+      const a = a0?.[ch] ?? fb?.[ch];
+      const b = b0?.[ch] ?? fb?.[ch] ?? a;
+      if (a && b) entry[ch] = blendChannel(ch, a, b, alpha);
+      else if (b) entry[ch] = [...b];
+      else if (a) entry[ch] = [...a];
+    }
+    if (Object.keys(entry).length) setOwn(out, bone, entry);
+  }
+  return out;
 }
 
 function resolveMask(mask, layer) {
@@ -181,8 +247,18 @@ function resolveMask(mask, layer) {
  * applied via rig.setPose(pose) + rig.update() each update.
  */
 export class Animator {
-  constructor(rig = null) {
+  /**
+   * new Animator(rig?, clips?) — clips is a catalog: {name: clip},
+   * a Map, or an array of clips (keyed by clip.name). A catalog may also
+   * be passed as the only argument when there is no rig yet.
+   */
+  constructor(rig = null, clips = null) {
+    const rigLike = rig && typeof rig === 'object' &&
+      (typeof rig.getBone === 'function' || typeof rig.setPose === 'function' || 'bones' in rig);
+    if (rig && !rigLike && clips === null) { clips = rig; rig = null; }
     this.rig = rig || null;
+    this.onEvent = null; // optional global clip-event callback (see play opts.onEvent)
+    this._boneCache = null;
     this.clips = new Map();       // name -> AnimationClip | function (legacy)
     this.layers = new Map();      // layer name -> layer state, insertion ordered
     this.current = null;          // name on the base layer (or first layer)
@@ -195,12 +271,30 @@ export class Animator {
       left: { hip: 'ThighL', knee: 'ShinL', foot: 'FootL' },
       right: { hip: 'ThighR', knee: 'ShinR', foot: 'FootR' },
     };
+    if (clips) this.addClips(clips);
   }
 
-  setRig(rig) { this.rig = rig || null; return this; }
+  setRig(rig) { this.rig = rig || null; this._boneCache = null; return this; }
+
+  /** Register a whole catalog: {name: clip} | Map | clip[]. Returns this. */
+  addClips(catalog) {
+    if (!catalog || typeof catalog !== 'object') return this;
+    if (catalog instanceof Map) {
+      for (const [name, clip] of catalog) this.add(name, clip);
+    } else if (Array.isArray(catalog)) {
+      for (const clip of catalog) {
+        if (clip && typeof clip === 'object' && typeof clip.name === 'string') this.add(clip.name, clip);
+      }
+    } else {
+      let n = 0;
+      for (const [name, clip] of Object.entries(catalog)) { if (++n > 1024) break; this.add(name, clip); }
+    }
+    return this;
+  }
 
   _warnOnce(key, msg) {
     if (this._warned.has(key)) return;
+    if (this._warned.size > 128) this._warned.clear();
     this._warned.add(key);
     console.warn(msg);
   }
@@ -211,10 +305,28 @@ export class Animator {
       this._warnOnce('add:name', 'Four.js Animator.add: name must be a non-empty string');
       return this;
     }
+    if (!this.clips.has(name) && this.clips.size >= 1024) {
+      this._warnOnce('add:cap', 'Four.js Animator.add: clip cap (1024) reached');
+      return this;
+    }
     if (typeof clipOrFn === 'function') { this.clips.set(name, clipOrFn); return this; }
     if (clipOrFn instanceof AnimationClip) { this.clips.set(name, clipOrFn); return this; }
     if (clipOrFn && typeof clipOrFn === 'object' && typeof clipOrFn.sample === 'function') {
-      this.clips.set(name, clipOrFn); return this; // duck-typed clip
+      // Normalize duck clips so update() can rely on duration/loop/localTime
+      // (best-effort: a frozen clip object simply keeps its own fields, and
+      // the update paths already guard missing localTime/duration).
+      try {
+        if (!Number.isFinite(clipOrFn.duration) || clipOrFn.duration < 0) clipOrFn.duration = 0;
+        if (typeof clipOrFn.localTime !== 'function') {
+          clipOrFn.localTime = (t, loop) => {
+            const d = clipOrFn.duration;
+            if (!(d > EPS)) return 0;
+            const x = num(t, 0);
+            return loop ? ((x % d) + d) % d : clamp(x, 0, d);
+          };
+        }
+      } catch { /* frozen clip */ }
+      this.clips.set(name, clipOrFn); return this;
     }
     if (clipOrFn && typeof clipOrFn === 'object' && clipOrFn.tracks) {
       this.clips.set(name, new AnimationClip({ name, ...clipOrFn })); return this;
@@ -250,12 +362,15 @@ export class Animator {
       this._warnOnce(`play:${name}`, `Four.js Animator.play: no clip named "${name}"`);
       return false;
     }
-    const layerName = typeof o.layer === 'string' && o.layer ? o.layer : 'base';
+    const layerName = typeof o.layer === 'string' && o.layer ? o.layer.slice(0, 128) : 'base';
     const existing = this.layers.get(layerName);
+    if (!existing && this.layers.size >= 64) { this._warnOnce('layers', 'Four.js Animator: layer cap (64) reached'); return false; }
     const isFn = typeof clip === 'function';
-    if (existing && !existing.fadingOut && existing.name === name && !o.restart && !existing.finished) {
+    if (existing && !existing.blend && !existing.fadingOut && existing.name === name && !o.restart && !existing.finished) {
       existing.speed = clamp(num(o.speed, existing.speed), -8, 8);
       existing.weight = clamp(num(o.weight, existing.weight), 0, 1);
+      if (typeof o.onFinish === 'function') existing.onFinish = o.onFinish;
+      if (typeof o.onEvent === 'function') existing.onEvent = o.onEvent;
       if ('mask' in o) existing.mask = resolveMask(o.mask, layerName);
       if ('loop' in o) existing.loop = !!o.loop;
       if ('rootMotion' in o) existing.rootMotion = !!o.rootMotion;
@@ -278,6 +393,8 @@ export class Animator {
       weight: clamp(num(o.weight, 1), 0, 1),
       rootMotion: !!o.rootMotion,
       onFinish: typeof o.onFinish === 'function' ? o.onFinish : null,
+      onEvent: typeof o.onEvent === 'function' ? o.onEvent : null,
+      blend: null, blendDuration: 0, _eventPrimed: false,
       fadeDur: fade, fadeT: 0, fromPose,
       fadingOut: false, finished: false, finishFired: false,
       prevRootPos: null, prevElapsed: 0, rootOrigin: null, rootBone: null,
@@ -285,7 +402,7 @@ export class Animator {
     if (layer.rootMotion && layer.clip) {
       // Seed root tracking at the start pose so the first frame's travel
       // is not dropped.
-      const start = layer.clip.sample(layer.elapsed, {}, layer.loop);
+      const start = this._safeSample(layer.clip, layer.elapsed, layer.loop);
       const bone = start.Root?.position ? 'Root' : start.Hips?.position ? 'Hips' : null;
       if (bone) {
         layer.rootBone = bone;
@@ -296,6 +413,79 @@ export class Animator {
     }
     this.layers.set(layerName, layer);
     this._syncCurrent();
+    return true;
+  }
+
+  /**
+   * Blend-tree-lite: 1D blend space on one layer (locomotion etc.).
+   *   animator.playBlend([{name:'idle',at:0},{name:'run',at:1}],
+   *                      { layer:'base', value: speed01, rootMotion:false });
+   *   animator.setBlendValue(0.6);            // per frame, cheap
+   * Entries are {name|clip, at}; the two bracketing clips are phase-synced
+   * (sampled at the same normalized cycle position) and blended. opts as
+   * play() (fade/weight/mask/speed/loop/onFinish). Root motion and
+   * per-clip events are not extracted from blend layers. Returns true, or
+   * false (warned once) when no entry resolves to a known clip.
+   */
+  playBlend(entries, opts = {}) {
+    if (typeof entries === 'string') { // playBlend(layerName, entries, opts)
+      opts = (opts && typeof opts === 'object' && Array.isArray(opts)) ? {} : opts;
+      const layerArg = entries;
+      entries = arguments[1];
+      opts = { ...(arguments[2] || {}), layer: layerArg };
+    }
+    const o = opts && typeof opts === 'object' ? opts : {};
+    const resolved = [];
+    if (Array.isArray(entries)) {
+      for (const e of entries.slice(0, 64)) {
+        if (!e || typeof e !== 'object') continue;
+        const clip = typeof e.name === 'string' ? this.clips.get(e.name)
+          : e.clip instanceof AnimationClip ? e.clip
+          : e.clip && typeof e.clip === 'object' && e.clip.tracks ? new AnimationClip(e.clip) : null;
+        if (!clip || typeof clip === 'function') continue;
+        resolved.push({ clip, name: typeof e.name === 'string' ? e.name : clip.name, at: num(e.at ?? e.value, 0) });
+      }
+    }
+    if (!resolved.length) {
+      this._warnOnce('playBlend', 'Four.js Animator.playBlend: no entries resolve to known clips');
+      return false;
+    }
+    resolved.sort((a, b) => a.at - b.at);
+    const layerName = typeof o.layer === 'string' && o.layer ? o.layer : 'base';
+    const existing = this.layers.get(layerName);
+    let fromPose = null;
+    if (existing && existing.clip) fromPose = this._layerPose(existing, null);
+    if (o.rootMotion) this._warnOnce('playBlend:root', 'Four.js Animator.playBlend: rootMotion is not extracted from blend layers');
+    const fade = clamp(num(o.fade, 0.12), 0, 5);
+    const layer = {
+      name: typeof o.name === 'string' && o.name ? o.name : 'blend',
+      clip: resolved[0].clip, fn: null,
+      elapsed: Math.max(0, num(o.time, 0)),
+      speed: clamp(num(o.speed, 1), -8, 8),
+      loop: o.loop === undefined ? true : !!o.loop,
+      mask: resolveMask(o.mask, layerName),
+      weight: clamp(num(o.weight, 1), 0, 1),
+      rootMotion: false,
+      onFinish: typeof o.onFinish === 'function' ? o.onFinish : null,
+      onEvent: typeof o.onEvent === 'function' ? o.onEvent : null,
+      blend: { entries: resolved, value: num(o.value ?? o.param, resolved[0].at) },
+      blendDuration: Math.max(...resolved.map((e) => e.clip.duration || 0)),
+      _eventPrimed: false,
+      fadeDur: fade, fadeT: 0, fromPose,
+      fadingOut: false, finished: false, finishFired: false,
+      prevRootPos: null, prevElapsed: 0, rootOrigin: null, rootBone: null,
+    };
+    this.layers.set(layerName, layer);
+    this._syncCurrent();
+    return true;
+  }
+
+  /** Set a blend layer's parameter. setBlendValue(value, layer='base'). */
+  setBlendValue(value, layer = 'base') {
+    if (typeof value === 'string' && typeof layer === 'number') [value, layer] = [layer, value];
+    const l = this.layers.get(typeof layer === 'string' ? layer : 'base');
+    if (!l?.blend || !Number.isFinite(value)) return false;
+    l.blend.value = value;
     return true;
   }
 
@@ -351,18 +541,25 @@ export class Animator {
     this.rootMotion.delta = [0, 0, 0];
     this.rootMotion.velocity = [0, 0, 0];
     const finishedCallbacks = [];
+    const eventCallbacks = []; // [callback, event] fired after pose applies
 
     // Advance layers; legacy functions run exactly as the old Animator did.
     for (const [layerName, l] of [...this.layers]) {
       l.prevElapsed = l.elapsed;
+      const prevElapsed = l.elapsed;
       l.elapsed += step * l.speed;
+      if (l.clip && !l.blend && !l.fadingOut) {
+        this._collectEvents(l, layerName, prevElapsed, l.elapsed, eventCallbacks);
+      }
+      l._eventPrimed = true;
       if (l.fadeT < l.fadeDur) l.fadeT = Math.min(l.fadeDur, l.fadeT + step);
       if (l.fn) {
         try { l.fn(entity, step); }
         catch (err) { this._warnOnce(`fn:${l.name}`, `Four.js Animator: "${l.name}" threw — ${err?.message || err}`); }
       }
-      if (l.clip && !l.loop && !l.finished && l.clip.duration > EPS) {
-        if ((l.speed >= 0 && l.elapsed >= l.clip.duration) || (l.speed < 0 && l.elapsed <= 0)) {
+      const layerDur = l.blend ? l.blendDuration : l.clip?.duration;
+      if (l.clip && !l.loop && !l.finished && layerDur > EPS) {
+        if ((l.speed >= 0 && l.elapsed >= layerDur) || (l.speed < 0 && l.elapsed <= 0)) {
           l.finished = true;
           if (l.onFinish && !l.finishFired) { l.finishFired = true; finishedCallbacks.push(l.onFinish); }
         }
@@ -402,10 +599,49 @@ export class Animator {
     if (step > EPS) this.rootMotion.velocity = v3.scale(this.rootMotion.delta, 1 / step);
     this.rootMotion.total = v3.add(this.rootMotion.total, this.rootMotion.delta);
     this._syncCurrent();
+    for (const [cb, ev] of eventCallbacks) {
+      try { cb(ev); } catch (err) { this._warnOnce(`onEvent:${ev.name}`, `Four.js Animator onEvent threw — ${err?.message || err}`); }
+    }
     for (const cb of finishedCallbacks) {
       try { cb(); } catch (err) { console.warn(`Four.js Animator onFinish threw — ${err?.message || err}`); }
     }
     return this;
+  }
+
+  /**
+   * Queue clip events crossed between prev and curr elapsed (loop wraps and
+   * reverse playback included; capped per layer per update so a huge dt
+   * cannot spiral). An event exactly at the start time fires on the first
+   * advance after play().
+   */
+  _collectEvents(l, layerName, prev, curr, out) {
+    const events = Array.isArray(l.clip.events) ? l.clip.events : null;
+    if (!events?.length || (!l.onEvent && !this.onEvent)) return;
+    const dur = l.clip.duration;
+    const hits = [];
+    for (const e of events.slice(0, MAX_EVENTS)) {
+      if (!e || typeof e !== 'object' || !Number.isFinite(e.time) || typeof e.name !== 'string') continue;
+      if (l.loop && dur > EPS) {
+        if (curr >= prev) {
+          const kMin = Math.floor((prev - e.time) / dur) + 1;
+          const kMax = Math.floor((curr - e.time) / dur);
+          for (let k = kMin; k <= kMax && hits.length < 128; k++) hits.push([e.time + k * dur, e]);
+          if (!l._eventPrimed && e.time === prev) hits.push([prev, e]);
+        } else {
+          const kMin = Math.ceil((curr - e.time) / dur);
+          const kMax = Math.ceil((prev - e.time) / dur) - 1;
+          for (let k = kMax; k >= kMin && hits.length < 128; k--) hits.push([e.time + k * dur, e]);
+        }
+      } else if (curr >= prev) {
+        if ((e.time > prev && e.time <= curr) || (!l._eventPrimed && e.time === prev)) hits.push([e.time, e]);
+      } else if (e.time >= curr && e.time < prev) hits.push([e.time, e]);
+    }
+    hits.sort((a, b) => (curr >= prev ? a[0] - b[0] : b[0] - a[0]));
+    for (const [, e] of hits.slice(0, 128)) {
+      const ev = { name: e.name, time: e.time, data: e.data, clip: l.name, layer: layerName };
+      if (l.onEvent) out.push([l.onEvent, ev]);
+      if (this.onEvent) out.push([this.onEvent, ev]);
+    }
   }
 
   _orderedLayers() {
@@ -415,51 +651,84 @@ export class Animator {
   }
 
   _syncCurrent() {
-    const active = this._orderedLayers().filter((l) => !l.fadingOut);
-    const primary = active[0] || null;
+    let primary = null;
+    const baseLayer = this.layers.get('base');
+    if (baseLayer && !baseLayer.fadingOut) primary = baseLayer;
+    else for (const l of this.layers.values()) { if (!l.fadingOut) { primary = l; break; } }
     this.current = primary ? primary.name : null;
-    this.time = primary
-      ? (primary.clip ? primary.clip.localTime(primary.elapsed, primary.loop) : primary.elapsed)
-      : 0;
+    if (!primary) this.time = 0;
+    else if (primary.blend) {
+      const d = primary.blendDuration;
+      this.time = d > EPS
+        ? (primary.loop ? ((primary.elapsed % d) + d) % d : clamp(primary.elapsed, 0, d))
+        : 0;
+    } else this.time = primary.clip && typeof primary.clip.localTime === 'function' ? primary.clip.localTime(primary.elapsed, primary.loop) : primary.elapsed;
+  }
+
+  _safeSample(clip, time, loop) {
+    try {
+      const pose = clip.sample(time, {}, loop);
+      return pose && typeof pose === 'object' ? pose : {};
+    } catch (err) {
+      this._warnOnce('sample', `Four.js Animator: clip.sample threw \u2014 ${err?.message || err}`);
+      return {};
+    }
   }
 
   /** This layer's pose at its current time, cross-faded from its snapshot. */
   _layerPose(l, fallbackPose) {
-    const sampled = l.clip.sample(l.elapsed, {}, l.loop);
+    const sampled = l.blend ? this._blendPose(l, fallbackPose)
+      : this._safeSample(l.clip, l.elapsed, l.loop);
     if (!l.fromPose) return sampled;
     const alpha = l.fadeDur > EPS ? smoothstep(0, 1, l.fadeT / l.fadeDur) : 1;
     if (alpha >= 1) return sampled;
-    const out = {};
-    const bones = new Set([...Object.keys(l.fromPose), ...Object.keys(sampled)]);
-    for (const bone of bones) {
-      const from = l.fromPose[bone], to = sampled[bone], fb = fallbackPose?.[bone];
-      const entry = {};
-      for (const ch of CHANNELS) {
-        const a = from?.[ch] ?? fb?.[ch];
-        const b = to?.[ch] ?? fb?.[ch] ?? a;
-        if (a && b) entry[ch] = blendChannel(ch, a, b, alpha);
-        else if (b) entry[ch] = [...b];
-        else if (a) entry[ch] = [...a];
+    return blendPoses(l.fromPose, sampled, fallbackPose, alpha);
+  }
+
+  /** Phase-synced 1D blend of the two entries bracketing the value. */
+  _blendPose(l, fallbackPose) {
+    const { entries, value } = l.blend;
+    let a = entries[0], b = entries[entries.length - 1];
+    if (value <= a.at) b = a;
+    else if (value >= b.at) a = b;
+    else {
+      for (let i = 0; i < entries.length - 1; i++) {
+        if (value >= entries[i].at && value <= entries[i + 1].at) { a = entries[i]; b = entries[i + 1]; break; }
       }
-      if (Object.keys(entry).length) out[bone] = entry;
     }
-    return out;
+    const refDur = a.clip.duration > EPS ? a.clip.duration : b.clip.duration;
+    const phase = refDur > EPS ? l.elapsed / refDur : 0;
+    const sampleAt = (e) => this._safeSample(e.clip, phase * (e.clip.duration || 0), l.loop);
+    if (a === b) return sampleAt(a);
+    const span = b.at - a.at;
+    const w = span > EPS ? clamp((value - a.at) / span, 0, 1) : 0;
+    if (w <= 0) return sampleAt(a);
+    if (w >= 1) return sampleAt(b);
+    return blendPoses(sampleAt(a), sampleAt(b), fallbackPose, w);
   }
 
   _boneNames() {
     const rig = this.rig;
     if (!rig) return STANDARD_BONES;
     const bones = rig.bones;
+    // Cached (this runs per frame); validated cheaply against the live list.
+    const cache = this._boneCache;
+    if (cache && cache.rig === rig && cache.bonesRef === bones && Array.isArray(bones) &&
+        cache.names.length === bones.length &&
+        cache.names.every((n, i) => n === (typeof bones[i] === 'string' ? bones[i] : bones[i]?.name))) {
+      return cache.names;
+    }
     let names = null;
     if (bones instanceof Map) names = [...bones.keys()];
     else if (Array.isArray(bones)) names = bones.map((b) => (typeof b === 'string' ? b : b?.name));
     else if (bones && typeof bones === 'object') names = Object.keys(bones);
     names = (names || []).filter((n) => typeof n === 'string' && n);
-    if (names.length) return names;
-    if (typeof rig.getBone === 'function') {
-      return STANDARD_BONES.filter((n) => { try { return !!rig.getBone(n); } catch { return false; } });
+    if (!names.length && typeof rig.getBone === 'function') {
+      names = STANDARD_BONES.filter((n) => { try { return !!rig.getBone(n); } catch { return false; } });
     }
-    return STANDARD_BONES;
+    if (!names.length) names = STANDARD_BONES;
+    this._boneCache = { rig, bonesRef: bones, names, bind: null };
+    return names;
   }
 
   _bone(name) {
@@ -473,17 +742,50 @@ export class Animator {
   }
 
   _bindPose() {
+    const names = this._boneNames();
+    // Cached bind template, revalidated against live bind values each call
+    // (no allocation unless a bind value actually changed). Entry objects
+    // are fresh per call; channel arrays are shared with the template —
+    // blend/root-motion/foot-IK replace channels, never mutate them, and
+    // Rig.setPose copies components out.
+    let bind = this._boneCache?.bind;
+    if (bind) {
+      const bindBones = this._boneCache.bindBones;
+      for (let i = 0; i < names.length; i++) {
+        const name = names[i];
+        const bone = bindBones?.[i], t = bind[name];
+        if (Array.isArray(this.rig?.bones) && this.rig.bones[i] !== bone) { bind = null; break; }
+        const bp = bone?.bindPosition, br = bone?.bindRotation, bs = bone?.bindScale;
+        if (!t || !bp || !br ||
+            t.position[0] !== bp[0] || t.position[1] !== bp[1] || t.position[2] !== bp[2] ||
+            t.rotation[0] !== br[0] || t.rotation[1] !== br[1] ||
+            t.rotation[2] !== br[2] || t.rotation[3] !== br[3] ||
+            (bs && (t.scale[0] !== bs[0] || t.scale[1] !== bs[1] || t.scale[2] !== bs[2]))) {
+          bind = null; break;
+        }
+      }
+    }
+    if (!bind) {
+      bind = {};
+      const bindBones = [];
+      for (const name of names) {
+        const bone = this._bone(name);
+        bindBones.push(bone);
+        bind[name] = {
+          // Contract guarantees bindPosition/bindRotation. Fallbacks are
+          // neutral values, never the live transform (that would feed the
+          // animated pose back in as next frame's "bind" and drift).
+          position: vec3(bone?.bindPosition, [0, 0, 0]),
+          rotation: quatNorm(bone?.bindRotation),
+          scale: vec3(bone?.bindScale, [1, 1, 1]),
+        };
+      }
+      if (this._boneCache) { this._boneCache.bind = bind; this._boneCache.bindBones = bindBones; }
+    }
     const pose = {};
-    for (const name of this._boneNames()) {
-      const bone = this._bone(name);
-      pose[name] = {
-        // Contract guarantees bindPosition/bindRotation. Fallbacks are
-        // neutral values, never the live transform (that would feed the
-        // animated pose back in as next frame's "bind" and drift).
-        position: vec3(bone?.bindPosition, [0, 0, 0]),
-        rotation: quatNorm(bone?.bindRotation),
-        scale: vec3(bone?.bindScale, [1, 1, 1]),
-      };
+    for (const name of names) {
+      const t = bind[name];
+      pose[name] = { position: t.position, rotation: t.rotation, scale: t.scale };
     }
     return pose;
   }
@@ -492,7 +794,7 @@ export class Animator {
     // Sample the clip directly, not the cross-faded layer pose: a snapshot
     // from a displaced clip (e.g. dash ending at z=1.6) would otherwise
     // inject a backward delta while fading into the next clip.
-    const layerPose = l.clip.sample(l.elapsed, {}, l.loop);
+    const layerPose = this._safeSample(l.clip, l.elapsed, l.loop);
     const bone = layerPose.Root?.position ? 'Root'
       : layerPose.Hips?.position ? 'Hips' : null;
     if (!bone) return;
@@ -504,8 +806,8 @@ export class Animator {
       if (l.loop && dur > EPS) {
         const wraps = Math.floor(l.elapsed / dur) - Math.floor(l.prevElapsed / dur);
         if (wraps !== 0) {
-          const start = l.clip.sample(0, {}, false)[bone]?.position;
-          const end = l.clip.sample(dur, {}, false)[bone]?.position;
+          const start = this._safeSample(l.clip, 0, false)[bone]?.position;
+          const end = this._safeSample(l.clip, dur, false)[bone]?.position;
           if (start && end) delta = v3.add(delta, v3.scale(v3.sub(vec3(end), vec3(start)), wraps));
         }
       }
@@ -580,6 +882,9 @@ export class Animator {
       const parent = bone?.parent;
       cur = typeof parent === 'string' ? parent
         : parent && typeof parent === 'object' ? parent.name
+        : typeof parent === 'number' && parent >= 0 && Array.isArray(this.rig?.bones)
+          ? this.rig.bones[parent]?.name
+        : typeof bone?.parentName === 'string' ? bone.parentName
         : STANDARD_PARENT[cur];
     }
     if (!chain.length || chain[0] === name && name !== 'Root' && !pose[name] && !this._bone(name)) return null;
@@ -598,7 +903,8 @@ export class Animator {
 function blendPoseInto(acc, layerPose, mask, weight) {
   for (const [bone, entry] of Object.entries(layerPose)) {
     if (mask && !mask.has(bone)) continue;
-    const target = acc[bone] || (acc[bone] = {});
+    let target = Object.prototype.hasOwnProperty.call(acc, bone) ? acc[bone] : null;
+    if (!target) { target = {}; setOwn(acc, bone, target); }
     for (const ch of CHANNELS) {
       if (!entry[ch]) continue;
       target[ch] = target[ch] && weight < 1
@@ -673,7 +979,7 @@ function mergeTracks(...parts) {
       // Same bone from two helpers (e.g. Root position + rotation): merge
       // channels; they must share key times, which the clips below ensure
       // by only combining a position track with a rotation track.
-      out[bone] = { times: out[bone].times, ...out[bone], ...track, times: out[bone].times };
+      out[bone] = { ...out[bone], ...track, times: out[bone].times };
     }
   }
   return out;
@@ -728,6 +1034,7 @@ export function createFightClips() {
   // 0.72s cycle, ~2.2m of Root travel. Left leg forward at t=0.
   const run = fightClip({
     name: 'run', duration: 0.72, loop: true,
+    events: [{ time: 0, name: 'footstep', data: { foot: 'L' } }, { time: 0.36, name: 'footstep', data: { foot: 'R' } }],
     tracks: mergeTracks(
       { Root: posTrack([[0, [0, -0.02, 0]], [0.18, [0, 0.03, 0.55]], [0.36, [0, -0.02, 1.1]], [0.54, [0, 0.03, 1.65]], [0.72, [0, -0.02, 2.2]]]) },
       {
@@ -758,6 +1065,7 @@ export function createFightClips() {
   // Left jab: chamber, snap out with hip/chest rotation, hold, recover.
   const punch = fightClip({
     name: 'punch', duration: 0.45, loop: false,
+    events: [{ time: 0.2, name: 'strike', data: { limb: 'HandL' } }],
     tracks: mergeTracks(
       { Root: posTrack([[0, [0, -0.03, 0]], [0.1, [0, -0.04, -0.02]], [0.2, [0, -0.02, 0.09]], [0.28, [0, -0.02, 0.09]], [0.45, [0, -0.03, 0]]]) },
       guardTracks([0, 0.45], {
@@ -779,6 +1087,7 @@ export function createFightClips() {
   // Right front kick: chamber high, extend, rechamber, set down.
   const kick = fightClip({
     name: 'kick', duration: 0.6, loop: false,
+    events: [{ time: 0.3, name: 'strike', data: { limb: 'FootR' } }],
     tracks: mergeTracks(
       { Root: posTrack([[0, [0, -0.03, 0]], [0.16, [0, -0.05, -0.03]], [0.3, [0, -0.01, 0.05]], [0.4, [0, -0.01, 0.05]], [0.6, [0, -0.03, 0]]]) },
       guardTracks([0, 0.6], {
@@ -803,6 +1112,7 @@ export function createFightClips() {
   // Snapped back, arms flail out, stagger, partial recovery to a slump.
   const hitstun = fightClip({
     name: 'hitstun', duration: 0.5, loop: false,
+    events: [{ time: 0.08, name: 'hit' }],
     tracks: mergeTracks(
       { Root: posTrack([[0, [0, -0.03, 0]], [0.08, [0, -0.01, -0.1]], [0.22, [0, -0.06, -0.2]], [0.5, [0, -0.05, -0.14]]]) },
       guardTracks([0, 0.5], {
@@ -826,6 +1136,7 @@ export function createFightClips() {
   // 1.6m of Root travel eased out. Ends in a low lunge, displaced.
   const dash = fightClip({
     name: 'dash', duration: 0.35, loop: false,
+    events: [{ time: 0, name: 'dash' }],
     tracks: mergeTracks(
       { Root: posTrack([[0, [0, -0.03, 0]], [0.07, [0, -0.09, 0.1]], [0.18, [0, -0.04, 0.95]], [0.28, [0, -0.06, 1.45]], [0.35, [0, -0.05, 1.6]]]) },
       guardTracks([0, 0.35], {
@@ -847,5 +1158,19 @@ export function createFightClips() {
     ),
   });
 
-  return { idle, run, punch, kick, hitstun, dash };
+  const block = fightClip({
+    name: 'block', duration: 0.5, loop: false,
+    tracks: mergeTracks(
+      { Root: posTrack([[0, [0, -0.03, 0]], [0.12, [0, -0.06, -0.04]], [0.5, [0, -0.03, 0]]]) },
+      guardTracks([0, 0.5], {
+        Chest: [[0, GUARD.Chest], [0.12, [14, -6, 0]], [0.5, GUARD.Chest]],
+        UpperArmL: [[0, GUARD.UpperArmL], [0.12, [-52, 0, 16]], [0.5, GUARD.UpperArmL]],
+        ForearmL: [[0, GUARD.ForearmL], [0.12, [-128, 0, 0]], [0.5, GUARD.ForearmL]],
+        UpperArmR: [[0, GUARD.UpperArmR], [0.12, [-52, 0, -16]], [0.5, GUARD.UpperArmR]],
+        ForearmR: [[0, GUARD.ForearmR], [0.12, [-128, 0, 0]], [0.5, GUARD.ForearmR]],
+      }),
+    ),
+  });
+
+  return { idle, run, punch, kick, hitstun, hit: hitstun, block, dash };
 }

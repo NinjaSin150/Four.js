@@ -28,8 +28,15 @@
   // Benchmark protocol (scripts/benchmark.mjs): ?bench=1&scenario=game|characters&seed=N
   // Bench mode = seeded spawns, no crash/particles/audio/DOM score updates,
   // internal resolution pinned to 1.0 so both engines shade the same pixels.
+  // Fair mode (?fair=1, alias ?post=off): Four.js post stack OFF — bloom,
+  // SSAO, SSR, volumetric, FXAA and GI disabled, shadows kept ON at the
+  // medium preset's 1024px to match Three.js plain forward + shadows. The
+  // ACES composite pass still runs (Three.js also tone-maps with ACES), so
+  // this is matched-feature, not identical-pipeline. Default (no fair/post
+  // param) is the showcase medium post stack, unchanged.
   const params = new URLSearchParams(location.search);
   const BENCH = params.has('bench');
+  const FAIR = params.get('fair') === '1' || params.get('post') === 'off';
   const SCENARIO = params.get('scenario') || 'game';
   let rngState = (Number(params.get('seed')) || 1234) >>> 0;
   const rng = () => { // mulberry32 — identical sequence in game-three.html
@@ -43,6 +50,14 @@
 
   const app = create('#c', { quality: 'medium', hud: false, demo: 'none', adaptive: !BENCH, controls: false });
   if (BENCH) app._resScale = 1; // medium preset defaults to 0.85; pin for pixel parity
+  if (FAIR) {
+    const off = { bloom: false, ssao: false, ssr: false, volumetric: false, fxaa: false, gi: false, shadows: true };
+    if (typeof app.setPost === 'function') app.setPost(off);
+    else Object.assign(app, off); // stale dist without setPost: fields are read directly
+  }
+  const postState = () => (typeof app.getPost === 'function'
+    ? app.getPost()
+    : { bloom: !!app.bloom, ssao: !!app.ssao, ssr: !!app.ssr, volumetric: !!app.volumetric, fxaa: !!app.fxaa, gi: !!app.gi, shadows: !!app.shadows });
   const s = app.scene;
   s.sky = { top: [0.0003, 0.0003, 0.0015], bottom: [0.003, 0.001, 0.009], sun: [0.5, 0.3, 1], sunIntensity: 0.45, stars: 0.25 };
   s.fog = { density: 0.007, color: [0.012, 0.004, 0.028] };
@@ -67,6 +82,7 @@
         width: app.canvas.width, height: app.canvas.height,
         devicePixelRatio: window.devicePixelRatio || 1,
         resolutionScale: app.stats.resolutionScale, quality: app.stats.quality,
+        mode: FAIR ? 'fair' : 'showcase', post: postState(),
       }),
       gpu: () => app.stats.gpu || null,
       // Collect rAF deltas + engine-reported stats for the measured window.
@@ -159,7 +175,9 @@
       } else {
         exposeBench({
           characters: 100, adapter: 'createFighter+Animator', lights: 9, camera: { pos: [0, 9, 20], lookAt: [0, 1.2, -8], fov: 62 },
-          note: 'Four.js fighter part/triangle count depends on the v2 API; compare reported triangles/draw calls against the Three.js grouped-mesh side (100 chars x 10 boxes).',
+          note: FAIR
+            ? 'Four.js FAIR mode: post stack off (bloom/SSAO/SSR/volumetric/FXAA/GI off, shadows on), ACES composite still runs. Fighter part/triangle count depends on the v2 API; compare reported triangles/draw calls against the Three.js grouped-mesh side (100 chars x 10 boxes).'
+            : 'Four.js fighter part/triangle count depends on the v2 API; compare reported triangles/draw calls against the Three.js grouped-mesh side (100 chars x 10 boxes).',
         });
       }
     }));
@@ -311,7 +329,9 @@
     exposeBench({
       meshes: 89, materials: 5, lights: 9,
       camera: { pos: [0, 4.4, 11], lookAt: [0, 1.3, -14], fov: 62 },
-      note: 'Four.js medium preset post stack (bloom/volumetric/FXAA/GI/shadows) on; auto-batching + LOD on.',
+      note: FAIR
+        ? 'Four.js FAIR mode: post stack off (bloom/SSAO/SSR/volumetric/FXAA/GI off, 1024px shadows on) to match Three.js plain forward; ACES composite still runs; auto-batching + LOD on.'
+        : 'Four.js medium preset post stack (bloom/volumetric/FXAA/GI/shadows) on; auto-batching + LOD on.',
     });
   }
 </script>

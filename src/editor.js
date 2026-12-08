@@ -57,6 +57,21 @@ const CSS = `
 .four-editor-name{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .four-editor-hidden-eye{opacity:.4;font-size:10px}
 .four-editor-empty-msg{padding:10px;color:rgba(234,246,255,.5);font-size:11px}
+.four-editor-col-head{display:flex;gap:6px;align-items:center;width:100%;
+ background:rgba(56,224,255,.07);border:0;border-bottom:1px solid rgba(234,246,255,.08);
+ color:#eaf6ff;padding:5px 9px;font:600 11px ui-monospace,monospace;letter-spacing:.04em}
+.four-editor-col-toggle{flex:1;text-align:left;background:none;border:0;color:inherit;
+ cursor:pointer;padding:0;font:inherit;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.four-editor-col-count{color:rgba(234,246,255,.5);font-weight:400}
+.four-editor-col-eye{background:none;border:1px solid rgba(234,246,255,.18);color:#eaf6ff;
+ border-radius:5px;cursor:pointer;font:10px ui-monospace,monospace;padding:1px 6px;flex:none}
+.four-editor-col-eye:hover{border-color:#38e0ff;color:#38e0ff}
+.four-editor-col-eye.four-editor-off{opacity:.45}
+.four-editor-item.four-editor-in-col{padding-left:22px}
+.four-editor-constraint{display:flex;gap:7px;align-items:center;padding:4px 2px;
+ border-bottom:1px solid rgba(234,246,255,.05);font-size:11px}
+.four-editor-constraint:last-child{border-bottom:0}
+.four-editor-constraint .four-editor-name{color:rgba(234,246,255,.85)}
 .four-editor-row{display:flex;gap:6px;align-items:center}
 .four-editor-btn{flex:1;background:rgba(56,224,255,.07);border:1px solid rgba(56,224,255,.25);
  color:#eaf6ff;border-radius:8px;padding:6px 4px;cursor:pointer;
@@ -102,7 +117,7 @@ const CSS = `
  border-radius:999px;padding:6px 12px;font:600 10px ui-monospace,monospace;letter-spacing:.16em;
  backdrop-filter:blur(8px)}
 .four-editor-pill:hover{background:rgba(56,224,255,.18)}
-.four-editor-ring{position:fixed;z-index:55;width:46px;height:46px;margin:-23px 0 0 -23px;
+.four-editor-ring{position:fixed;left:0;top:0;z-index:55;width:46px;height:46px;margin:-23px 0 0 -23px;will-change:transform;
  border:1.5px solid rgba(56,224,255,.9);border-radius:50%;pointer-events:none;
  box-shadow:0 0 0 1px rgba(0,0,0,.35),0 0 18px rgba(56,224,255,.35)}
 .four-editor-ring::after{content:"";position:absolute;left:50%;top:50%;width:5px;height:5px;
@@ -113,12 +128,18 @@ const CSS = `
 @media (max-width:560px){.four-editor-root{width:min(302px,calc(100vw - 20px));top:10px;right:10px}}
 `;
 
-const GEO_NAMES = ['TorusKnot', 'Icosphere', 'Cylinder', 'Capsule', 'Sphere', 'Torus', 'Plane', 'Cone', 'Cube', 'Box'];
+// Longest names first so the name-regex fallback in _geoName matches
+// TorusKnot before Torus, RoundedBox before Box, etc.
+const GEO_NAMES = ['TorusKnot', 'RoundedBox', 'Icosphere', 'Cylinder', 'Capsule', 'Sphere', 'Torus', 'Plane', 'Lathe', 'Tube', 'Cone', 'Cube', 'Box'];
 const fmt = (n, d = 3) => {
   const v = num(n);
   return String(Math.round(v * 10 ** d) / 10 ** d);
 };
-const arr = (v, d = 4) => `[${(v || []).map((x) => fmt(x, d)).join(', ')}]`;
+// Hostile scene data (strings where arrays belong, NaN, huge values) must
+// never throw or leak non-finite numbers into exported code.
+const arr = (v, d = 4) => `[${(Array.isArray(v) ? v : []).map((x) => fmt(x, d)).join(', ')}]`;
+const setText = (node, text) => { if (node && node.textContent !== text) node.textContent = text; };
+const setDisplay = (node, display) => { if (node && node.style.display !== display) node.style.display = display; };
 const rgbToHex = (c) => '#' + [0, 1, 2].map((i) =>
   Math.round(clamp(num(c?.[i], 0), 0, 1) * 255).toString(16).padStart(2, '0')).join('');
 const hexToRgb = (hex) => {
@@ -136,7 +157,8 @@ function el(tag, cls, text) {
 export class SceneEditor {
   constructor(engine, opts = {}) {
     this.engine = engine || null;
-    this.opts = opts;
+    this.opts = opts && typeof opts === 'object' ? opts : {};
+    opts = this.opts;
     this.selected = null;
     this.mode = ['move', 'rotate', 'scale'].includes(opts.mode) ? opts.mode : 'move';
     this.visible = opts.visible !== false;
@@ -145,7 +167,10 @@ export class SceneEditor {
     this._drag = null;
     this._downAt = null;
     this._listSig = '';
+    this._collapsedCollections = new Set();
+    this._constraintSig = '';
     this._animPlaying = false;
+    this._animSuspended = null; // { animator, entity } unregistered while paused
     this._animator = null;
     this._animEntity = null;
     this._animRegistered = false;
@@ -205,6 +230,7 @@ export class SceneEditor {
     return this;
   }
   dispose() {
+    this._restoreAnim();
     this._disposed = true;
     if (this._raf) cancelAnimationFrame(this._raf);
     this._unbind?.();
@@ -222,32 +248,47 @@ export class SceneEditor {
       return map instanceof Map ? [...map.values()] : Object.values(map);
     } catch { return []; }
   }
-  _worldPos(e) {
-    try { this.engine?.scene?.evaluate?.(); } catch { /* stale matrices ok */ }
+  _worldPos(e, evaluate = false) {
+    // Evaluating the whole scene per entity made pick() O(n^2); callers
+    // that need fresh matrices evaluate once, then read cached worlds.
+    if (evaluate) { try { this.engine?.scene?.evaluate?.(); } catch { /* stale matrices ok */ } }
     const w = e?.world;
-    if (w && Number.isFinite(w[12])) return [w[12], w[13], w[14]];
-    return Array.isArray(e?.position) ? [...e.position] : [0, 0, 0];
+    if (w && Number.isFinite(w[12]) && Number.isFinite(w[13]) && Number.isFinite(w[14])) {
+      return [w[12], w[13], w[14]];
+    }
+    const p = Array.isArray(e?.position) ? e.position : [0, 0, 0];
+    return [num(p[0]), num(p[1]), num(p[2])];
   }
-  _project(pos) {
+  /** One projection context (VP matrix + canvas rect) reused for a batch. */
+  _projectCtx() {
     const cam = this.engine?.camera;
     const canvas = this.engine?.canvas;
     if (!cam?.view || !cam?.proj || !canvas?.getBoundingClientRect) return null;
     try { this.engine.updateCamera?.(); } catch { /* use last matrices */ }
     m4.mul(this._vp, cam.proj, cam.view);
-    const m = this._vp, [x, y, z] = pos;
+    return { m: this._vp, rect: canvas.getBoundingClientRect() };
+  }
+  _project(pos, ctx = this._projectCtx()) {
+    if (!ctx || !Array.isArray(pos)) return null;
+    const { m, rect: r } = ctx, [x, y, z] = pos;
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return null;
     const w = m[3] * x + m[7] * y + m[11] * z + m[15];
     if (!Number.isFinite(w) || w <= 1e-6) return null; // behind camera
     const nx = (m[0] * x + m[4] * y + m[8] * z + m[12]) / w;
     const ny = (m[1] * x + m[5] * y + m[9] * z + m[13]) / w;
-    const r = canvas.getBoundingClientRect();
+    if (!Number.isFinite(nx) || !Number.isFinite(ny)) return null;
     return { x: r.left + ((nx + 1) / 2) * r.width, y: r.top + ((1 - ny) / 2) * r.height, nx, ny };
   }
   /** Nearest entity to a client-space point, by projected screen distance. */
   pick(clientX, clientY, maxPx = 90) {
-    let best = null, bestD = maxPx;
+    if (!Number.isFinite(clientX) || !Number.isFinite(clientY)) return null;
+    const ctx = this._projectCtx();
+    if (!ctx) return null;
+    try { this.engine?.scene?.evaluate?.(); } catch { /* stale matrices ok */ }
+    let best = null, bestD = num(maxPx, 90, 0, 1e6);
     for (const e of this._entities()) {
       if (e.visible === false) continue;
-      const p = this._project(this._worldPos(e));
+      const p = this._project(this._worldPos(e), ctx);
       if (!p) continue;
       const d = Math.hypot(p.x - clientX, p.y - clientY);
       if (d < bestD) { bestD = d; best = e; }
@@ -263,6 +304,7 @@ export class SceneEditor {
   }
   /** Add a primitive at the camera target and select it. Returns the entity. */
   addPrimitive(geoName = 'Cube') {
+    if (!GEO_NAMES.includes(geoName)) geoName = 'Cube';
     if (typeof this.engine?.spawn !== 'function') {
       this._setStatus?.('engine.spawn unavailable.', true);
       return null;
@@ -281,6 +323,7 @@ export class SceneEditor {
   }
   /** Add a light at the camera target and select it. Returns the entity. */
   addLight(type = 'point') {
+    if (!['point', 'spot', 'sun', 'ambient', 'hemisphere'].includes(type)) type = 'point';
     if (typeof this.engine?.addLight !== 'function') {
       this._setStatus?.('engine.addLight unavailable.', true);
       return null;
@@ -297,22 +340,29 @@ export class SceneEditor {
   duplicateSelected() {
     const e = this.selected;
     if (!e || !this.engine) return null;
-    const pos = [...(e.position || [0, 0, 0])];
+    const pos = Array.isArray(e.position) ? e.position.map((v) => num(v)) : [0, 0, 0];
     pos[0] += 1.2;
     let copy = null;
     if (e.light && typeof this.engine.addLight === 'function') {
       copy = this.engine.addLight(e.light.type, {
-        color: [...e.light.color], intensity: e.light.intensity,
-        range: e.light.range, direction: [...(e.light.direction || [0, 1, 0])], position: pos,
+        color: Array.isArray(e.light.color) ? [...e.light.color] : [1, 1, 1],
+        intensity: num(e.light.intensity, 1),
+        range: num(e.light.range, 20),
+        direction: Array.isArray(e.light.direction) ? [...e.light.direction] : [0, 1, 0],
+        position: pos,
       });
     } else if (e.mesh && typeof this.engine.spawn === 'function') {
       const m = e.mesh.material || {};
       copy = this.engine.spawn({
         geo: e.mesh.geo,
-        position: pos, rotation: [...(e.rotation || [0, 0, 0, 1])], scale: [...(e.scale || [1, 1, 1])],
+        position: pos,
+        rotation: Array.isArray(e.rotation) ? [...e.rotation] : [0, 0, 0, 1],
+        scale: Array.isArray(e.scale) ? [...e.scale] : [1, 1, 1],
         material: {
-          color: [...(m.color || [0.8, 0.8, 0.8])], metallic: m.metallic ?? 0,
-          roughness: m.roughness ?? 0.55, emissive: [...(m.emissive || [0, 0, 0])],
+          color: Array.isArray(m.color) ? [...m.color] : [0.8, 0.8, 0.8],
+          metallic: num(m.metallic, 0, 0, 1),
+          roughness: num(m.roughness, 0.55, 0, 1),
+          emissive: Array.isArray(m.emissive) ? [...m.emissive] : [0, 0, 0],
           emissiveIntensity: m.emissiveIntensity ?? 1, opacity: m.opacity ?? 1,
         },
         userData: { geoName: e.userData?.geoName },
@@ -336,7 +386,7 @@ export class SceneEditor {
   }
   /** Particle burst at the selected entity (or camera target). */
   burst(opts = {}) {
-    const pos = this.selected ? this._worldPos(this.selected)
+    const pos = this.selected ? this._worldPos(this.selected, true)
       : (this.engine?.camera?.target || [0, 1, 0]);
     const m = this.selected?.mesh?.material;
     const base = (m?.emissive?.some((c) => c > 0.05) ? m.emissive : m?.color) || [0.2, 0.9, 1];
@@ -371,7 +421,7 @@ export class SceneEditor {
     for (const [key, s] of Object.entries(this._postSliders)) {
       const v = num(preset[key], key === 'grain' ? 0.004 : key === 'vignette' ? 0.26 : 1);
       if (document.activeElement !== s.input) s.input.value = String(v);
-      s.out.textContent = fmt(v, key === 'grain' ? 3 : 2);
+      setText(s.out, fmt(v, key === 'grain' ? 3 : 2));
     }
     for (const [key, box] of Object.entries(this._postToggles || {})) {
       box.checked = this.engine?.[key] !== false;
@@ -380,8 +430,10 @@ export class SceneEditor {
   /** PNG data URL of the current frame, or null when capture is impossible. */
   capture() {
     try {
-      if (typeof this.engine?.capture === 'function') return this.engine.capture();
-      return this.engine?.canvas?.toDataURL?.('image/png') || null;
+      const url = typeof this.engine?.capture === 'function'
+        ? this.engine.capture()
+        : this.engine?.canvas?.toDataURL?.('image/png');
+      return typeof url === 'string' && url.startsWith('data:image/') ? url : null;
     } catch { return null; }
   }
   _captureUI() {
@@ -398,7 +450,7 @@ export class SceneEditor {
 
   // ---------- DOM ----------
   _build() {
-    const host = this.opts.host || document.body;
+    const host = this.opts.host?.appendChild ? this.opts.host : document.body;
     const root = el('div', 'four-editor-root');
     root.setAttribute('role', 'complementary');
     root.setAttribute('aria-label', 'Four.js scene editor');
@@ -439,7 +491,7 @@ export class SceneEditor {
       createSec.appendChild(row);
       return sel;
     };
-    mkAddRow(['Cube', 'Sphere', 'Cylinder', 'Cone', 'Torus', 'TorusKnot', 'Capsule', 'Plane', 'Icosphere'],
+    mkAddRow(['Cube', 'RoundedBox', 'Sphere', 'Cylinder', 'Cone', 'Torus', 'TorusKnot', 'Capsule', 'Plane', 'Icosphere', 'Tube', 'Lathe'],
       'Primitive', (name) => this.addPrimitive(name));
     mkAddRow(['point', 'spot', 'sun', 'ambient', 'hemisphere'],
       'Light', (type) => this.addLight(type));
@@ -483,6 +535,13 @@ export class SceneEditor {
       trSec.appendChild(row);
     }
     this._transformSec = trSec;
+
+    // Constraints on the selected entity (read-only display; authored
+    // via scene.addConstraint). Hidden when the selection has none.
+    this._constraintSec = this._section(root, 'Constraints');
+    this._constraintList = el('div');
+    this._constraintSec.appendChild(this._constraintList);
+    this._constraintSec.style.display = 'none';
 
     // Material
     this._matSec = this._section(root, 'Material');
@@ -542,7 +601,10 @@ export class SceneEditor {
     };
     for (const [key, s] of Object.entries(this._postSliders)) {
       s.input.addEventListener('input', () => {
-        if (this.engine?.preset) this.engine.preset[key] = parseFloat(s.input.value);
+        if (this.engine?.preset) {
+          this.engine.preset[key] = num(parseFloat(s.input.value), 0,
+            parseFloat(s.input.min), parseFloat(s.input.max));
+        }
         this._syncPost();
       });
     }
@@ -655,36 +717,144 @@ export class SceneEditor {
   }
 
   // ---------- sync ----------
+  /** Scene collections as [{name, visible, collection}], defensive. */
+  _collections() {
+    try {
+      const cols = this.engine?.scene?.collections;
+      if (!cols) return [];
+      const values = cols instanceof Map ? [...cols.values()] : Object.values(cols);
+      return values.filter((c) => c && typeof c.name === 'string')
+        .map((c) => ({ name: c.name, visible: c.visible !== false, collection: c }));
+    } catch { return []; }
+  }
+  _entityItem(e, inCollection = false) {
+    const item = el('button', 'four-editor-item' +
+      (e === this.selected ? ' four-editor-sel' : '') +
+      (inCollection ? ' four-editor-in-col' : ''));
+    const kind = e.light ? e.light.type : e.mesh ? 'mesh' : 'empty';
+    item.appendChild(el('span',
+      'four-editor-tag' + (e.light ? ' four-editor-light' : e.mesh ? '' : ' four-editor-empty'), kind));
+    item.appendChild(el('span', 'four-editor-name', e.name || 'Entity'));
+    if (e.visible === false) item.appendChild(el('span', 'four-editor-hidden-eye', 'hidden'));
+    item.title = e.name || 'Entity';
+    item.addEventListener('click', () => this.select(e));
+    return item;
+  }
   _syncList(force = false) {
     const list = this._entities();
-    this._count.textContent = `${list.length} ${list.length === 1 ? 'entity' : 'entities'}`;
-    const sig = list.map((e) => `${e.id}:${e.name}:${e.visible === false ? 0 : 1}`).join('|') +
-      `#${this.selected?.id ?? ''}`;
+    const collections = this._collections();
+    setText(this._count, `${list.length} ${list.length === 1 ? 'entity' : 'entities'}`);
+    const sig = list.map((e) =>
+      `${e.id}:${e.name}:${e.visible === false ? 0 : 1}:${e.collection || ''}`).join('|') +
+      `#${this.selected?.id ?? ''}` +
+      collections.map((c) =>
+        `@${c.name}:${c.visible ? 1 : 0}:${this._collapsedCollections.has(c.name) ? 1 : 0}`).join('');
     if (!force && sig === this._listSig) return;
     this._listSig = sig;
     this._list.textContent = '';
-    if (!list.length) {
+    if (!list.length && !collections.length) {
       this._list.appendChild(el('div', 'four-editor-empty-msg', 'Scene is empty — spawn something, then refresh.'));
       return;
     }
-    for (const e of list) {
-      const item = el('button', 'four-editor-item' + (e === this.selected ? ' four-editor-sel' : ''));
-      const kind = e.light ? e.light.type : e.mesh ? 'mesh' : 'empty';
-      item.appendChild(el('span',
-        'four-editor-tag' + (e.light ? ' four-editor-light' : e.mesh ? '' : ' four-editor-empty'), kind));
-      item.appendChild(el('span', 'four-editor-name', e.name || 'Entity'));
-      if (e.visible === false) item.appendChild(el('span', 'four-editor-hidden-eye', 'hidden'));
-      item.title = e.name || 'Entity';
-      item.addEventListener('click', () => this.select(e));
-      this._list.appendChild(item);
+    if (!collections.length) {
+      // No collections: flat list, exactly as before.
+      for (const e of list) this._list.appendChild(this._entityItem(e));
+    } else {
+      const grouped = new Set();
+      for (const { name, visible, collection } of collections) {
+        const members = list.filter((e) => e.collection === name);
+        for (const e of members) grouped.add(e.id);
+        const collapsed = this._collapsedCollections.has(name);
+        const head = el('div', 'four-editor-col-head');
+        const toggle = el('button', 'four-editor-col-toggle',
+          `${collapsed ? '▸' : '▾'} ${name} `);
+        toggle.appendChild(el('span', 'four-editor-col-count', `(${members.length})`));
+        toggle.title = collapsed ? `Expand collection ${name}` : `Collapse collection ${name}`;
+        toggle.setAttribute('aria-expanded', String(!collapsed));
+        toggle.addEventListener('click', () => {
+          if (collapsed) this._collapsedCollections.delete(name);
+          else this._collapsedCollections.add(name);
+          this._listSig = '';
+          this._syncList(true);
+        });
+        const eye = el('button',
+          'four-editor-col-eye' + (visible ? '' : ' four-editor-off'),
+          visible ? 'visible' : 'hidden');
+        eye.title = visible ? `Hide collection ${name}` : `Show collection ${name}`;
+        eye.setAttribute('aria-pressed', String(visible));
+        eye.addEventListener('click', () => {
+          try {
+            if (typeof collection.setVisible === 'function') collection.setVisible(!visible);
+            else for (const e of members) e.visible = !visible;
+          } catch { /* exotic collection object */ }
+          this._listSig = '';
+          this.refresh(true);
+        });
+        head.append(toggle, eye);
+        this._list.appendChild(head);
+        if (!collapsed) {
+          if (!members.length) {
+            const empty = el('div', 'four-editor-empty-msg four-editor-in-col', '(empty)');
+            empty.style.paddingLeft = '22px';
+            this._list.appendChild(empty);
+          }
+          for (const e of members) this._list.appendChild(this._entityItem(e, true));
+        }
+      }
+      const ungrouped = list.filter((e) => !grouped.has(e.id));
+      if (ungrouped.length) {
+        const head = el('div', 'four-editor-col-head');
+        head.appendChild(el('span', 'four-editor-col-toggle', 'Ungrouped '));
+        head.firstChild.appendChild(el('span', 'four-editor-col-count', `(${ungrouped.length})`));
+        this._list.appendChild(head);
+        for (const e of ungrouped) this._list.appendChild(this._entityItem(e, true));
+      }
     }
     this._list.querySelector('.four-editor-sel')?.scrollIntoView({ block: 'nearest' });
+  }
+  /** Read-only constraint list for the selected entity. */
+  _syncConstraints() {
+    if (!this._constraintSec) return;
+    const e = this.selected;
+    let items = [];
+    try {
+      const scene = this.engine?.scene;
+      if (e && scene) {
+        items = typeof scene.constraintsFor === 'function'
+          ? scene.constraintsFor(e)
+          : (scene.constraints || []).filter((c) => c.entityId === e.id || c.entity === e);
+      }
+    } catch { items = []; }
+    const sig = `${e?.id ?? ''}:` + items.map((c) =>
+      `${c.id}:${c.type}:${c.influence}:${c.enabled === false ? 0 : 1}:` +
+      `${Array.isArray(c.target) ? c.target.join(',') : c.target?.name ?? c.target ?? ''}`).join('|');
+    setDisplay(this._constraintSec, items.length ? '' : 'none');
+    if (sig === this._constraintSig) return;
+    this._constraintSig = sig;
+    this._constraintList.textContent = '';
+    for (const c of items) {
+      const row = el('div', 'four-editor-constraint');
+      row.appendChild(el('span', 'four-editor-tag', String(c.type || 'constraint')));
+      let targetName = '';
+      const t = c.target;
+      if (Array.isArray(t)) targetName = ` → [${t.map((v) => fmt(v, 2)).join(', ')}]`;
+      else if (t && typeof t === 'object') targetName = ` → ${t.name || 'entity'}`;
+      else if (t != null) {
+        const found = this._entities().find((x) => x.id === t || x.name === t);
+        targetName = ` → ${found?.name || t}`;
+      }
+      const inf = Number.isFinite(c.influence) && c.influence !== 1
+        ? ` · ${fmt(c.influence, 2)}` : '';
+      const off = c.enabled === false ? ' · off' : '';
+      row.appendChild(el('span', 'four-editor-name', `${targetName}${inf}${off}`.trim() || '—'));
+      this._constraintList.appendChild(row);
+    }
   }
   _syncInspector(force = false) {
     const e = this.selected;
     const has = !!e;
     this._transformSec.style.opacity = has ? '' : '0.45';
-    this._selName.textContent = has ? (e.name || 'Entity') : 'none selected';
+    setText(this._selName, has ? (e.name || 'Entity') : 'none selected');
     for (const row of Object.values(this._fields)) {
       for (const input of row) input.disabled = !has;
     }
@@ -696,23 +866,27 @@ export class SceneEditor {
       };
       for (const [key, inputs] of Object.entries(this._fields)) {
         inputs.forEach((input, i) => {
-          if (force || document.activeElement !== input) input.value = fmt(values[key][i], key === 'rot' ? 1 : 3);
+          if (force || document.activeElement !== input) {
+            const v = fmt(values[key][i], key === 'rot' ? 1 : 3);
+            if (input.value !== v) input.value = v;
+          }
         });
       }
     }
     // Material
     const mat = e?.mesh?.material || null;
-    this._matSec.style.display = mat ? '' : 'none';
+    setDisplay(this._matSec, mat ? '' : 'none');
     if (mat) {
       if (document.activeElement !== this._colorInput) this._colorInput.value = rgbToHex(mat.color);
       if (document.activeElement !== this._emissiveInput) this._emissiveInput.value = rgbToHex(mat.emissive);
       for (const [key, s] of Object.entries(this._matSliders)) {
         if (document.activeElement !== s.input) s.input.value = String(num(mat[key], 0));
-        s.out.textContent = fmt(mat[key], 2);
+        setText(s.out, fmt(mat[key], 2));
       }
       const shared = this._entities().filter((x) => x.mesh?.material === mat).length;
-      this._matNote.textContent = shared > 1 ? `Shared material — edits affect ${shared} entities.` : '';
+      setText(this._matNote, shared > 1 ? `Shared material — edits affect ${shared} entities.` : '');
     }
+    this._syncConstraints();
     this._syncAnimSection();
   }
   _syncLighting() {
@@ -723,7 +897,7 @@ export class SceneEditor {
     const set = (s, v, d) => {
       if (!s || !Number.isFinite(v)) return;
       if (document.activeElement !== s.input) s.input.value = String(v);
-      s.out.textContent = fmt(v, d);
+      setText(s.out, fmt(v, d));
     };
     set(this._lightSliders.sun, num(sun, 2.2), 2);
     set(this._lightSliders.fog, num(scene?.fog?.density, 0.006), 4);
@@ -746,9 +920,9 @@ export class SceneEditor {
       const fallback = key === 'pos' ? e.position?.[i] : key === 'scale' ? e.scale?.[i] : 0;
       return num(parseFloat(input.value), num(fallback, key === 'scale' ? 1 : 0));
     });
-    if (key === 'pos') e.position = vals;
+    if (key === 'pos') e.position = vals.map((v) => clamp(v, -1e6, 1e6));
     else if (key === 'scale') e.scale = vals.map((v) => clamp(v, 0.0001, 1e6));
-    else e.rotation = quat.fromEulerDeg(vals);
+    else e.rotation = quat.fromEulerDeg(vals.map((v) => clamp(v, -3600, 3600)));
     this.engine?.scene?.touch?.(e);
   }
   _applyMaterial() {
@@ -758,8 +932,9 @@ export class SceneEditor {
       mat.color = hexToRgb(this._colorInput.value);
       mat.emissive = hexToRgb(this._emissiveInput.value);
       for (const [key, s] of Object.entries(this._matSliders)) {
-        mat[key] = parseFloat(s.input.value);
-        s.out.textContent = fmt(mat[key], 2);
+        mat[key] = num(parseFloat(s.input.value), num(mat[key], 0),
+          parseFloat(s.input.min), parseFloat(s.input.max));
+        setText(s.out, fmt(mat[key], 2));
       }
     } catch { /* exotic material objects: leave them alone */ }
   }
@@ -774,7 +949,7 @@ export class SceneEditor {
         out.push({ animator, entity: entity || null, registered });
       }
     };
-    push(this.selected?.userData?.animator, this.selected, false);
+    push(this.selected?.userData?.animator || this.selected?.animator, this.selected, false);
     const reg = this.engine?.animators;
     try {
       if (reg instanceof Map) for (const [k, v] of reg) push(v?.animator || v, v?.entity || (typeof k === 'object' ? k : null), true);
@@ -808,13 +983,14 @@ export class SceneEditor {
   _syncAnimSection() {
     const found = this._animators()[0] || null;
     const changed = found?.animator !== this._animator || found?.entity !== this._animEntity;
+    if (changed) this._restoreAnim();
     this._animator = found?.animator || null;
     this._animEntity = found?.entity || this.selected;
-    this._animRegistered = !!found?.registered;
-    this._animSec.style.display = this._animator ? '' : 'none';
+    this._animRegistered = !!found?.registered || this._animSuspended?.animator === this._animator;
+    setDisplay(this._animSec, this._animator ? '' : 'none');
     if (!this._animator) { this._animPlaying = false; return; }
     if (changed) this._animPlaying = false;
-    this._animBtn.textContent = this._animPlaying ? '⏸ Pause' : '▶ Play';
+    setText(this._animBtn, this._animPlaying ? '⏸ Pause' : '▶ Play');
     const clips = this._clipNames(this._animator);
     const sig = clips.join('|') + '#' + (this._currentClip(this._animator) || '');
     if (sig !== this._clipSig) {
@@ -845,13 +1021,31 @@ export class SceneEditor {
     this._clipSig = '';
     this._syncAnimSection();
   }
+  /** Re-register an animator suspended by pause (switch/dispose/resume). */
+  _restoreAnim() {
+    const held = this._animSuspended;
+    if (!held) return;
+    this._animSuspended = null;
+    try { this.engine?.addAnimator?.(held.animator, held.entity); } catch { /* engine gone */ }
+  }
   _setAnimPaused(paused) {
     const a = this._animator;
     if (!a) return;
     try {
-      if (paused && typeof a.pause === 'function') a.pause();
-      else if (!paused && typeof a.resume === 'function') a.resume();
-      else if (!paused && typeof a.play === 'function' && this._currentClip(a)) a.play(this._currentClip(a));
+      if (paused && typeof a.pause === 'function') { a.pause(); return; }
+      if (!paused && typeof a.resume === 'function') { a.resume(); return; }
+      // Four.js Animator has no pause(): for an engine-registered animator
+      // the honest pause is unregistering it (engine ticks the registry);
+      // resume re-registers with the same bound entity. A lone animator is
+      // ticked by the editor itself, so _animPlaying already gates it.
+      if (paused && this._animRegistered && !this._animSuspended &&
+          typeof this.engine?.removeAnimator === 'function') {
+        this.engine.removeAnimator(a);
+        this._animSuspended = { animator: a, entity: this._animEntity || this.selected };
+      } else if (!paused && this._animSuspended) {
+        this._restoreAnim();
+        this._animRegistered = true; // engine ticks it again; don't double-step
+      }
       if ('paused' in a) a.paused = paused;
       if ('playing' in a) a.playing = !paused;
     } catch { /* animator manages itself */ }
@@ -904,7 +1098,8 @@ export class SceneEditor {
     this._onMove = (e) => {
       const d = this._drag;
       if (!d || !this.selected || (d.id != null && e.pointerId !== d.id)) return;
-      const dx = e.clientX - d.x, dy = e.clientY - d.y;
+      const dx = clamp(num(e.clientX - d.x), -4000, 4000);
+      const dy = clamp(num(e.clientY - d.y), -4000, 4000);
       const fine = e.shiftKey ? 0.25 : 1;
       const ent = this.selected;
       if (this.mode === 'move') {
@@ -920,7 +1115,7 @@ export class SceneEditor {
         const along = e.altKey ? fwd : up;
         const amt = e.altKey ? -dy : -dy;
         ent.position = [0, 1, 2].map((i) =>
-          d.pos[i] + (right[i] * dx + along[i] * amt) * perPx);
+          clamp(num(d.pos[i]) + (right[i] * dx + along[i] * amt) * perPx, -1e6, 1e6));
       } else if (this.mode === 'rotate') {
         const view = this.engine?.camera?.view;
         const right = view ? [view[0], view[4], view[8]] : [1, 0, 0];
@@ -946,14 +1141,19 @@ export class SceneEditor {
         if (hit) this.select(hit);
       }
     };
+    this._onCancel = () => { this._drag = null; this._downAt = null; };
     canvas?.addEventListener?.('pointerdown', this._onDown, true);
     window.addEventListener('pointermove', this._onMove, true);
     window.addEventListener('pointerup', this._onUp, true);
+    window.addEventListener('pointercancel', this._onCancel, true);
+    window.addEventListener('blur', this._onCancel);
     this._unbind = () => {
       window.removeEventListener('keydown', this._onKey);
       canvas?.removeEventListener?.('pointerdown', this._onDown, true);
       window.removeEventListener('pointermove', this._onMove, true);
       window.removeEventListener('pointerup', this._onUp, true);
+      window.removeEventListener('pointercancel', this._onCancel, true);
+      window.removeEventListener('blur', this._onCancel);
     };
   }
 
@@ -968,17 +1168,16 @@ export class SceneEditor {
     if (!this.visible) return;
     // Selection ring follows the projected entity every frame.
     if (this.selected && this._ring) {
+      if (this.selected._dirty) {
+        try { this.engine?.scene?.evaluate?.(); } catch { /* stale ok */ }
+      }
       const p = this._project(this._worldPos(this.selected));
       if (p) {
-        this._ring.style.display = '';
-        this._ring.style.left = `${p.x}px`;
-        this._ring.style.top = `${p.y}px`;
-        const label = this._ring.firstChild;
-        if (label && label.textContent !== (this.selected.name || '')) {
-          label.textContent = this.selected.name || '';
-        }
-      } else this._ring.style.display = 'none';
-    } else if (this._ring) this._ring.style.display = 'none';
+        setDisplay(this._ring, '');
+        this._ring.style.transform = `translate(${p.x}px, ${p.y}px)`;
+        setText(this._ring.firstChild, this.selected.name || '');
+      } else setDisplay(this._ring, 'none');
+    } else if (this._ring) setDisplay(this._ring, 'none');
     if (t - this._lastSync > 400) {
       this._lastSync = t;
       this.refresh();
@@ -1030,17 +1229,19 @@ export class SceneEditor {
         continue;
       }
       if (!e.mesh) {
-        lines.push(`// ${e.name || 'Entity'}: empty entity (no mesh/light) — skipped`);
+        lines.push(`// ${String(e.name || 'Entity').replace(/[\r\n]+/g, ' ')}: empty entity (no mesh/light) — skipped`);
         continue;
       }
       const geo = this._geoName(e);
-      let scale = [...(e.scale || [1, 1, 1])];
+      let scale = Array.isArray(e.scale) ? [...e.scale] : [1, 1, 1];
       if (!geo.known) {
         approximated = true;
         // Unknown baked geometry: fold its AABB into a unit Cube's scale so
         // the exported blockout keeps roughly the right size.
         const aabb = e.mesh.geo?.aabb;
-        if (aabb) scale = scale.map((v, i) => v * Math.max(0.001, (aabb[1][i] - aabb[0][i]) || 1));
+        if (Array.isArray(aabb?.[0]) && Array.isArray(aabb?.[1])) {
+          scale = scale.map((v, i) => num(v, 1) * Math.max(0.001, num(aabb[1][i] - aabb[0][i], 1) || 1));
+        }
       }
       const m = e.mesh.material || {};
       const mat = [
@@ -1048,7 +1249,7 @@ export class SceneEditor {
         `metallic: ${fmt(m.metallic ?? 0)}`,
         `roughness: ${fmt(m.roughness ?? 0.55)}`,
       ];
-      const emissive = m.emissive || [0, 0, 0];
+      const emissive = Array.isArray(m.emissive) ? m.emissive : [0, 0, 0];
       if (emissive.some((c) => c > 0.001) && (m.emissiveIntensity ?? 1) > 0) {
         mat.push(`emissive: ${arr(emissive)}`, `emissiveIntensity: ${fmt(m.emissiveIntensity ?? 1)}`);
       }
@@ -1090,7 +1291,12 @@ export class SceneEditor {
       fn = mod.exportGLB || mod.default;
     }
     if (typeof fn !== 'function') throw new Error('exportGLB not found in src/gltf.js');
-    return fn(this._entities(), this.engine);
+    const data = await fn(this._entities(), this.engine);
+    const size = data?.byteLength ?? data?.size ?? data?.length;
+    if (!data || !Number.isFinite(size) || size === 0) {
+      throw new Error('GLB exporter returned no data');
+    }
+    return data;
   }
   async _exportGLBUI() {
     this._glbBtn.disabled = true;

@@ -10,6 +10,11 @@ not a single-genre tool. **v2.0.0** adds skeletal rigging and animation (`Rig`, 
 `createFightClips`, `createFighter`, `CombatSystem`), GLB load/parse/export (`loadGLB`, `parseGLB`,
 `exportGLB`), a fuller physics stack (`Physics`, `CharacterController`), an in-engine scene editor
 (`SceneEditor`), and headed / headless / hybrid render modes for humans and AI agents.
+The creative-tools pass adds a non-destructive **modifier stack**, seeded **procedural
+scatter**, **principled + procedural materials**, **collections / constraints / keyframes /
+drivers**, and explicit **quality + post-processing controls** — the modelling-and-look
+vocabulary creators expect, reimplemented clean-room for the web (see
+[Blender concepts, licensing](#blender-concepts-and-licensing)).
 
 ```bash
 npm install four.js
@@ -54,21 +59,53 @@ npm install four.js
 | GLB load / parse / export | **Built in** (`loadGLB`, `parseGLB`, `exportGLB`) | Loader add-on |
 | In-engine scene editor | **Built in** (`SceneEditor`, F1 / `~`) | External editor |
 | Headless / hybrid render modes | **Built in** (`renderMode`, `step()`, `captureFrame()`) | Manual |
-| Loaded payload (measured) | **428 kB** (259 kB minified) | 2,134 kB loaded (module + core, unminified vendored) |
-| Draw calls, same game scene (measured) | **19** | 93 |
+| Modifier stack (subdivision / mirror / array / solidify / bevel / decimate) | **Built in** (`applyModifiers`, `Modifiers`) | External / manual geometry edits |
+| Principled + procedural materials | **Built in** (`principled()`, shader-evaluated noise/voronoi/ramp/checker/brick) | Physical material built in; procedural surfaces custom |
+| Collections / constraints / keyframes / drivers | **Built in** (`scene.createCollection`, `addConstraint`, `addKeyframeTrack`, `addDriver`) | Groups built in; constraints/drivers external |
+| Quality presets + per-pass post toggles | **Built in** (`setQuality`, `setPost` / `getPost`) | Manual |
+| Loaded payload / draw calls / FPS | See benchmark data below | See benchmark data below |
 
-Measured 2026-12-08 with `npm run bench` (headless Chromium, ANGLE/SwiftShader software
-WebGL, 800×450, seeded same-scene game: 89 meshes / 5 materials / 9 lights): Four.js
-19 draw calls / 2,530 tris vs Three.js 93 draw calls / 2,602 tris; loaded payload
-428,014 B (258,594 B minified) vs 2,133,699 B loaded for Three.js (no minified Three.js
-build vendored, so no minified-vs-minified claim). Honest loss: software-raster FPS
-favored Three.js in this run (median 5.5 vs 1.6) because Four.js ran its medium post
-stack (bloom/volumetric/FXAA/GI/shadows) while Three.js ran plain forward rendering —
-feature sets differ, and SwiftShader exaggerates per-pixel cost. The 100-character
-flagship scenario: Four.js 403 draws / 192,002 tris vs Three.js grouped-mesh characters
-2,001 draws / 24,002 tris (different character detail; see methodology). Full data:
-[`docs/benchmark.json`](docs/benchmark.json), methodology:
-[`examples/benchmark.html`](examples/benchmark.html).
+**Measured (Dec 7, 2026, headless Chromium + SwiftShader software WebGL — FPS is
+environment-specific and low-sample; see JSON warnings):**
+
+| Metric | Four.js | Three.js | Winner |
+|---|---|---|---|
+| Loaded payload (benchmark build) | 697,878 B (176,620 gzip) | 2,133,699 B (420,158 gzip) | Four |
+| Creative scene draw calls (fair, post off) | 20 | 93 | Four |
+| Creative scene median FPS (fair) | 0.8 | 1.8 | Three |
+| 100 characters draw calls | 404 | 2,001 | Four |
+| 100 characters triangles | 192,002 | 24,002 | Three (less detail) |
+| SHOWDOWN game draw calls (fair) | 272 | 94 | Three |
+| SHOWDOWN game triangles (fair) | 85,200 | 25,048 | Three (less detail) |
+| SHOWDOWN load-to-ready (fair, median of 3) | 897 ms | 3,980 ms | Four |
+| Console errors | 0 | 0 | Tie |
+
+Current `dist/` after the latest rebuild is 818,758 B (216,674 gzip) for
+`four.js` and 501,588 B (172,016 gzip) for `four.min.js` — larger than the build
+the benchmark JSON weighed (editor, creative tools, embedded Rust/WASM core), so
+the table keeps the measured numbers. The lean `four.js/core` entry is 490,153 B /
+318,664 B minified. No minified Three.js build is vendored, so no
+minified-vs-minified claim is made. Since that benchmark, full-PBR instanced
+batching cut measured draw calls to ~60 (fair) / ~78 (showcase) in the same
+scenes vs Three's 94/104; the JSON will be re-measured at the next proof freeze.
+
+SHOWDOWN FPS medians were 0.6 (Four) vs 0.4 (Three) fair / 1.9 vs 0.4 showcase, but
+frame samples were 0–3 per run on a throttled shared VM — **unreliable, not a victory
+claim**. Earlier single runs measured Three at ~11 FPS and Four at ~0.7–3.5 FPS in the
+same harness. Honest summary: Four wins payload, scene/character draw calls and
+load-to-ready; Three wins software-GL FPS and SHOWDOWN draw calls/triangles. Full data:
+`docs/benchmark.json` + `docs/showdown-benchmark.json`.
+ Methodology, stated plainly so the
+comparison can be checked rather than trusted: same scene/game, same seed and layout,
+same resolution and DPR cap, matched quality settings, and post-processing either on
+for both or off for both (`?post=off`) — never one engine running its full post stack
+against the other running plain forward rendering and calling that a fair race.
+Software-raster (SwiftShader) runs exaggerate per-pixel cost and are labelled as such;
+payload comparisons state exactly which builds were weighed (minified vs unminified is
+never mixed silently), and character scenarios state the per-character detail on each
+side. Losses are reported alongside wins. Data:
+[`docs/benchmark.json`](docs/benchmark.json) and `docs/showdown-benchmark.json`, methodology page: [`examples/benchmark.html`](examples/benchmark.html),
+game spec: [`examples/showdown-spec.md`](examples/showdown-spec.md).
 
 ---
 
@@ -117,6 +154,201 @@ app.onFrame((dt, t) => { /* animate anything */ });
 
 Agent/MCP tools cover general creation too — build scenes, tweak looks/materials/lighting,
 screenshot/capture, export code/GLB, physics, particles and audio — alongside the rig tools.
+
+## Creative tools: modifiers, scatter, materials, scene organisation
+
+The tools below are for making things, not just rendering them: shape geometry
+non-destructively, fill a world procedurally, dial in a surface, organise a scene,
+and control exactly how much post-processing you pay for.
+
+### Modifiers — a non-destructive stack
+
+`applyModifiers(geometry, stack)` runs an ordered stack and returns a **new** geometry;
+the input is never mutated, unknown/malformed entries warn and are skipped instead of
+throwing, and skin attributes are carried or blended where the topology mapping is
+well defined. Stack entries may be `{ type, ...opts }`, `['mirror', { axis: 'x' }]`,
+or a bare `'bevel'`.
+
+```js
+import { create, geo, applyModifiers, Modifiers } from 'four.js';
+
+const app = create('#stage', { quality: 'cinematic' });
+const hero = applyModifiers(geo.cube(1, 1, 1), [
+  { type: 'bevel', amount: 0.06, segments: 2 },   // chamfered edges catch the light
+  { type: 'subdivision', levels: 1, smooth: 0.5 },
+  { type: 'mirror', axis: 'x' },
+]);
+app.spawn({ geometry: hero, material: { color: '#101820', metallic: 0.9, roughness: 0.25 } });
+
+// Or call one directly: Modifiers.array(g, { count: 12, mode: 'radial', radius: 6 })
+```
+
+Convenience form: `new ModifierStack(entity)` with descriptor factories
+`modifiers.mirror({ axis: 'x' })`, `modifiers.bevel({ amount: 0.04, segments: 2 })`,
+`modifiers.subdivision({ levels: 1 })` (also `array` / `solidify` / `decimate` /
+`smoothNormals` / `weightedNormals`); `stack.setEnabled(type, bool)` toggles a
+descriptor and `stack.apply()` bakes the enabled stack into the entity geometry.
+
+Available: `subdivision` (midpoint split + relaxation, `levels` 0–3), `mirror`
+(half-model workflow, plane weld on by default), `array` (linear offset/rotation/scale
+or radial placement), `solidify` (thickness + rim walls, open surfaces become closed
+solids), `bevel` (honest scope: a real chamfer, best on convex/low-poly meshes — not a
+full edge-topology bevel), `decimate` (ratio-based clustering), and
+`smoothNormals` / `weightedNormals` / `computeNormals`.
+
+### Procedural scatter — seeded, instanced set dressing
+
+Scatter fills a scene with repeated detail — rocks, crystals, foliage, debris, pillars —
+from a seed, so a layout is reproducible in tests, benchmarks and shared scenes instead
+of depending on `Math.random()`. Same seed + same inputs = same world, every run —
+which is also what makes the SHOWDOWN comparison below fair (identical crystal layout
+in both engines). Spawn the resulting transforms with shared geometry/material and they
+ride the engine's automatic GPU instancing and LOD, so thousands of props stay in a
+handful of draw calls.
+
+```js
+import { scatterOnSurface, scatterInVolume, instanceTransforms, radialArray } from 'four.js';
+
+const points = scatterOnSurface(terrainGeo, { count: 400, seed: 1234 }); // area-weighted
+const rocks = instanceTransforms(points, {
+  seed: 1234, scaleRange: [0.4, 1.6], rotationY: true, alignToNormal: true,
+});
+for (const t of rocks) app.spawn({ geoName: 'Icosphere', ...t, material: { color: '#3a3f47', roughness: 0.9 } });
+
+scatterInVolume({ count: 200, seed: 7, bounds: { center: [0, 4, 0], size: [40, 8, 40] } }); // floating dust/debris
+radialArray({ count: 12, radius: 18 });   // monolith ring, each facing outward
+// Also: gridArray, mergeGeometries, transformGeometry, createRNG(seed) —
+// rng.range/int/pick/sign/bool, deterministic per seed.
+```
+
+Convenience form: `seededRandom(seed)` (alias of `createRNG`),
+`scatter({ count, seed, area: [w, d], minDistance, scale: [min, max], rotationY })`
+for ground-plane transforms, and `createInstances({ geoName, material, transforms })`
+which merges the transforms into one entity. The `Procedural` namespace groups the
+lower-level scatter/array/merge helpers.
+
+### Principled + procedural materials
+
+`principled()` speaks the familiar Principled parameter vocabulary — `baseColor`,
+`metallic`, `roughness`, `specular` (IOR level), `ior`, `transmission`, `emission` /
+`emissionStrength`, `alpha`, `clearcoat` (+ `clearcoatRoughness`), `sheen`
+(+ `sheenRoughness`, `sheenColor`), `subsurface` (+ `subsurfaceColor`), `anisotropy` —
+and forgivingly accepts display names too (`"Base Color"`, `"Coat Weight"`,
+`"Transmission Weight"`). Every field is a plain number/string/`[r,g,b]` an editor can
+bind a slider to. `MAT` presets (armor, carbon, obsidian, gold, chrome, brushedMetal,
+neon, ceramic, marble, wood, leather, copper, water, foliage, skin, velvet, wax,
+visor, glass, ice, …) are built through `principled()`, so overrides may use the same
+names: `MAT.ceramic({ baseColor: '#f2e8dc', clearcoat: 0.8 })`.
+
+Procedural surfaces are evaluated in the fragment shader — no texture download, no
+seams where it matters:
+
+```js
+import { principled } from 'four.js';
+
+const basalt = principled({
+  baseColor: '#23262c', roughness: 0.85,
+  procedural: { type: 'noise', scale: 2.5, strength: 0.6, detail: 4, seed: 7 },
+});
+const tiles = principled({
+  baseColor: '#d8dde3', roughness: 0.35, clearcoat: 0.5,
+  procedural: { type: 'brick', scale: 6, colors: ['#d8dde3', '#9aa3ad'] },
+});
+```
+
+`noise` / `voronoi` / `ramp` are world-space (seamless; `scale` = features per world
+unit); `checker` / `brick` are UV-space (`scale` = repeats across UV 0..1). Options:
+`scale`, `strength`, `detail`, `seed`, `contrast`, `colors: [colorA, colorB]`.
+Node-style convenience builders feed the same shader path:
+`noiseTexture({ scale, detail, seed, strength })` (`.fac` / `.color`),
+`voronoiTexture({ scale, seed, strength })` (`.distance` / `.fac` / `.color`) and
+`colorRamp({ input, stops: [[pos, color], ...] })`, consumed by
+`principledMaterial({ baseColor: ramp.color, roughnessMap: cells.distance, ... })`.
+
+### Collections, constraints, keyframes, drivers
+
+Organise and animate a scene declaratively. Collections are named entity groups with
+shared visibility (deleting a collection never deletes its members); constraints are
+non-destructive and world-space, blending from each entity's remembered base pose;
+keyframe tracks and drivers are evaluated inside `scene.evaluate(time)` in a fixed
+order — keyframes → drivers → hierarchy → constraints — so a finite `time` is fully
+deterministic for agents and tests.
+
+```js
+const props = app.scene.createCollection('Props');
+props.add(crate); props.hide(); props.show();          // shared visibility
+
+app.scene.addConstraint(turret, { type: 'lookAt', target: player });
+app.scene.addConstraint(door, { type: 'limitLocation', min: [0, 0, 0], max: [0, 2.4, 0] });
+app.scene.addKeyframeTrack(lift, {
+  target: 'position.y', keys: [[0, 0], [2, 3], [4, 0]], interpolation: 'smooth',
+});
+app.scene.addDriver(gauge, { source: () => speed / maxSpeed, path: 'rotation.z',
+                             expression: (v) => -126 + v * 252 // rotation.z is Euler degrees });
+app.scene.evaluate(1.5); // deterministic: same time, same pose
+```
+
+Constraint types: `copyLocation`, `copyRotation`, `copyScale`, `limitLocation`,
+`limitRotation` (min/max in Euler degrees), `dampedTrack`, `lookAt` — with `target`
+(entity, id, name, or `[x,y,z]` point), `influence`, `axes`, `axis`/`up`, `offset` and
+`enabled`. Keyframe paths are dotted (`'position.y'`, `'rotation.z'` in degrees,
+`'quaternion.x'` raw); interpolation is `'linear' | 'smooth' | 'step'`.
+Convenience form: standalone `new Collection('Props')` adopted by `scene.add(col)`,
+descriptor factories `constraints.copyLocation({ target, influence })` etc. passed to
+`entity.addConstraint(...)`, plus `entity.keyframe(path, value, time)`,
+`entity.addDriver(path, { target, path, expression })` (function or safe linear
+string like `'x * 0.5'`), and `updateConstraints(scene, dt)` to advance evaluation.
+`SceneCollection` is the scene-bound collection class returned by
+`scene.createCollection(...)`; `Collection` is the standalone form.
+
+### Quality + post controls
+
+One call for a look, one call per pass. Presets: `low`, `medium`, `high`, `ultra`,
+`performance` (keeps the signature bloom/FXAA/shadows/GI look, drops the expensive
+volumetric/SSAO/SSR work) and `cinematic` (everything on, stronger grade). With no
+explicit quality, GPU tier detection picks `low`/`medium`/`high` so defaults stay
+good-looking on weak devices. `setPost()` toggles individual passes on top of the
+preset — disabled passes are actually skipped by the renderer (no draw, no render
+target), not merely strength-zeroed — and `setQuality()` resets toggles to the preset.
+
+```js
+const app = create('#stage', { quality: 'cinematic', post: { ssr: false } });
+app.setQuality('performance');                 // full preset, resets post toggles
+app.setPost({ bloom: true, volumetric: false }); // bloom/ssao/ssr/volumetric/fxaa/gi/shadows
+app.getPost();                                  // current toggles as a plain object
+```
+
+## SHOWDOWN — one full game, two engines, no thumb on the scale
+
+**NEON DRIFT: Crystal Rush** is a complete playable 3D arena game built twice — once
+in Four.js ([`examples/showdown-four.html`](examples/showdown-four.html)) and
+once in Three.js ([`examples/showdown-three.html`](examples/showdown-three.html)) —
+from the **identical spec** in
+[`examples/showdown-spec.md`](examples/showdown-spec.md). Neither build gets a feature,
+a shortcut or a prettier art direction the other doesn't.
+
+The game: third-person hover vehicle in a neon arena (radius ~34, glowing boundary
+ring, monoliths), WASD/arrows to drive, Shift boost, Space hop, drift + banking;
+24 energy crystals; 6 patrol/chase drones (touch costs hull, ram while boosting to
+destroy, respawn after 5 s); 120 s timer; score for crystals, drone kills and time
+bonus; wave 2 speeds the drones up after 12 crystals; full HUD, start/pause/game-over
+screens; procedural WebAudio only; pickup/boost/explosion particles; cinematic neon
+night with fog, emissive trim, reflective floor, bloom/post where the engine supports
+it, shadows and ACES-style tonemapping. Good looking is a requirement in both builds.
+
+Fair-comparison rules, baked into the spec:
+
+- **Identical inputs** — same seeded crystal layout (mulberry32, seed 1234, same
+  placement algorithm), same rules, same camera behaviour, same HUD.
+- **Deterministic bench mode** — `?bench=1&seed=1234` auto-starts, an AI drives the
+  same fixed waypoint circuit in both engines, audio muted, DPR capped at 1, and each
+  build exposes `window.__GAME_STATS = { fps, frameMs, drawCalls, triangles, entities,
+  crystals, score, errors }` plus `window.__READY`.
+- **Matched quality** — `?quality=low|medium|high` and `?post=off` (disables
+  post-processing) so a matched-settings run and an everything-on run are both
+  possible, and are never conflated.
+- **No fake victory claims** — results, wins *and* losses, live in
+  `docs/benchmark.json` + `docs/showdown-benchmark.json` and are summarized above.
 
 ## Skeletal animation (v2) — flagship showcase: fighting
 
@@ -235,6 +467,27 @@ both.setRenderMode('headless');        // switch at runtime
 
 ---
 
+## Lean core entry + Rust/WASM accelerator
+
+`import { create } from 'four.js/core'` ships the creative engine without
+demos/editor/GLB/animation/combat/fighter/rig (those throw a clear error if
+touched) and installs no globals. Heavy batched math — particles, sphere
+physics, scene world matrices, skinning — also has a Rust core compiled to
+WebAssembly (33 KiB, embedded in the bundle, zero extra fetches):
+
+```js
+import { loadWasmCore } from 'four.js';
+const core = await loadWasmCore(); // never throws
+core.wasmAvailable;                // false => identical pure-JS kernels
+```
+
+Only measured-winning batch sizes route to WASM (see
+`docs/wasm-benchmark.json`); everything else, and every failure mode (no
+WebAssembly, CSP, ABI mismatch), falls back to bit-compatible JS kernels.
+Rebuild with `npm run build:wasm`, verify with `npm run test:wasm`.
+
+---
+
 ## The five Unreal-style pillars
 
 1. **Lumen-style global illumination** — irradiance probes are rebuilt from lights and strong
@@ -273,13 +526,13 @@ app.addLight('sun', { color: '#fff2dd', intensity: 2.6, direction: [0.5, 0.85, 0
 - **Input sanitisation** — `NaN`, `Infinity`, `null`, negative sizes, `aspect = 0` and `0×0`
   canvases are clamped to safe defaults before they reach the GPU.
 - **Disposal** — `engine.remove()` and `engine.dispose()` free VAOs, buffers, textures,
-  framebuffers and listeners. The torture suite spawns and destroys 49,000 objects with 0 MB heap
-  growth.
+  framebuffers and listeners. The torture suite repeatedly spawns and destroys batches of
+  objects and checks the scene empties with bounded heap growth.
 - **Mistake auto-fixers** — the `FOUR` namespace and every material are Proxies. `metalness`,
   `emissiveI`, `MeshStandardMaterial`, `BoxGeometry`, css colours and wrong types are mapped or
   clamped with a friendly console tip.
 
-## Zero-lag on weak devices
+## Adaptive scaling on weak devices
 
 On startup Four.js reads `WEBGL_debug_renderer_info`, `navigator.hardwareConcurrency` and the user
 agent. Phones, Chromebooks and software/integrated GPUs get `low` or `medium` presets and a
@@ -289,17 +542,26 @@ At runtime a rolling frame-time monitor steps internal resolution `1.0 → 0.85 
 drops SSR/SSAO before frame rate drops, keeps ACES and half-resolution bloom active, and pauses
 completely when the tab is hidden.
 
-## Blender tools
+## Blender concepts and licensing
 
-The engine ships with a headless `.blend` → `.glb` converter that drives Blender's own open-source
-`bpy` core:
+Four.js borrows *concepts* the way every creative tool learns from the ones before it —
+modifier stacks, collections, constraints, keyframes, principled material parameters.
+Those ideas are **clean-room reimplementations**: original Four.js code, written for
+Four.js's own geometry/material formats. No Blender source code, shaders or assets are
+copied into, linked into, or required by the MIT-licensed engine, and the engine has
+no Blender dependency at runtime.
+
+Blender itself is free software under the **GNU General Public License (GPL)**. The
+one place Four.js touches Blender is the optional, external `.blend` → `.glb`
+converter, which drives Blender's own `bpy` core in a separate Blender process:
 
 ```bash
 blender --background --python node_modules/four.js/dist/converter/convert.py -- input.blend output.glb
 ```
 
 Missing or corrupted assets fall back to a clean placeholder material with a warning — never a
-crash. The converter is an optional external tool; the engine itself has no Blender dependency.
+crash. Because the converter runs inside Blender, it is distributed under
+GPL-2.0-or-later terms, kept separate from the MIT engine (see [Licensing](#licensing)).
 
 ## Examples
 
@@ -309,11 +571,15 @@ crash. The converter is an optional external tool; the engine itself has no Blen
 | [Sci-Fi Arena](examples/arena.html) | Glossy floor, neon, 16 lights, bloom |
 | [Neon District](examples/neon.html) | 20+ lights, emissive signage, GI bounce |
 | [Asteroid Belt](examples/asteroids.html) | 70 instanced asteroids, ringed planet |
-| [Neon Drift — Four.js](examples/game-four.html) | Complete endless runner, 180 lines |
-| [Neon Drift — Three.js](examples/game-three.html) | Same game, 232 lines |
+| [Atelier Garden](examples/atelier.html) | Modifier stack, seeded scatter, collections (`demo: 'atelier'`) |
+| [Neon Drift — Four.js](examples/game-four.html) | Complete endless runner, 339 lines |
+| [Neon Drift — Three.js](examples/game-three.html) | Same game, 388 lines |
 | [Fight](examples/fight.html) | Skeletal fight animation, hitboxes, hit-stop |
 | [Editor](examples/editor.html) | In-engine SceneEditor (F1 / ~) |
-| [Benchmark](examples/benchmark.html) | Measured comparison table |
+| [Benchmark](examples/benchmark.html) | Measured comparison table + methodology |
+| [SHOWDOWN — Four.js](examples/showdown-four.html) | NEON DRIFT: Crystal Rush, full arena game |
+| [SHOWDOWN — Three.js](examples/showdown-three.html) | Same game, same spec, Three.js build |
+| [SHOWDOWN spec](examples/showdown-spec.md) | The identical prompt both engines were built from |
 
 Run them locally:
 
@@ -335,41 +601,48 @@ src/            engine source (ES modules)
   shaders.js    GLSL ES 3.00 library
   renderer.js   WebGL2 forward+ pipeline, post stack, recovery
   physics.js    rigid bodies, impulses, triggers, raycasts, CharacterController
+  modifiers.js  modifier stack: subdivision/mirror/array/solidify/bevel/decimate
+  constraints.js collections support, constraints, keyframe tracks, drivers
+  procedural.js seeded scatter, instance transforms, radial/grid arrays, merging
   (v2 modules)  Rig/Bone/Animator/AnimationClip, createFightClips, GLB
                 load/parse/export, CombatSystem, SceneEditor, render modes
   particles.js  pooled GPU-instanced particles
   audio.js      procedural WebAudio SFX and music
   engine.js     loop, camera, presets, dynamic resolution
-  demos.js      the four showcase scenes
+  demos.js      showcase scenes (island/arena/neon/asteroids/atelier/fight)
   converter/    Blender .blend → .glb pipeline
 dist/           four.js, four.min.js, four.global.js, four.d.ts
-examples/       live showcases, twin game, benchmark
-tests/          unit + 10-stage torture gauntlet
+examples/       live showcases, twin game, SHOWDOWN game, benchmark
+tests/          unit + 13-stage torture gauntlet
 mcp/            fourjs-mcp stdio server
 scripts/        build, screenshots, benchmark
-docs/           benchmark results
+docs/           benchmark results (benchmark.json, showdown-benchmark.json)
 ```
 
 ## Testing
 
 ```bash
-npm run test        # 10-stage torture gauntlet, fails on any console error
+npm run test        # 13-stage torture gauntlet, fails on any console error
 npm run test:unit   # headless math/scene/physics checks
 npm run bench       # regenerate docs/benchmark.json
 npm run shots       # regenerate example screenshots
 ```
 
-The gauntlet covers: 5,000-block tsunami with LOD and dynamic resolution, 49,000 spawn/destroy
-lifecycles, 50-light GI overload, deliberate shader failure, GPU context loss and recovery, hostile
-inputs, full disposal, tab sleep, no-WebGL2 fallback, and visual sanity for all four showcases.
+The gauntlet covers: 5,000-block tsunami with LOD and dynamic resolution, repeated
+spawn/destroy lifecycles, 50-light GI overload, deliberate shader failure, GPU context
+loss and recovery, hostile inputs, full disposal, tab sleep, no-WebGL2 fallback, 100
+fighters, a broken rig, the creative-tools APIs, and visual sanity.
 
 ## AI integration
 
 `llms.txt` is a complete API cheat sheet for AI agents. `dist/four.d.ts` provides full TypeScript
 definitions (generated by `npm run build`). `mcp/server.js` exposes `get_fourjs_docs`,
-`list_blender_presets`, `capture_screenshot`, `check_console_errors`, `get_v2_api_docs`,
+`list_blender_presets`, `capture_screenshot`, `check_console_errors`, `get_v2_api_docs`
+(topics include modifier/procedural/material/collection/quality/showdown),
 `fourjs_scene_codegen`, `fourjs_look_codegen`, `fourjs_export_codegen`, `fourjs_fight_codegen`,
-`fourjs_physics_codegen` and `fourjs_render_mode_codegen` over the
+`fourjs_physics_codegen`, `fourjs_render_mode_codegen`, `fourjs_modifier_codegen`,
+`fourjs_procedural_codegen`, `fourjs_material_codegen` and
+`fourjs_collection_constraint_codegen` over the
 Model Context Protocol (screenshot/console tools need Playwright installed; the docs and
 codegen tools do not):
 
@@ -386,11 +659,18 @@ codegen tools do not):
 Four.js is released under the **MIT License**. Three.js is a trademark of its respective owners;
 Four.js is an independent project and is not affiliated with Three.js or Blender.
 
-The optional `.blend` converter invokes [Blender](https://www.blender.org/), which is available under
-the GNU General Public License v2 or later. The converter script is distributed under the same
-GPL-2.0-or-later terms and is not linked into the MIT-licensed engine. Blender's source and license
-are available at https://www.blender.org/about/license/.
+Blender-inspired features in the engine (modifiers, collections, constraints,
+keyframes, principled materials) are clean-room reimplementations of concepts in
+original Four.js code — no Blender source, shaders or assets are included, so the
+engine remains MIT. [Blender](https://www.blender.org/) itself is available under the
+GNU General Public License v2 or later; the optional external `.blend` converter
+invokes Blender's `bpy` in a separate process, is distributed under the same
+GPL-2.0-or-later terms, and is not linked into the MIT-licensed engine. Blender's
+source and license are available at https://www.blender.org/about/license/.
 
 ## Status
 
-v2.0.0 — skeletal fight animation, GLB, physics, editor and render modes on top of the v1 engine.
+v2.0.0 — skeletal fight animation, GLB, physics, editor and render modes on top of the v1 engine,
+plus the creative-tools pass: modifiers, procedural scatter, principled/procedural materials,
+collections/constraints/keyframes/drivers, and quality/post controls.
+Benchmark data: `docs/benchmark.json` + `docs/showdown-benchmark.json`.

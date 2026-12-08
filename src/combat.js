@@ -61,8 +61,12 @@ export function sphereHit(a, b) {
 }
 
 // Internal overlap with no warning (update loop runs every frame).
+// Squared comparison: coordinates/radii are clamped by shapeOf, so the
+// squares cannot overflow, and this avoids a hypot per pair.
 function overlaps(pa, ra, pb, rb) {
-  return Math.hypot(pa[0] - pb[0], pa[1] - pb[1], pa[2] - pb[2]) <= ra + rb;
+  const dx = pa[0] - pb[0], dy = pa[1] - pb[1], dz = pa[2] - pb[2];
+  const r = ra + rb;
+  return dx * dx + dy * dy + dz * dz <= r * r;
 }
 
 // ---------- Shapes: sphere (default), capsule, box (OBB) ----------
@@ -97,8 +101,13 @@ function shapeOf(box) {
       if (Array.isArray(box.axes) && box.axes.length >= 3 &&
         isVec(box.axes[0]) && isVec(box.axes[1]) && isVec(box.axes[2])) {
         axes = box.axes.slice(0, 3).map((ax, i) => {
-          const l = Math.hypot(ax[0], ax[1], ax[2]);
-          return l > 1e-9 ? [ax[0] / l, ax[1] / l, ax[2] / l] : IDENTITY_AXES[i];
+          // Scale first: hypot(1e308, ...) is Infinity and ax/Infinity
+          // silently collapsed the axis to the zero vector.
+          const m = Math.max(Math.abs(ax[0]), Math.abs(ax[1]), Math.abs(ax[2]));
+          if (!(m > 1e-9)) return IDENTITY_AXES[i];
+          const sx = ax[0] / m, sy = ax[1] / m, sz = ax[2] / m;
+          const l = Math.hypot(sx, sy, sz);
+          return [sx / l, sy / l, sz / l];
         });
       }
       const boundR = Math.hypot(half[0], half[1], half[2]);
@@ -258,6 +267,7 @@ export class CombatSystem {
     this.hitCooldown = Math.min(3600, Math.max(0, finite(opts.hitCooldown, 0)));
     this._onHitCb = typeof opts.onHit === 'function' ? opts.onHit : null;
     this.fighters = new Map(); // id -> fighter
+    this._fighterSet = new Set(); // live-membership check during update()
     this._fighterList = null; // cached values array for update()
     this.time = 0;
     // hitbox object -> { wasActive, activation, seenStamp, hits: Map<defender, time> }
@@ -280,7 +290,16 @@ export class CombatSystem {
       warn(`fighter "${id}" onHit is not a function; ignoring it.`);
       fighter = { ...fighter, onHit: undefined };
     }
+    const replaced = this.fighters.get(id);
     this.fighters.set(id, fighter);
+    if (!(this._fighterSet instanceof Set)) this._fighterSet = new Set(this.fighters.values());
+    else {
+      this._fighterSet.add(fighter);
+      // Same object may still be registered under another id.
+      if (replaced && replaced !== fighter && ![...this.fighters.values()].includes(replaced)) {
+        this._fighterSet.delete(replaced);
+      }
+    }
     this._fighterList = null;
     return fighter;
   }
@@ -302,13 +321,23 @@ export class CombatSystem {
   /** Remove a fighter by id (or by fighter object). Returns true if removed. */
   unregister(id) {
     const key = id && typeof id === 'object' ? id.id : id;
+    const fighter = this.fighters.get(key);
     const removed = this.fighters.delete(key);
-    if (removed) this._fighterList = null;
+    if (removed) {
+      this._fighterList = null;
+      if (this._fighterSet instanceof Set && ![...this.fighters.values()].includes(fighter)) {
+        this._fighterSet.delete(fighter);
+      }
+    }
     return removed;
   }
 
   getFighter(id) { return this.fighters.get(id) || null; }
-  clear() { this.fighters.clear(); this._fighterList = null; }
+  clear() {
+    this.fighters.clear();
+    if (this._fighterSet instanceof Set) this._fighterSet.clear();
+    this._fighterList = null;
+  }
   get size() { return this.fighters.size; }
 
   _hitboxState(hitbox) {
@@ -332,7 +361,15 @@ export class CombatSystem {
       const step = Math.min(10, Math.max(0, finite(dt, 0)));
       if (!Number.isFinite(dt)) warn('update(dt) got a non-finite dt; treating it as 0.');
       else if (dt < 0) warn('update(dt) got a negative dt; treating it as 0.');
+      // Public fields mutated to NaN must not leak into events (NaN damage
+      // turned defender.hp NaN; NaN cooldown re-hit every frame).
+      this.defaultDamage = Math.min(1e9, Math.max(0, finite(this.defaultDamage, 10)));
+      this.hitCooldown = Math.min(3600, Math.max(0, finite(this.hitCooldown, 0)));
+      if (!Number.isFinite(this.time) || this.time < 0) this.time = 0;
       this.time += step;
+      if (!(this._fighterSet instanceof Set) || this._fighterSet.size !== this.fighters.size) {
+        this._fighterSet = new Set(this.fighters.values());
+      }
       if (!this._fighterList || this._fighterList.length !== this.fighters.size) {
         this._fighterList = [...this.fighters.values()];
       }
@@ -356,12 +393,14 @@ export class CombatSystem {
       }
 
       for (const attacker of fighters) {
+        if (!this._fighterSet.has(attacker)) continue;
         const hitboxes = attacker.rig?.hitboxes;
         if (!Array.isArray(hitboxes)) {
           if (hitboxes !== undefined) warn(`fighter "${attacker.id}" rig.hitboxes is not an array; skipping.`);
           continue;
         }
         for (const hitbox of hitboxes) {
+          if (!this._fighterSet.has(attacker)) break;
           if (!hitbox || typeof hitbox !== 'object') continue;
           const state = this._hitboxState(hitbox);
           // Explicit re-arm via setHitboxActive() bumps the stamp.
@@ -378,6 +417,10 @@ export class CombatSystem {
           const cooldown = Math.min(3600, Math.max(0, finite(hitbox.cooldown, this.hitCooldown)));
 
           for (const defender of fighters) {
+            // An onHit callback may deactivate this hitbox or unregister a
+            // fighter mid-update; neither may keep landing hits this frame.
+            if (hitbox.active === false || !this._fighterSet.has(attacker)) break;
+            if (!this._fighterSet.has(defender)) continue;
             if (defender === attacker || defender.rig === attacker.rig) continue;
             if (defender.id !== undefined && defender.id !== null && defender.id === attacker.id) continue;
             if (!this.friendlyFire
@@ -529,7 +572,13 @@ function attachOne(rig, kind, spec) {
     if (!box) return null; // rig already warned about the invalid bone
   } else {
     // Plain-object rig fallback (no Rig class): keep the same box shape.
-    const list = kind === 'hit' ? (rig.hitboxes ??= []) : (rig.hurtboxes ??= []);
+    let list;
+    try {
+      list = kind === 'hit' ? (rig.hitboxes ??= []) : (rig.hurtboxes ??= []);
+    } catch {
+      warn(`rig.${kind}boxes is read-only; cannot attach "${name}".`);
+      return null;
+    }
     if (!Array.isArray(list)) { warn(`rig.${kind}boxes is not an array; cannot attach "${name}".`); return null; }
     box = {
       bone: spec.bone, boneIndex: -1, radius, offset,
@@ -548,12 +597,17 @@ function attachOne(rig, kind, spec) {
       box.axes = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
       box.radius = Math.hypot(...box.halfExtents);
     }
-    list.push(box);
+    try { list.push(box); } catch {
+      warn(`rig.${kind}boxes is read-only; cannot attach "${name}".`);
+      return null;
+    }
   }
   // The Rig contract does not promise to keep combat fields, so stamp them on.
-  if (spec.damage !== undefined) box.damage = spec.damage;
-  if (spec.knockback !== undefined) box.knockback = spec.knockback;
-  if (kind === 'hit') box.active = false;
+  try {
+    if (spec.damage !== undefined) box.damage = spec.damage;
+    if (spec.knockback !== undefined) box.knockback = spec.knockback;
+    if (kind === 'hit') box.active = false;
+  } catch { warn(`${kind}box "${name}" is read-only; combat fields not stamped.`); }
   return box;
 }
 
@@ -640,10 +694,20 @@ export class ImpactFX {
     this._t = 0;
   }
 
+  // Mutated-to-NaN state must recover instead of wedging hit-stop/shake
+  // (Math.max(NaN, x) is NaN) or emitting a NaN timeScale/offset.
+  _sanitize() {
+    this.hitStopScale = clamp(finite(this.hitStopScale, 0.05), 0, 1);
+    for (const k of ['_stopTimer', '_shakeAmount', '_shakeDuration', '_shakeTimer', '_t']) {
+      if (!Number.isFinite(this[k]) || this[k] < 0) this[k] = 0;
+    }
+  }
+
   /** Freeze gameplay (timeScale -> hitStopScale) for `seconds` of real time. */
   hitStop(seconds) {
     const s = finite(seconds, NaN);
     if (!(s > 0)) { warn('hitStop(seconds) needs a positive number of seconds.'); return this; }
+    this._sanitize();
     this._stopTimer = Math.max(this._stopTimer, Math.min(s, 10));
     return this;
   }
@@ -652,6 +716,7 @@ export class ImpactFX {
   shake(amount, duration = 0.3) {
     const a = finite(amount, NaN), d = finite(duration, NaN);
     if (!(a > 0) || !(d > 0)) { warn('shake(amount, duration) needs positive numbers.'); return this; }
+    this._sanitize();
     this._shakeAmount = Math.max(this._shakeAmount * this._shakeDecay(), Math.min(a, 100));
     this._shakeDuration = Math.max(this._shakeTimer, Math.min(d, 10));
     this._shakeTimer = this._shakeDuration;
@@ -677,6 +742,7 @@ export class ImpactFX {
 
   /** Advance by real (unscaled) dt. Returns { timeScale, shakeOffset:[x,y,z] }. */
   update(realDt) {
+    this._sanitize();
     let dt = finite(realDt, NaN);
     if (!(dt >= 0)) { warn('ImpactFX.update(realDt) needs a non-negative dt; treating it as 0.'); dt = 0; }
     dt = Math.min(dt, 10);

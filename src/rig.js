@@ -33,6 +33,19 @@ function matMul(a, b) { return m4.mul(M4(), a, b); }
 
 function identityInto(o) { return m4.identity(o); }
 
+/** Transform a box offset by a bone world matrix into out. A mutated
+ *  NaN/huge offset keeps the last good world position instead of poisoning
+ *  the box (combat would skip it either way). Module-level: no per-box
+ *  closure allocation in Rig.update(). */
+function putBoxPoint(m, off, out) {
+  if (!finite(off[0]) || !finite(off[1]) || !finite(off[2])) return;
+  const w = m[3] * off[0] + m[7] * off[1] + m[11] * off[2] + m[15] || 1;
+  const x = (m[0] * off[0] + m[4] * off[1] + m[8] * off[2] + m[12]) / w;
+  const y = (m[1] * off[0] + m[5] * off[1] + m[9] * off[2] + m[13]) / w;
+  const z = (m[2] * off[0] + m[6] * off[1] + m[10] * off[2] + m[14]) / w;
+  if (finite(x) && finite(y) && finite(z)) { out[0] = x; out[1] = y; out[2] = z; }
+}
+
 /** Read a raw xyz from array / typed array / {x,y,z}; null when absent. */
 function rawXYZ(v) {
   if (v === undefined || v === null) return null;
@@ -151,6 +164,13 @@ export class Bone {
   get local() { return this.localMatrix; }
   get world() { return this.worldMatrix; }
   resetPose() {
+    const quiet = () => {};
+    if (!Array.isArray(this.bindPosition) || this.bindPosition.length < 3) this.bindPosition = sanitizePosition(this.bindPosition, this.name, quiet);
+    if (!Array.isArray(this.bindRotation) || this.bindRotation.length < 4) this.bindRotation = sanitizeRotation(this.bindRotation, this.name, quiet);
+    if (!Array.isArray(this.bindScale) || this.bindScale.length < 3) this.bindScale = sanitizeScale(this.bindScale, this.name, quiet);
+    if (!Array.isArray(this.position)) this.position = [0, 0, 0];
+    if (!Array.isArray(this.rotation)) this.rotation = [0, 0, 0, 1];
+    if (!Array.isArray(this.scale)) this.scale = [1, 1, 1];
     // In-place: callers may hold references to these arrays.
     for (let i = 0; i < 3; i++) { this.position[i] = this.bindPosition[i]; this.scale[i] = this.bindScale[i]; }
     for (let i = 0; i < 4; i++) this.rotation[i] = this.bindRotation[i];
@@ -160,6 +180,9 @@ export class Bone {
   setPose(pose = {}) {
     if (!isObj(pose)) return this;
     const quiet = () => {};
+    if (!Array.isArray(this.position)) this.position = sanitizePosition(this.position, this.name, quiet);
+    if (!Array.isArray(this.rotation)) this.rotation = sanitizeRotation(this.rotation, this.name, quiet);
+    if (!Array.isArray(this.scale)) this.scale = sanitizeScale(this.scale, this.name, quiet);
     if ('position' in pose || 'translation' in pose) {
       const v = pose.position ?? pose.translation;
       if (isObj(v) && finite(v[0]) && finite(v[1]) && finite(v[2])) {
@@ -229,8 +252,9 @@ export function normalizeSkinWeights(skinIndices, skinWeights, boneCount) {
 
   for (let v = 0; v < vertexCount; v++) {
     if (bones === 0) { note(`vertex ${v}: no bones to skin to`); continue; }
-    const merged = []; // [boneIndex, weight]
+    const slots = []; // valid [boneIndex, weight] before duplicate merging
     let firstValid = -1;
+    let maxW = 0;
     for (let s = 0; s < 4; s++) {
       const rawI = idxIn[v * 4 + s];
       const rawW = wIn[v * 4 + s];
@@ -255,16 +279,26 @@ export function normalizeSkinWeights(skinIndices, skinWeights, boneCount) {
       }
       if (idx >= 0 && firstValid < 0) firstValid = idx;
       if (idx < 0 || w <= 0) continue;
-      const hit = merged.find((m) => m[0] === idx);
-      if (hit) hit[1] += w; else merged.push([idx, w]);
+      slots.push([idx, w]);
+      if (w > maxW) maxW = w;
     }
-    let sum = 0;
-    for (const m of merged) sum += m[1];
-    if (sum <= EPS) {
+    if (!slots.length || !(maxW > 0)) {
       note(`vertex ${v}: zero-sum weights, pinned to bone ${firstValid >= 0 ? firstValid : 0}`);
       indices[v * 4] = firstValid >= 0 ? firstValid : 0;
       weights[v * 4] = 1;
       continue;
+    }
+    // Scale by the largest weight before merging/summing: raw weights like
+    // 1e308+1e308 overflow the sum to Infinity (every normalized weight
+    // became 0), and 1e-320-scale weights underflowed the EPS zero check
+    // (pinned to one bone instead of splitting evenly).
+    const merged = [];
+    let sum = 0;
+    for (const [idx, w] of slots) {
+      const sw = w / maxW;
+      const hit = merged.find((m) => m[0] === idx);
+      if (hit) hit[1] += sw; else merged.push([idx, sw]);
+      sum += sw;
     }
     for (let s = 0; s < Math.min(4, merged.length); s++) {
       indices[v * 4 + s] = merged[s][0];
@@ -305,7 +339,7 @@ export class Rig {
     this._boneMap = new Map();
     this._rootMatrix = identityInto(M4());
     this._rootWarned = false;
-    this._boundsScratch = new Float32Array(0);
+    this._boundsScratch = new Float64Array(0);
     try {
       this._build(isObj(opts) ? opts : {});
     } catch (e) {
@@ -582,7 +616,7 @@ export class Rig {
     if (!min.every(finite)) return;
     this.bounds.min = min;
     this.bounds.max = max;
-    this.bounds.center = min.map((n, k) => (n + max[k]) / 2);
+    this.bounds.center = min.map((n, k) => n / 2 + max[k] / 2);
     this.bounds.radius = Math.hypot(max[0] - min[0], max[1] - min[1], max[2] - min[2]) / 2;
   }
 
@@ -596,11 +630,12 @@ export class Rig {
 
   /** Index of a bone name (or a valid index passed through), else -1. */
   boneIndex(nameOrIndex) {
+    if (!Array.isArray(this.bones)) return -1;
     if (typeof nameOrIndex === 'number') {
       return Number.isInteger(nameOrIndex) && nameOrIndex >= 0 && nameOrIndex < this.bones.length
         ? nameOrIndex : -1;
     }
-    if (typeof nameOrIndex === 'string' && this._boneMap.has(nameOrIndex)) {
+    if (typeof nameOrIndex === 'string' && this._boneMap instanceof Map && this._boneMap.has(nameOrIndex)) {
       return this._boneMap.get(nameOrIndex);
     }
     if (nameOrIndex instanceof Bone) {
@@ -620,11 +655,14 @@ export class Rig {
     for (const key of keys) {
       const entry = pose[key];
       if (entry === null || entry === undefined) continue;
-      const bone = typeof key === 'string' && this._boneMap.has(key)
+      const bone = typeof key === 'string' && this._boneMap instanceof Map && this._boneMap.has(key)
         ? this.bones[this._boneMap.get(key)] : this.getBone(key);
       if (!bone) { this._warn(`setPose: unknown bone "${key}", skipped`); continue; }
       if (!isObj(entry)) { this._warn(`setPose: pose for "${bone.name}" is not an object, skipped`); continue; }
       const warn = (m) => this._warn(m);
+      if (!Array.isArray(bone.position)) bone.position = sanitizePosition(bone.position, bone.name, warn);
+      if (!Array.isArray(bone.rotation)) bone.rotation = sanitizeRotation(bone.rotation, bone.name, warn);
+      if (!Array.isArray(bone.scale)) bone.scale = sanitizeScale(bone.scale, bone.name, warn);
       // Fast path (the per-frame Animator case): finite arrays are copied
       // component-wise into the bone's existing arrays, no allocation.
       if ('position' in entry || 'translation' in entry) {
@@ -659,8 +697,13 @@ export class Rig {
   /** Current pose as { boneName: { position, rotation, scale } } copies. */
   getPose() {
     const out = {};
-    for (const b of this.bones) {
-      const entry = { position: [...b.position], rotation: [...b.rotation], scale: [...b.scale] };
+    for (const b of Array.isArray(this.bones) ? this.bones : []) {
+      if (!b || typeof b.name !== 'string') continue;
+      const entry = {
+        position: Array.isArray(b.position) ? [...b.position] : [0, 0, 0],
+        rotation: Array.isArray(b.rotation) ? [...b.rotation] : [0, 0, 0, 1],
+        scale: Array.isArray(b.scale) ? [...b.scale] : [1, 1, 1],
+      };
       if (b.name === '__proto__') Object.defineProperty(out, b.name, { value: entry, writable: true, enumerable: true, configurable: true });
       else out[b.name] = entry;
     }
@@ -668,7 +711,9 @@ export class Rig {
   }
 
   resetPose() {
-    for (const b of this.bones) b.resetPose();
+    for (const b of Array.isArray(this.bones) ? this.bones : []) {
+      if (b && typeof b.resetPose === 'function') b.resetPose();
+    }
     return this.update();
   }
 
@@ -678,23 +723,73 @@ export class Rig {
    * rig (null resets it to identity; omitting it keeps the last one).
    * Returns this.
    */
+  /** Ensure this.order is a permutation of bone indices; rebuild it
+   *  (parents first, cycles appended) when it was mutated or bones were
+   *  added/removed externally, instead of silently leaving stale matrices. */
+  _validateOrder() {
+    const n = this.bones.length;
+    if (Array.isArray(this.order) && this.order.length === n) {
+      if (!(this._orderStamp instanceof Int32Array) || this._orderStamp.length < n) {
+        this._orderStamp = new Int32Array(n);
+        this._orderGen = 0;
+      }
+      const gen = ++this._orderGen;
+      if (gen >= 2147483647) { this._orderStamp.fill(0); this._orderGen = 1; }
+      let ok = true;
+      for (const i of this.order) {
+        if (!Number.isInteger(i) || i < 0 || i >= n || this._orderStamp[i] === this._orderGen) { ok = false; break; }
+        this._orderStamp[i] = this._orderGen;
+      }
+      if (ok) return;
+    }
+    const children = this.bones.map(() => []);
+    const roots = [];
+    this.bones.forEach((b, i) => {
+      const p = b?.parentIndex;
+      if (Number.isInteger(p) && p >= 0 && p < n && p !== i) children[p].push(i);
+      else roots.push(i);
+    });
+    const order = [];
+    const stack = roots.reverse();
+    const placed = new Uint8Array(n);
+    while (stack.length) {
+      const i = stack.pop();
+      if (placed[i]) continue;
+      placed[i] = 1;
+      order.push(i);
+      const kids = children[i];
+      for (let k = kids.length - 1; k >= 0; k--) stack.push(kids[k]);
+    }
+    for (let i = 0; i < n; i++) if (!placed[i]) order.push(i); // cycle members
+    this.order = order;
+  }
+
   update(rootMatrix) {
+    if (!isObj(this._rootMatrix) || this._rootMatrix.length < 16) {
+      this._rootMatrix = identityInto(M4());
+    }
     if (rootMatrix !== undefined) {
       if (rootMatrix === null) {
         identityInto(this._rootMatrix);
         this._rootWarned = false;
-      } else if (isObj(rootMatrix) && rootMatrix.length >= 16 &&
-                 (() => { for (let i = 0; i < 16; i++) if (!finite(rootMatrix[i])) return false; return true; })()) {
-        for (let i = 0; i < 16; i++) this._rootMatrix[i] = rootMatrix[i];
-        this._rootWarned = false;
+      } else if (isObj(rootMatrix) && rootMatrix.length >= 16) {
+        let rootOk = true;
+        for (let i = 0; i < 16; i++) if (!finite(rootMatrix[i])) { rootOk = false; break; }
+        if (rootOk) {
+          for (let i = 0; i < 16; i++) this._rootMatrix[i] = rootMatrix[i];
+          this._rootWarned = false;
+        } else if (!this._rootWarned) {
+          this._warn('update: invalid rootMatrix ignored, keeping previous');
+          this._rootWarned = true;
+        }
       } else if (!this._rootWarned) {
         this._warn('update: invalid rootMatrix ignored, keeping previous');
         this._rootWarned = true;
       }
     }
     if (!Array.isArray(this.bones)) this.bones = [];
-    if (!Array.isArray(this.order)) this.order = this.bones.map((b) => b.index);
-    if (!(this.skinMatrices instanceof Float32Array) || this.skinMatrices.length < this.bones.length * 16) {
+    this._validateOrder();
+    if (!(this.skinMatrices instanceof Float32Array) || this.skinMatrices.length !== this.bones.length * 16) {
       this.skinMatrices = new Float32Array(this.bones.length * 16);
     }
     for (const i of this.order) {
@@ -731,9 +826,19 @@ export class Rig {
         const s = bone.scale[k];
         bone.scale[k] = (s < 0 ? -1 : 1) * clamp(Math.abs(s), 1e-4, 1e6);
       }
+      // Matrix buffers mutated to null/short/NaN must not throw or poison
+      // skin matrices (inverseBindMatrix included).
+      for (const key of ['localMatrix', 'worldMatrix', 'skinMatrix', 'inverseBindMatrix']) {
+        const buf = bone[key];
+        if (!isObj(buf) || buf.length !== 16) bone[key] = identityInto(M4());
+      }
+      let ibmOk = true;
+      for (let k = 0; k < 16; k++) if (!finite(bone.inverseBindMatrix[k])) { ibmOk = false; break; }
+      if (!ibmOk) bone.inverseBindMatrix = identityInto(M4());
       m4.fromTRS(bone.localMatrix, bone.position, bone.rotation, bone.scale);
-      if (bone.parentIndex >= 0 && this.bones[bone.parentIndex]) {
-        m4.mul(bone.worldMatrix, this.bones[bone.parentIndex].worldMatrix, bone.localMatrix);
+      const parentBone = bone.parentIndex >= 0 ? this.bones[bone.parentIndex] : null;
+      if (parentBone && isObj(parentBone.worldMatrix) && parentBone.worldMatrix.length === 16) {
+        m4.mul(bone.worldMatrix, parentBone.worldMatrix, bone.localMatrix);
       } else {
         m4.mul(bone.worldMatrix, this._rootMatrix, bone.localMatrix);
       }
@@ -743,7 +848,8 @@ export class Rig {
     for (const list of [this.hitboxes, this.hurtboxes]) {
       if (!Array.isArray(list)) continue;
       for (const box of list) {
-        if (!box || typeof box !== 'object' || !Array.isArray(box.offset) || !Array.isArray(box.position)) continue;
+        if (!box || typeof box !== 'object' || !Array.isArray(box.offset) || box.offset.length < 3
+          || !Array.isArray(box.position) || box.position.length < 3) continue;
         const bone = this.bones[box.boneIndex];
         if (bone) this._updateBoxWorld(box, bone);
       }
@@ -754,17 +860,9 @@ export class Rig {
   /** Refresh a hit/hurt box's world shape from its bone (no allocation). */
   _updateBoxWorld(box, bone) {
     const m = bone.worldMatrix;
-    const put = (off, out) => {
-      // A mutated NaN/huge offset keeps the last good world position
-      // instead of poisoning the box (combat would skip it either way).
-      if (!finite(off[0]) || !finite(off[1]) || !finite(off[2])) return;
-      const w = m[3] * off[0] + m[7] * off[1] + m[11] * off[2] + m[15] || 1;
-      out[0] = (m[0] * off[0] + m[4] * off[1] + m[8] * off[2] + m[12]) / w;
-      out[1] = (m[1] * off[0] + m[5] * off[1] + m[9] * off[2] + m[13]) / w;
-      out[2] = (m[2] * off[0] + m[6] * off[1] + m[10] * off[2] + m[14]) / w;
-    };
-    put(box.offset, box.position);
-    if (box.shape === 'capsule' && Array.isArray(box.offsetB) && Array.isArray(box.positionB)) put(box.offsetB, box.positionB);
+    putBoxPoint(m, box.offset, box.position);
+    if (box.shape === 'capsule' && Array.isArray(box.offsetB) && box.offsetB.length >= 3
+      && Array.isArray(box.positionB) && box.positionB.length >= 3) putBoxPoint(m, box.offsetB, box.positionB);
     if (box.shape === 'box' && Array.isArray(box.axes) && Array.isArray(box.worldHalfExtents)
       && Array.isArray(box.halfExtents)
       && box.axes.length >= 3 && box.axes.every((ax) => Array.isArray(ax) && ax.length >= 3)) {
@@ -846,6 +944,8 @@ export class Rig {
     }
     radius = clamp(radius, 0.001, 100);
     const offset = sanitizePosition(o.offset ?? o.position, `${kind}box on "${bone.name}"`, warn);
+    if (!Array.isArray(this.hitboxes)) this.hitboxes = [];
+    if (!Array.isArray(this.hurtboxes)) this.hurtboxes = [];
     const list = kind === 'hit' ? this.hitboxes : this.hurtboxes;
     if (list.length >= 4096) {
       const msg = `attach${kind === 'hit' ? 'Hitbox' : 'Hurtbox'}: box cap (4096) reached, box not attached`;
@@ -914,7 +1014,8 @@ export class Rig {
   /** Remove a hurtbox by name or object. Returns true if one was removed. */
   removeHurtbox(nameOrBox) { return this._removeBox(this.hurtboxes, nameOrBox); }
   _removeBox(list, nameOrBox) {
-    const i = list.findIndex((b) => b === nameOrBox || b.name === nameOrBox);
+    if (!Array.isArray(list)) return false;
+    const i = list.findIndex((b) => b === nameOrBox || b?.name === nameOrBox);
     if (i < 0) return false;
     list.splice(i, 1);
     return true;
@@ -922,8 +1023,14 @@ export class Rig {
   /** Remove all boxes (or only 'hit' / 'hurt'). Returns how many were removed. */
   clearBoxes(kind) {
     let n = 0;
-    if (kind !== 'hurt') { n += this.hitboxes.length; this.hitboxes.length = 0; }
-    if (kind !== 'hit') { n += this.hurtboxes.length; this.hurtboxes.length = 0; }
+    if (kind !== 'hurt') {
+      if (Array.isArray(this.hitboxes)) { n += this.hitboxes.length; this.hitboxes.length = 0; }
+      else this.hitboxes = [];
+    }
+    if (kind !== 'hit') {
+      if (Array.isArray(this.hurtboxes)) { n += this.hurtboxes.length; this.hurtboxes.length = 0; }
+      else this.hurtboxes = [];
+    }
     return n;
   }
 
@@ -993,8 +1100,10 @@ export class Rig {
       }
     }
 
-    if (this._boundsScratch.length < vertexCount * 3) {
-      this._boundsScratch = new Float32Array(vertexCount * 3);
+    // Float64 scratch: Float32 turned large-but-finite positions into
+    // Infinity and poisoned the radius pass.
+    if (!(this._boundsScratch instanceof Float64Array) || this._boundsScratch.length < vertexCount * 3) {
+      this._boundsScratch = new Float64Array(vertexCount * 3);
     }
     const scratch = this._boundsScratch;
     const min = [Infinity, Infinity, Infinity];
@@ -1046,7 +1155,8 @@ export class Rig {
       return this.bounds;
     }
 
-    const center = [(min[0] + max[0]) / 2, (min[1] + max[1]) / 2, (min[2] + max[2]) / 2];
+    // min/2 + max/2, not (min+max)/2: same-sign huge extremes overflow.
+    const center = [min[0] / 2 + max[0] / 2, min[1] / 2 + max[1] / 2, min[2] / 2 + max[2] / 2];
     let radius = 0;
     for (let v = 0; v < valid; v++) {
       const dx = scratch[v * 3] - center[0];
@@ -1058,7 +1168,7 @@ export class Rig {
     this.bounds.min = min;
     this.bounds.max = max;
     this.bounds.center = center;
-    this.bounds.radius = finite(radius) ? radius : 0;
+    this.bounds.radius = finite(radius) ? radius : Number.MAX_VALUE;
     this.boundsWarningCount = warningCount;
     if (warningCount) {
       this._warn(`updateBounds: sanitized ${warningCount} malformed skin/position entr${warningCount === 1 ? 'y' : 'ies'}`);

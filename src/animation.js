@@ -169,13 +169,28 @@ export class AnimationClip {
   sample(time, outPose = {}, loopOverride) {
     const out = outPose && typeof outPose === 'object' ? outPose : {};
     const t = this.localTime(time, loopOverride === undefined ? this.loop : !!loopOverride);
-    for (const [bone, track] of this._trackEntries) {
+    const entries = Array.isArray(this._trackEntries) ? this._trackEntries
+      : Object.entries(this.tracks && typeof this.tracks === 'object' ? this.tracks : {});
+    for (const pair of entries) {
+      if (!Array.isArray(pair)) continue;
+      const [bone, track] = pair;
+      if (typeof bone !== 'string' || !track || typeof track !== 'object') continue;
       let entry = Object.prototype.hasOwnProperty.call(out, bone) && out[bone] && typeof out[bone] === 'object' ? out[bone] : null;
       if (!entry) { entry = {}; try { setOwn(out, bone, entry); } catch { continue; } }
       for (const ch of CHANNELS) {
         const keys = track[ch];
-        if (!keys) continue;
-        entry[ch] = sampleKeys(keys, t, ch);
+        if (!Array.isArray(keys) || !keys.length) continue;
+        try {
+          entry[ch] = sampleKeys(keys, t, ch);
+        } catch {
+          // Frozen/sealed entry in outPose: replace it with a writable copy
+          // (or skip the bone if outPose itself is frozen).
+          try {
+            entry = { ...entry };
+            setOwn(out, bone, entry);
+            entry[ch] = sampleKeys(keys, t, ch);
+          } catch { break; }
+        }
       }
     }
     return out;
@@ -390,7 +405,7 @@ export class Animator {
     // Snapshot the outgoing layer's blended pose so the new clip cross-fades
     // from exactly what is on screen, even mid-fade.
     let fromPose = null;
-    if (existing && existing.clip && !isFn) fromPose = this._layerPose(existing, null);
+    if (existing && existing.clip && !isFn) fromPose = this._snapshotPose(existing);
     const fade = clamp(num(o.fade, 0.12), 0, 5);
     const layer = {
       name,
@@ -465,7 +480,7 @@ export class Animator {
     const existing = this.layers.get(layerName);
     if (!existing && this.layers.size >= 64) { this._warnOnce('layers', 'Four.js Animator: layer cap (64) reached'); return false; }
     let fromPose = null;
-    if (existing && existing.clip) fromPose = this._layerPose(existing, null);
+    if (existing && existing.clip) fromPose = this._snapshotPose(existing);
     if (o.rootMotion) this._warnOnce('playBlend:root', 'Four.js Animator.playBlend: rootMotion is not extracted from blend layers');
     const fade = clamp(num(o.fade, 0.12), 0, 5);
     const layer = {
@@ -515,7 +530,15 @@ export class Animator {
       if (!l) continue;
       stopped = true;
       if (fade <= 0 || l.fadingOut || !l.clip) this.layers.delete(name);
-      else { l.fadingOut = true; l.fadeDur = fade; l.fadeT = 0; l.fromPose = null; }
+      else {
+        // Fade from exactly what is on screen: snapshot the current pose and
+        // remember its effective weight factor. (Previously fromPose was
+        // cleared and fadeT reset, so weight became alpha*(1-alpha) and the
+        // pose popped to bind the frame after stop().)
+        l._fadeOutFactor = this._effectiveFactor(l);
+        l.fromPose = this._layerPose(l, null);
+        l.fadingOut = true; l.fadeDur = fade; l.fadeT = 0;
+      }
     }
     this._syncCurrent();
     return stopped;
@@ -556,6 +579,16 @@ export class Animator {
 
     // Advance layers; legacy functions run exactly as the old Animator did.
     for (const [layerName, l] of [...this.layers]) {
+      if (!Number.isFinite(l.elapsed)) l.elapsed = 0;
+      if (!Number.isFinite(l.speed)) l.speed = 1;
+      // Keep looping elapsed bounded: at huge magnitudes (play time 1e308,
+      // or a very long session) elapsed+dt stops changing the double, which
+      // breaks event crossing math and freezes phase. Wrapping by whole
+      // cycles preserves phase, root-motion wrap counting and events.
+      const wrapDur = !l.blend && l.clip ? l.clip.duration : 0;
+      if (l.loop && wrapDur > EPS && Math.abs(l.elapsed) > 1e6) {
+        l.elapsed = ((l.elapsed % wrapDur) + wrapDur) % wrapDur;
+      }
       l.prevElapsed = l.elapsed;
       const prevElapsed = l.elapsed;
       l.elapsed += step * l.speed;
@@ -578,7 +611,10 @@ export class Animator {
       if (l.fadingOut && l.fadeT >= l.fadeDur) this.layers.delete(layerName);
     }
 
-    const clipLayers = this._orderedLayers().filter((l) => l.clip);
+    const clipLayers = [];
+    const baseLayer = this.layers.get('base');
+    if (baseLayer?.clip) clipLayers.push(baseLayer);
+    for (const l of this.layers.values()) if (l !== baseLayer && l.clip) clipLayers.push(l);
     if (this.rig && (clipLayers.length || this._poseApplied)) {
       const pose = this._bindPose();
       const bindRoot = { Root: pose.Root?.position, Hips: pose.Hips?.position };
@@ -587,10 +623,14 @@ export class Animator {
         const alpha = l.fadeDur > EPS ? smoothstep(0, 1, l.fadeT / l.fadeDur) : 1;
         // With a snapshot the pose itself cross-fades at full weight; without
         // one (new layer over lower layers) the weight ramps in instead.
-        let weight = l.weight * (l.fromPose ? 1 : alpha);
-        if (l.fadingOut) weight *= 1 - alpha;
+        // Fading out decays from the factor captured at stop() time.
+        const weight = l.fadingOut
+          ? l.weight * (l._fadeOutFactor ?? (l.fromPose ? 1 : alpha)) * (1 - alpha)
+          : l.weight * (l.fromPose ? 1 : alpha);
         if (weight > EPS) blendPoseInto(pose, layerPose, l.mask, weight);
-        if (l.rootMotion) this._extractRootMotion(l, pose, bindRoot);
+        // A zero-weight layer contributes nothing, root travel included
+        // (and must not pin the root pose over lower layers).
+        if (l.rootMotion && weight > EPS) this._extractRootMotion(l, pose, bindRoot);
       }
       if (this._footIK.enabled) this._applyFootIK(pose);
       try {
@@ -603,7 +643,7 @@ export class Animator {
     } else if (clipLayers.length) {
       // No rig: still track root motion so game code can consume it.
       for (const l of clipLayers) {
-        if (l.rootMotion) this._extractRootMotion(l, null);
+        if (l.rootMotion && l.weight > EPS) this._extractRootMotion(l, null);
       }
     }
 
@@ -628,22 +668,34 @@ export class Animator {
   _collectEvents(l, layerName, prev, curr, out) {
     const events = Array.isArray(l.clip.events) ? l.clip.events : null;
     if (!events?.length || (!l.onEvent && !this.onEvent)) return;
+    if (!Number.isFinite(prev) || !Number.isFinite(curr)) return;
     const dur = l.clip.duration;
     const hits = [];
     for (const e of events.slice(0, MAX_EVENTS)) {
       if (!e || typeof e !== 'object' || !Number.isFinite(e.time) || typeof e.name !== 'string') continue;
-      if (l.loop && dur > EPS) {
-        if (curr >= prev) {
+      if (curr === prev) {
+        // No time advanced (dt 0, or elapsed so large dt vanished in the
+        // double): only the unprimed start-time event may fire, once.
+        if (!l._eventPrimed) {
+          const phase = l.loop && dur > EPS ? ((prev % dur) + dur) % dur : prev;
+          if (e.time === phase) hits.push([prev, e]);
+        }
+      } else if (l.loop && dur > EPS) {
+        if (curr > prev) {
           const kMin = Math.floor((prev - e.time) / dur) + 1;
           const kMax = Math.floor((curr - e.time) / dur);
-          for (let k = kMin; k <= kMax && hits.length < 128; k++) hits.push([e.time + k * dur, e]);
+          // Keep only the most recent crossings; the counter cap also stops
+          // the loop when k++ cannot change k at huge magnitudes.
+          const kStart = Math.max(kMin, kMax - 127);
+          for (let k = kStart, n = 0; k <= kMax && n < 128; k++, n++) hits.push([e.time + k * dur, e]);
           if (!l._eventPrimed && e.time === prev) hits.push([prev, e]);
         } else {
           const kMin = Math.ceil((curr - e.time) / dur);
           const kMax = Math.ceil((prev - e.time) / dur) - 1;
-          for (let k = kMax; k >= kMin && hits.length < 128; k--) hits.push([e.time + k * dur, e]);
+          const kStart = Math.min(kMax, kMin + 127);
+          for (let k = kStart, n = 0; k >= kMin && n < 128; k--, n++) hits.push([e.time + k * dur, e]);
         }
-      } else if (curr >= prev) {
+      } else if (curr > prev) {
         if ((e.time > prev && e.time <= curr) || (!l._eventPrimed && e.time === prev)) hits.push([e.time, e]);
       } else if (e.time >= curr && e.time < prev) hits.push([e.time, e]);
     }
@@ -694,6 +746,25 @@ export class Animator {
     const alpha = l.fadeDur > EPS ? smoothstep(0, 1, l.fadeT / l.fadeDur) : 1;
     if (alpha >= 1) return sampled;
     return blendPoses(l.fromPose, sampled, fallbackPose, alpha);
+  }
+
+  /** How much of this layer is actually on screen right now, 0..1
+   *  (relative to its weight): fade-in ramp, crossfade, or fade-out decay. */
+  _effectiveFactor(l) {
+    const alpha = l.fadeDur > EPS ? smoothstep(0, 1, clamp(l.fadeT / l.fadeDur, 0, 1)) : 1;
+    if (l.fadingOut) return (l._fadeOutFactor ?? (l.fromPose ? 1 : alpha)) * (1 - alpha);
+    return l.fromPose ? 1 : alpha;
+  }
+
+  /** Snapshot of what this layer currently contributes, for cross-fading
+   *  into a replacement clip without a pop. A layer only part-way faded
+   *  in/out contributes only that fraction over the bind pose. */
+  _snapshotPose(l) {
+    const pose = this._layerPose(l, null);
+    const factor = this._effectiveFactor(l);
+    if (!(factor < 1) || !this.rig) return pose;
+    const bind = this._bindPose();
+    return blendPoses(bind, pose, bind, clamp(factor, 0, 1));
   }
 
   /** Phase-synced 1D blend of the two entries bracketing the value. */

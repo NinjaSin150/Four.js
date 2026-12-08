@@ -22,6 +22,11 @@ const vec3 = (v, d = [0, 0, 0]) => {
 const safeCall = (fn, a, b) => { if (typeof fn === 'function') { try { fn(a, b); } catch { /* game callback error */ } } };
 const safeFilter = (fn, b) => { try { return !!fn(b); } catch { return false; } };
 const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+// Pair identity without a string allocation per pair/contact (exact while
+// uids stay below 2^21; string fallback after ~2M bodies created).
+const pairKey = (x, y) => (x < y
+  ? (x < 2097152 && y < 4294967296 ? x * 4294967296 + y : `${x}:${y}`)
+  : (y < 2097152 && x < 4294967296 ? y * 4294967296 + x : `${y}:${x}`));
 
 let NEXT_BODY = 1;
 let NEXT_UID = 1; // internal, always unique (user-supplied ids may repeat)
@@ -51,6 +56,27 @@ function extentsInto(b, out) {
   return out;
 }
 const _ext = [0, 0, 0];
+// Query-side validation: bodies mutated after construction (NaN pos,
+// negative radius, bogus shape) must read consistently in raycast/overlap
+// and in _penetration, not produce phantom hits from sanitized-to-zero
+// coordinates. Invalid shapes read as spheres, matching _penetration.
+const shapeOfBody = (b) => (b.shape === 'box' || b.shape === 'capsule' ? b.shape : 'sphere');
+const isVecLike = (v) => Array.isArray(v) || ArrayBuffer.isView(v);
+const queryableBody = (b) => !!b && isVecLike(b.pos)
+  && Number.isFinite(b.pos[0]) && Number.isFinite(b.pos[1]) && Number.isFinite(b.pos[2])
+  && Number.isFinite(b.radius) && b.radius >= 0
+  && (shapeOfBody(b) !== 'box'
+    || (isVecLike(b.half) && b.half.length >= 3
+      && Number.isFinite(b.half[0]) && b.half[0] >= 0
+      && Number.isFinite(b.half[1]) && b.half[1] >= 0
+      && Number.isFinite(b.half[2]) && b.half[2] >= 0))
+  && (shapeOfBody(b) !== 'capsule' || (Number.isFinite(b.halfHeight) && b.halfHeight >= 0));
+const finiteVecInput = (v) => {
+  if (!v || typeof v !== 'object') return false;
+  const c = ('x' in v || 'y' in v || 'z' in v) && !Array.isArray(v) && !ArrayBuffer.isView(v)
+    ? [v.x, v.y, v.z] : v;
+  return Number.isFinite(c[0]) && Number.isFinite(c[1]) && Number.isFinite(c[2]);
+};
 function closestOnSegment(p, a, b) {
   const ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
   const t = clamp(dot([p[0] - a[0], p[1] - a[1], p[2] - a[2]], ab) / (dot(ab, ab) || 1), 0, 1);
@@ -278,10 +304,14 @@ export class PhysicsWorld {
     this.sleepWakeSpeed = Math.max(0, finite(opts.sleepWakeSpeed, 0.3)); // impact speed that wakes
     this._grid = new Map();
     this._pairs = [];
+    this._pairPool = []; // reused [a, b] arrays, one per broadphase pair slot
+    this._cellPool = []; // reused grid cell arrays
     this._contactKeys = new Set();
+    this._eventKeys = null; // collide-event dedup across substeps of one step()
   }
   add(opts) {
     const b = opts instanceof Body ? opts : new Body(opts);
+    try { b._removed = false; } catch { /* frozen body */ }
     if (!this.bodies.includes(b)) this.bodies.push(b);
     return b;
   }
@@ -292,6 +322,9 @@ export class PhysicsWorld {
     if (!target) return false;
     const i = this.bodies.indexOf(target);
     if (i >= 0) this.bodies.splice(i, 1);
+    // A body removed from inside a collide/trigger callback must not keep
+    // receiving solver corrections from the pairs already gathered.
+    try { target._removed = true; } catch { /* frozen body */ }
     for (const o of this.bodies) {
       if (o._touching?.delete(target._uid) && o.isTrigger && o.onTriggerExit) safeCall(o.onTriggerExit, target, o);
     }
@@ -306,12 +339,41 @@ export class PhysicsWorld {
   }
   clear() {
     for (const b of [...this.bodies]) this.remove(b);
-    this.events.length = 0;
-    this._pairs = [];
+    if (Array.isArray(this.events)) this.events.length = 0;
+    if (Array.isArray(this._pairs)) this._pairs.length = 0;
   }
   step(dt) {
     dt = clamp(finite(dt, 1 / 60), 0, 1 / 20);
     if (dt <= 0) return;
+    // Anti-tunnelling: a body moving farther than twice its smallest
+    // half-extent in one step can jump clean through a thin floor/wall
+    // (the overlap interval along its path is at least that wide, and
+    // discrete narrowphase never sees a crossing with no sample inside it).
+    // Split only such steps, so normal trajectories are bit-identical;
+    // the cap bounds the cost of absurd speeds.
+    let sub = 1;
+    if (Array.isArray(this.bodies)) {
+      const g = vec3(this.gravity, [0, GRAV, 0]);
+      const gMag = len3(g);
+      for (const b of this.bodies) {
+        if (!b || !b.dynamic || b.sleeping || typeof b._sanitize !== 'function') continue;
+        b._sanitize();
+        extentsInto(b, _ext);
+        const minExtent = Math.min(_ext[0], _ext[1], _ext[2]);
+        const disp = (len3(b.vel) + gMag * dt) * dt;
+        if (minExtent > 0 && disp > 2 * minExtent) {
+          sub = Math.max(sub, Math.min(32, Math.ceil(disp / (2 * minExtent))));
+        }
+      }
+    }
+    if (sub <= 1) { this._stepOnce(dt); return; }
+    this._eventKeys = new Set();
+    try {
+      const h = dt / sub;
+      for (let i = 0; i < sub; i++) this._stepOnce(h);
+    } finally { this._eventKeys = null; }
+  }
+  _stepOnce(dt) {
     this.iterations = Math.round(clamp(finite(this.iterations, 4), 1, 12));
     this.cellSize = Math.min(1e6, Math.max(0.5, finite(this.cellSize, 5)));
     this.sleepSpeed = Math.max(0, finite(this.sleepSpeed, 0.03));
@@ -327,9 +389,12 @@ export class PhysicsWorld {
       if (b.sleeping) {
         // Wake if nothing underneath is supporting it any more (support
         // removed, slid away, or filtered out by layers). A neighbour beside
-        // or above the body does not count as support. With non-downward
-        // gravity there is no resting support to lose, so stay asleep.
-        if (g[1] > -0.01) continue;
+        // or above the body does not count as support. Gravity that is not
+        // predominantly downward (sideways/up, e.g. mutated after the body
+        // fell asleep) cannot be rested against either: wake. Zero gravity
+        // leaves it asleep.
+        if (Math.hypot(g[0], g[2]) > -g[1]) { b.wake(); }
+        else {
         extentsInto(b, _ext);
         const loX = b.pos[0] - _ext[0], hiX = b.pos[0] + _ext[0];
         const loY = b.pos[1] - _ext[1];
@@ -344,6 +409,7 @@ export class PhysicsWorld {
         });
         if (supported) continue;
         b.wake();
+        }
       }
       b.vel[0] += g[0] * dt; b.vel[1] += g[1] * dt; b.vel[2] += g[2] * dt;
       const ld = Math.exp(-b.linearDamping * dt * 60);
@@ -370,7 +436,7 @@ export class PhysicsWorld {
     // Sweep stale touches; fire trigger exits for pairs no longer in contact.
     for (const b of this.bodies) {
       for (const uid of [...b._touching]) {
-        const key = b._uid < uid ? `${b._uid}:${uid}` : `${uid}:${b._uid}`;
+        const key = pairKey(b._uid, uid);
         if (this._contactKeys.has(key)) continue;
         b._touching.delete(uid);
         if (b.isTrigger && b.onTriggerExit) {
@@ -398,8 +464,13 @@ export class PhysicsWorld {
   }
   _broadphase() {
     const cs = this.cellSize;
+    // Recycle last step's cell/pair arrays instead of allocating per step.
+    const cellPool = this._cellPool || (this._cellPool = []);
+    for (const cell of this._grid.values()) { cell.length = 0; cellPool.push(cell); }
     this._grid.clear();
-    this._pairs = [];
+    if (!Array.isArray(this._pairs)) this._pairs = [];
+    this._pairs.length = 0;
+    const pairPool = this._pairPool || (this._pairPool = []);
     const seen = new Set();
     const large = []; // bodies spanning too many cells pair against everything
     const consider = (x, y) => {
@@ -409,11 +480,15 @@ export class PhysicsWorld {
       // exempt so enter/exit bookkeeping stays exact.
       if (!x.isTrigger && !y.isTrigger
         && ((x.sleeping && (!y.dynamic || y.sleeping)) || (y.sleeping && (!x.dynamic || x.sleeping)))) return;
-      const [p, q] = x._uid < y._uid ? [x, y] : [y, x];
-      const pk = `${p._uid}:${q._uid}`;
+      const p = x._uid < y._uid ? x : y;
+      const q = p === x ? y : x;
+      const pk = pairKey(p._uid, q._uid);
       if (seen.has(pk)) return;
       seen.add(pk);
-      this._pairs.push([p, q]);
+      let pair = pairPool[this._pairs.length];
+      if (!pair) pair = pairPool[this._pairs.length] = [p, q];
+      else { pair[0] = p; pair[1] = q; }
+      this._pairs.push(pair);
     };
     for (const b of this.bodies) {
       extentsInto(b, _ext);
@@ -429,7 +504,7 @@ export class PhysicsWorld {
       for (let x = x0; x <= x1; x++) for (let y = y0; y <= y1; y++) for (let z = z0; z <= z1; z++) {
         const key = ((x * 73856093) ^ (y * 19349663) ^ (z * 83492791)) | 0;
         let cell = this._grid.get(key);
-        if (!cell) { cell = []; this._grid.set(key, cell); }
+        if (!cell) { cell = cellPool.pop() || []; this._grid.set(key, cell); }
         for (const other of cell) consider(other, b);
         cell.push(b);
       }
@@ -495,14 +570,19 @@ export class PhysicsWorld {
     return { n: [d[0] / dist, d[1] / dist, d[2] / dist], pen: r - dist };
   }
   _narrow(a, b) {
+    if (a._removed || b._removed) return; // removed by an earlier callback
     const hit = this._penetration(a, b);
     if (!hit || !(hit.pen > 0)) return;
     this._contact(a, b, hit.n, hit.pen);
   }
   _contact(a, b, n, pen) {
-    const key = a._uid < b._uid ? `${a._uid}:${b._uid}` : `${b._uid}:${a._uid}`;
-    const firstThisStep = !this._contactKeys.has(key);
+    const key = pairKey(a._uid, b._uid);
+    // Events/callbacks fire once per step() even when anti-tunnelling
+    // substeps split it; _contactKeys still tracks per-substep contact for
+    // trigger-exit sweeping.
+    const firstThisStep = !(this._eventKeys || this._contactKeys).has(key);
     this._contactKeys.add(key);
+    if (this._eventKeys) this._eventKeys.add(key);
     if (a.isTrigger || b.isTrigger) {
       // Both bodies may be triggers; each gets its own enter callback.
       for (const [trig, other] of [[a, b], [b, a]]) {
@@ -578,18 +658,19 @@ export class PhysicsWorld {
   // Bodies overlapping a sphere (triggers included unless opts says no).
   overlapSphere(center, radius, opts = {}) {
     const c = vec3(center, [NaN, NaN, NaN]);
-    const r = finite(radius, NaN);
+    const r = Math.min(1e8, finite(radius, NaN)); // past this every body overlaps anyway
     if (!c.every(Number.isFinite) || !(r >= 0)) return [];
     const mask = layerBits(opts?.mask, ALL_LAYERS);
     const probe = { shape: 'sphere', pos: c, radius: r, halfHeight: 0, half: [r, r, r] };
     const filter = typeof opts?.filter === 'function' ? opts.filter : null;
-    return (Array.isArray(this.bodies) ? this.bodies : []).filter((b) => b && ((b.layer ?? 1) & mask) !== 0
+    return (Array.isArray(this.bodies) ? this.bodies : []).filter((b) => queryableBody(b) && ((b.layer ?? 1) & mask) !== 0
       && (opts?.includeTriggers !== false || !b.isTrigger)
       && (!filter || safeFilter(filter, b))
       && this._penetration(probe, b) !== null);
   }
   _raycastHits(origin, dir, maxDist = 100, opts = {}, nearestOnly = true) {
-    if (!origin || !dir) return [];
+    // A NaN component must not silently become 0 and raycast from elsewhere.
+    if (!finiteVecInput(origin) || !finiteVecInput(dir)) return [];
     const o = vec3(origin);
     const raw = vec3(dir);
     const dl = len3(raw);
@@ -611,11 +692,12 @@ export class PhysicsWorld {
       else if (!byBody.has(body) || t < byBody.get(body).distance) byBody.set(body, hit);
     };
     for (const b of Array.isArray(this.bodies) ? this.bodies : []) {
-      if (!b || !b.pos?.every(Number.isFinite) || !Number.isFinite(b.radius) || !b.half?.every(Number.isFinite)) continue;
+      if (!queryableBody(b)) continue;
       if (((b.layer ?? 1) & mask) === 0) continue;
       if (opts?.includeTriggers === false && b.isTrigger) continue;
       if (typeof opts?.filter === 'function' && !safeFilter(opts.filter, b)) continue;
-      if (b.shape === 'sphere') {
+      const shape = shapeOfBody(b);
+      if (shape === 'sphere') {
         const oc = [o[0] - b.pos[0], o[1] - b.pos[1], o[2] - b.pos[2]];
         const bq = dot(oc, d);
         const cq = dot(oc, oc) - b.radius ** 2;
@@ -625,8 +707,10 @@ export class PhysicsWorld {
         if (t < 0) t = -bq + Math.sqrt(disc);
         if (t < 0) continue;
         const p = [o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t];
-        consider(b, t, [(p[0] - b.pos[0]) / b.radius, (p[1] - b.pos[1]) / b.radius, (p[2] - b.pos[2]) / b.radius]);
-      } else if (b.shape === 'box') {
+        consider(b, t, b.radius > 0
+          ? [(p[0] - b.pos[0]) / b.radius, (p[1] - b.pos[1]) / b.radius, (p[2] - b.pos[2]) / b.radius]
+          : [-d[0], -d[1], -d[2]]);
+      } else if (shape === 'box') {
         const [lo, hi] = b.aabb;
         let tmin = -Infinity, tmax = Infinity, axisMin = -1, axisMax = -1;
         for (let i = 0; i < 3; i++) {
@@ -660,7 +744,9 @@ export class PhysicsWorld {
           if (t < 0) t = -bq + Math.sqrt(disc);
           if (t < 0) continue;
           const p = [o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t];
-          consider(b, t, [(p[0] - c[0]) / b.radius, (p[1] - c[1]) / b.radius, (p[2] - c[2]) / b.radius]);
+          consider(b, t, b.radius > 0
+            ? [(p[0] - c[0]) / b.radius, (p[1] - c[1]) / b.radius, (p[2] - c[2]) / b.radius]
+            : [-d[0], -d[1], -d[2]]);
         }
         const ox = o[0] - b.pos[0], oz = o[2] - b.pos[2];
         const aq = d[0] * d[0] + d[2] * d[2];
@@ -673,7 +759,9 @@ export class PhysicsWorld {
               if (t < 0) continue;
               const p = [o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t];
               if (p[1] < segA[1] || p[1] > segB[1]) continue;
-              consider(b, t, [(p[0] - b.pos[0]) / b.radius, 0, (p[2] - b.pos[2]) / b.radius]);
+              consider(b, t, b.radius > 0
+                ? [(p[0] - b.pos[0]) / b.radius, 0, (p[2] - b.pos[2]) / b.radius]
+                : [-d[0], 0, -d[2]]);
               break; // nearest cylinder root only
             }
           }
@@ -726,8 +814,8 @@ export class CharacterController {
   }
   get pos() { return this.position; }
   get vel() { return this.velocity; }
-  get canDash() { return this._dashCooldown <= 0; }
-  get dashCooldownRemaining() { return Math.max(0, this._dashCooldown); }
+  get canDash() { return !(this._dashCooldown > 0); }
+  get dashCooldownRemaining() { return Number.isFinite(this._dashCooldown) ? Math.max(0, this._dashCooldown) : 0; }
   get feetY() { return this.position[1] - this.height / 2; }
   teleport(position) {
     this.position = vec3(position, this.position);
@@ -755,6 +843,9 @@ export class CharacterController {
   // Succeeds on the ground or within coyote time; otherwise the press is
   // buffered briefly and fires on landing (returns false until it does).
   jump() {
+    if (!Number.isFinite(this._coyote)) this._coyote = 0;
+    if (!Number.isFinite(this.jumpSpeed)) this.jumpSpeed = 8;
+    if (!Array.isArray(this.velocity)) this.velocity = vec3(this.velocity);
     if (this.grounded || this._coyote > 0) {
       this.velocity[1] = this.jumpSpeed;
       this.grounded = false;
@@ -762,13 +853,15 @@ export class CharacterController {
       this._jumpBuffer = 0;
       return true;
     }
-    this._jumpBuffer = this.jumpBufferTime;
+    this._jumpBuffer = clamp(finite(this.jumpBufferTime, 0.12), 0, 1);
     return false;
   }
   // Fast horizontal burst. power = dash speed (units/s); dir defaults to the
   // current facing. Returns false while on cooldown.
   dash(dir, power) {
+    if (!Number.isFinite(this._dashCooldown) || this._dashCooldown < 0) this._dashCooldown = 0;
     if (this._dashCooldown > 0) return false;
+    this._facing = vec3(this._facing, [0, 0, -1]);
     let v = dir ? vec3(dir) : [...this._facing];
     v[1] = 0;
     let l = len3(v);
@@ -776,8 +869,9 @@ export class CharacterController {
     const p = clamp(finite(power, this.dashSpeed), 0, 60);
     this._dashVel = [(v[0] / l) * p, 0, (v[2] / l) * p];
     this._facing = [v[0] / l, 0, v[2] / l];
-    this._dashTime = this.dashDuration;
-    this._dashCooldown = this.dashCooldown;
+    this._dashTime = clamp(finite(this.dashDuration, 0.18), 0.01, 2);
+    this._dashCooldown = Math.max(0, finite(this.dashCooldown, 0.6));
+    if (!Array.isArray(this.velocity)) this.velocity = vec3(this.velocity);
     this.velocity[0] = this._dashVel[0];
     this.velocity[2] = this._dashVel[2];
     return true;
@@ -801,13 +895,25 @@ export class CharacterController {
     this.gravity = clamp(finite(this.gravity, GRAV), -1e4, 1e4);
     this.stepHeight = Math.min(1e4, Math.max(0, finite(this.stepHeight, 0.45)));
     this.dashSpeed = Math.min(1e4, Math.max(0, finite(this.dashSpeed, 14)));
+    this.dashDuration = clamp(finite(this.dashDuration, 0.18), 0.01, 2);
+    this.dashCooldown = Math.max(0, finite(this.dashCooldown, 0.6));
+    this.coyoteTime = clamp(finite(this.coyoteTime, 0.1), 0, 1);
+    this.jumpBufferTime = clamp(finite(this.jumpBufferTime, 0.12), 0, 1);
+    // Internal state mutated to NaN must not teleport the character (NaN
+    // input -> NaN velocity -> position reset) or wedge dash/coyote forever.
+    this._setInput(this._input);
+    this._dashVel = vec3(this._dashVel);
+    for (const k of ['_dashTime', '_dashCooldown', '_coyote', '_jumpBuffer']) {
+      if (!Number.isFinite(this[k]) || this[k] < 0) this[k] = 0;
+    }
     this.position = vec3(this.position, [0, this.height / 2, 0]);
     this.velocity = vec3(this.velocity);
     if (dt <= 0) return this;
     // Substep so no substep moves more than half a radius: no floor/wall
-    // tunnelling at dt=1/60 even at dash speed.
+    // tunnelling even at dash speed with a large frame dt. The cap only
+    // binds for absurd speed/radius/dt combinations (bounded cost).
     const speedNow = Math.max(len3(this.velocity), this._dashTime > 0 ? len3(this._dashVel) : 0, this.speed);
-    const sub = Math.round(clamp(Math.ceil((speedNow * dt) / (this.radius * 0.5)), 1, 32));
+    const sub = Math.round(clamp(Math.ceil((speedNow * dt) / (this.radius * 0.5)), 1, 512));
     const h = dt / sub;
     const obstacles = this._obstacles(); // once per update, not per substep
     for (let i = 0; i < sub; i++) this._substep(h, obstacles);
@@ -827,14 +933,15 @@ export class CharacterController {
     out.length = 0;
     if (!Array.isArray(this.world?.bodies)) return out;
     for (const b of this.world.bodies) {
-      if (b && !b.dynamic && !b.isTrigger && canCollide(this, b)) out.push(b);
+      if (queryableBody(b) && !b.dynamic && !b.isTrigger && canCollide(this, b)) out.push(b);
     }
     return out;
   }
   // Penetration of this capsule vs one obstacle; normal points obstacle -> character.
   _penVs(ob) {
-    if (ob.shape === 'box') return capsuleBoxPen(this.position, this.halfHeight, this.radius, ob);
-    if (ob.shape === 'sphere') {
+    const shape = shapeOfBody(ob);
+    if (shape === 'box') return capsuleBoxPen(this.position, this.halfHeight, this.radius, ob);
+    if (shape === 'sphere') {
       const c = closestOnSegment(ob.pos, ...segEnds(this.position, this.halfHeight));
       const d = [c[0] - ob.pos[0], c[1] - ob.pos[1], c[2] - ob.pos[2]];
       const dist = len3(d), r = this.radius + ob.radius;

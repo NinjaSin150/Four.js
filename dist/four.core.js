@@ -1615,18 +1615,43 @@ float hash13(vec3 p){
   p += dot(p, p.zyx + 31.32);
   return fract((p.x + p.y) * p.z);
 }
+// One-octave value noise for nebula/cloud structure (8 hashes; the sky
+// is fullscreen, so this is the whole budget \u2014 shed path skips it).
+float vnoise(vec3 p){
+  vec3 i = floor(p), f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(
+    mix(mix(hash13(i), hash13(i + vec3(1,0,0)), f.x),
+        mix(hash13(i + vec3(0,1,0)), hash13(i + vec3(1,1,0)), f.x), f.y),
+    mix(mix(hash13(i + vec3(0,0,1)), hash13(i + vec3(1,0,1)), f.x),
+        mix(hash13(i + vec3(0,1,1)), hash13(i + vec3(1,1,1)), f.x), f.y),
+    f.z);
+}
 void main(){
   vec4 nearp = uInvVP * vec4(vUV * 2.0 - 1.0, 0.999, 1.0);
   vec4 farp = uInvVP * vec4(vUV * 2.0 - 1.0, 0.9999, 1.0);
   vec3 rd = normalize(farp.xyz / farp.w - nearp.xyz / nearp.w);
   // Horizon-anchored gradient: uSkyBot IS the horizon color, uSkyTop the
-  // zenith. (The old rd.y*0.5+0.5 mapping put the horizon halfway to the
-  // zenith color, so authored sunsets never showed.) Below the horizon
-  // the sky falls off toward a darkened ground haze instead of mirroring.
-  vec3 above = mix(uSkyBot, uSkyTop, pow(clamp(rd.y, 0.0, 1.0), 0.34));
-  vec3 below = mix(uSkyBot, uSkyBot * 0.48 + uSkyTop * 0.34,
-                   pow(clamp(-rd.y * 1.7, 0.0, 1.0), 0.6));
+  // zenith. The horizon band is concentrated (x2.2) so a camera pitched
+  // down at a scene still sees the falloff to zenith at the top of frame
+  // instead of one flat horizon-color slab filling the whole sky (the
+  // flat-magenta arena sky). Below the horizon the sky falls off toward
+  // a darkened ground haze instead of mirroring.
+  vec3 above = mix(uSkyBot, uSkyTop, pow(clamp(rd.y * 2.2, 0.0, 1.0), 0.55));
+  vec3 below = mix(uSkyBot, uSkyBot * 0.34 + uSkyTop * 0.3,
+                   pow(clamp(-rd.y * 2.4, 0.0, 1.0), 0.6));
   vec3 c = mix(below, above, smoothstep(-0.04, 0.04, rd.y));
+  if(uSkyQuality < 0.5 && rd.y > -0.02){
+    // Nebula/cloud structure: vertically squashed noise bands tinted by
+    // the horizon color, strongest low, gone by mid-sky. Breaks up the
+    // gradient so the sky reads as atmosphere, not a color fill.
+    float neb = vnoise(rd * vec3(3.1, 7.5, 3.1) + vec3(0.0, 0.0, uTime * 0.004));
+    neb = smoothstep(0.42, 0.92, neb);
+    float band = smoothstep(-0.02, 0.14, rd.y) * (1.0 - smoothstep(0.28, 0.72, rd.y));
+    c += neb * band * (uSkyBot * 0.85 + uSunColor * uSunI * 0.012);
+    // Faint counter-band darkening keeps the noise from only adding up.
+    c *= 1.0 - (1.0 - neb) * band * 0.16;
+  }
   float sd = max(dot(rd, normalize(uSunDir)), 0.0);
   // Thin warm haze band hugging the horizon, strongest toward the sun.
   c += uSunColor * uSunI * 0.035 * pow(1.0 - abs(rd.y), 6.0) * (0.35 + 0.65 * sd);
@@ -3793,6 +3818,16 @@ var Renderer = class {
     const a = Number.isFinite(v?.[0]) ? v[0] : 0, b = Number.isFinite(v?.[1]) ? v[1] : 0, c = Number.isFinite(v?.[2]) ? v[2] : 0;
     if (l && !this._ucached(prog, n2, a, b, c, 0, 3)) this.gl.uniform3f(l, a, b, c);
   }
+  // Clamped vec3 for scene-authored colors (sky/fog/sun): a finite-but-huge
+  // component (1e30) passes _u3, then bloom/blur arithmetic overflows the
+  // half-float chain to Inf/NaN and the composite goes black/white. Colors
+  // have no legitimate use past HDR 8; negatives clamp to 0.
+  _u3c(prog, n2, v, hi = 8) {
+    const cl = (x) => Number.isFinite(x) ? Math.min(Math.max(x, 0), hi) : 0;
+    const l = this._loc(prog, n2);
+    const a = cl(v?.[0]), b = cl(v?.[1]), c = cl(v?.[2]);
+    if (l && !this._ucached(prog, n2, a, b, c, 0, 3)) this.gl.uniform3f(l, a, b, c);
+  }
   _u4(prog, n2, v) {
     const l = this._loc(prog, n2);
     const a = Number.isFinite(v?.[0]) ? v[0] : 0, b = Number.isFinite(v?.[1]) ? v[1] : 0, c = Number.isFinite(v?.[2]) ? v[2] : 0, d = Number.isFinite(v?.[3]) ? v[3] : 0;
@@ -4840,15 +4875,15 @@ var Renderer = class {
     if (lights.sun) {
       const l = lights.sun.light;
       const dir = m4.transformDir(lights.sun.world, l.direction);
-      return { dir: vnorm(dir), color: l.color, intensity: num(l.intensity, 2.4, 0, 1e5), castShadow: l.castShadow };
+      return { dir: vnorm(dir), color: l.color, intensity: num(l.intensity, 2.4, 0, 64), castShadow: l.castShadow };
     }
     const sky = scene.sky || {};
-    return { dir: vnorm(sky.sunDir || [-0.45, 0.85, 0.3]), color: sky.sun || [1, 0.96, 0.88], intensity: num(sky.sunIntensity, 2.2, 0, 1e5), castShadow: true };
+    return { dir: vnorm(sky.sunDir || [-0.45, 0.85, 0.3]), color: sky.sun || [1, 0.96, 0.88], intensity: num(sky.sunIntensity, 2.2, 0, 64), castShadow: true };
   }
   _setLightUniforms(prog, scene, sun, points, state, ambient = [0, 0, 0]) {
     const gl = this.gl;
     this._u3(prog, "uSunDir", sun.dir);
-    this._u3(prog, "uSunColor", sun.color);
+    this._u3c(prog, "uSunColor", sun.color);
     this._u1(prog, "uSunIntensity", sun.intensity);
     const shed = (state.resolutionScale ?? 1) <= 0.62;
     const deepShed = (state.resolutionScale ?? 1) <= 0.35;
@@ -4919,8 +4954,8 @@ var Renderer = class {
       skyC[k] = (Number.isFinite(top?.[k]) ? top[k] : 0) + amb[k];
       gndC[k] = (Number.isFinite(bot?.[k]) ? bot[k] : 0) + amb[k] * 0.6;
     }
-    this._u3(prog, "uSkyCol", skyC);
-    this._u3(prog, "uGroundCol", gndC);
+    this._u3c(prog, "uSkyCol", skyC);
+    this._u3c(prog, "uGroundCol", gndC);
   }
   // ---------- shadow ----------
   _renderShadow(scene, state, sun, camPos = [0, 0, 0]) {
@@ -5115,9 +5150,9 @@ var Renderer = class {
     gl.disable(gl.CULL_FACE);
     gl.useProgram(this.pSky);
     this._um4(this.pSky, "uInvVP", this._invVP || m4.invert(M4(), m4.mul(M4(), cam.proj, cam.view)));
-    this._u3(this.pSky, "uSkyTop", scene.sky?.top);
-    this._u3(this.pSky, "uSkyBot", scene.sky?.bottom);
-    this._u3(this.pSky, "uSunColor", sun.color);
+    this._u3c(this.pSky, "uSkyTop", scene.sky?.top);
+    this._u3c(this.pSky, "uSkyBot", scene.sky?.bottom);
+    this._u3c(this.pSky, "uSunColor", sun.color);
     this._u3(this.pSky, "uSunDir", sun.dir);
     this._u1(this.pSky, "uSunI", sun.intensity);
     this._u1(this.pSky, "uStars", num(scene.sky?.stars, 0, 0, 100));
@@ -5222,10 +5257,10 @@ var Renderer = class {
       this._um4(prog, "uProj", cam.proj);
       if (kind === "fallback") {
         this._u3(prog, "uSunDir", sun.dir);
-        this._u3(prog, "uSunColor", sun.color);
+        this._u3c(prog, "uSunColor", sun.color);
         this._u1(prog, "uSunIntensity", sun.intensity);
-        this._u3(prog, "uSkyCol", scene.sky?.top);
-        this._u3(prog, "uGroundCol", scene.sky?.bottom);
+        this._u3c(prog, "uSkyCol", scene.sky?.top);
+        this._u3c(prog, "uGroundCol", scene.sky?.bottom);
         return;
       }
       this._u3(prog, "uCamPos", camPos);
@@ -5705,8 +5740,8 @@ var Renderer = class {
     this._um4(this.pComposite, "uInvVP", invVP);
     this._u3(this.pComposite, "uCamPos", cam.pos);
     this._u3(this.pComposite, "uSunDir", sun.dir);
-    this._u3(this.pComposite, "uSunColor", sun.color);
-    this._u3(this.pComposite, "uFogColor", scene.fog?.color);
+    this._u3c(this.pComposite, "uSunColor", sun.color);
+    this._u3c(this.pComposite, "uFogColor", scene.fog?.color);
     this._u1(this.pComposite, "uFogDensity", num(scene.fog?.density, 6e-3, 0, 1) * num(state.fogScale, 1, 0, 100));
     this._u1(this.pComposite, "uBloomStrength", bloomTex ? num(state.bloomStrength, 0.85, 0, 4) : 0);
     this._u1(this.pComposite, "uSSAOStrength", ssaoTex ? num(state.ssaoStrength, 0.7, 0, 1) : 0);

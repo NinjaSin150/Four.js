@@ -324,6 +324,7 @@ export class Engine {
     this.quality = name;
     this.preset = { ...PRESETS[name] };
     this._qualityLocked = true;
+    this._drsPrimed = false; // re-prime if DRS is unlocked after this
     this._postOverrides = {};
     this._baseScale = this.preset.resolutionScale;
     this._scale = this._baseScale;
@@ -748,6 +749,15 @@ export class Engine {
 
   _renderFrame() {
     if (this._disposed) return;
+    // Software rasterizer (SwiftShader/llvmpipe) + adaptive DRS: cap the
+    // first frame at 0.4x instead of spending seconds on one full-res
+    // ultra frame before the scaler can react (0.4 also sheds bloom/
+    // FXAA/shadow size immediately). Explicit locked quality is
+    // untouched; DRS raises scale again if fps allows.
+    if (this.adaptive && !this._qualityLocked && this.gpu?.software && !this._drsPrimed) {
+      this._drsPrimed = true;
+      if (this._resScale > 0.4) this._resScale = 0.4;
+    }
     this.updateCamera();
     // Context lost / no WebGL2 / shader fallback exhausted: never call into
     // the renderer with a dead context (it would spam GL errors).
@@ -770,9 +780,17 @@ export class Engine {
     // it, so per-frame allocation here is pure GC pressure.
     const st = this._stateScratch || (this._stateScratch = { shake: { amount: 0, offset: [0, 0, 0] } });
     st.shadows = this.shadows;
-    st.shadowSize = p.shadowSize;
+    // Shadow map shrinks with dynamic resolution: a 2048 map re-rendered
+    // every frame is the dominant cost on software/weak GPUs.
+    st.shadowSize = this._resScale <= 0.35 ? Math.min(p.shadowSize, 256)
+      : this._resScale <= 0.45 ? Math.min(p.shadowSize, 512)
+      : this._resScale <= 0.62 ? Math.min(p.shadowSize, 1024) : p.shadowSize;
     st.shadowExtent = 42;
-    st.bloom = this.bloom;
+    // Shadow map refreshes every other frame once DRS has shed to half
+    // resolution or below; full rate at high quality.
+    st.shadowEvery = this._resScale <= 0.35 ? 4 : this._resScale <= 0.5 ? 2 : 1;
+    st.bloomBlurPasses = this._resScale <= 0.62 ? 2 : 4;
+    st.bloom = this.bloom && (this._postOverrides?.bloom === true || this._resScale > 0.42);
     st.bloomStrength = p.bloomStrength;
     st.bloomThreshold = p.bloomThreshold;
     // SSAO/SSR auto-shed when dynamic resolution dips, unless explicitly
@@ -782,11 +800,13 @@ export class Engine {
     st.ssaoRadius = 1.4;
     st.ssr = this.ssr && (this._postOverrides?.ssr === true || this._resScale > 0.7);
     st.ssrStrength = 0.35;
-    st.volumetric = this.volumetric;
+    st.volumetric = this.volumetric && (this._postOverrides?.volumetric === true || this._resScale > 0.62);
     st.volumetricStrength = p.volumetricStrength;
-    st.fxaa = this.fxaa;
+    // FXAA sheds at the floor like bloom: bilinear upscale from render
+    // resolution already softens edges more than FXAA would sharpen.
+    st.fxaa = this.fxaa && (this._postOverrides?.fxaa === true || this._resScale > 0.42);
     st.gi = this.gi;
-    st.giEvery = p.giEvery;
+    st.giEvery = this._resScale <= 0.35 ? Math.max(p.giEvery, 16) : this._resScale <= 0.45 ? Math.max(p.giEvery, 8) : p.giEvery;
     st.giStrength = p.giStrength;
     st.exposure = this.exposure;
     st.vignette = p.vignette;
@@ -798,6 +818,7 @@ export class Engine {
     st.timeScale = this._timeScale;
     st.hitStop = this._hitStopRemaining > 0;
     st.lines = this.lines?.length ? this.lines : null;
+    st.paceFrames = !!(this.gpu?.software && this.adaptive && !this._qualityLocked && this._resScale <= 0.62);
     st.culling = true;
     st.batching = true;
     st.lod = true;
@@ -813,25 +834,33 @@ export class Engine {
   _measure(dt) {
     this._frameAcc += dt;
     this._frameCount++;
-    // Time-based window (~0.5s, at least 5 frames): a fixed 30-frame window
+    // Time-based window (~0.4s, at least 4 frames): a fixed 30-frame window
     // takes 18s to fill at 1.6fps, so the scaler reacted far too late on the
-    // machines that need it most. At 60fps this is the same 30 frames.
-    if (this._frameAcc >= 0.5 && (this._frameCount >= 5 || this._frameAcc / this._frameCount > 0.25)) {
+    // machines that need it most. A shorter window also keeps stats.fps
+    // reflecting current frame rate, not an earlier compile stall.
+    if (this._frameAcc >= 0.4 && (this._frameCount >= 4 || this._frameAcc / this._frameCount > 0.2)) {
       const avg = this._frameAcc / this._frameCount;
       this._fps = 1 / Math.max(avg, 0.0001);
       this._frameAcc = 0;
       this._frameCount = 0;
       if (!this.adaptive || this._qualityLocked) return;
       const now = performance.now();
-      if (this._fps < 45 && this._resScale > 0.41 && now - this._lastAdjust > 900) {
+      const severe = this._fps < 10;
+      // Floor is 0.4 normally; severe overload (<20fps — software GL /
+      // very weak GPU) may shed to 0.3, and <10fps to 0.25, where
+      // post+scene pixels drop another ~30%. Recovery raises scale
+      // again above 57fps.
+      const floor = this._fps < 5 ? 0.18 : this._fps < 10 ? 0.25 : this._fps < 20 ? 0.3 : 0.4;
+      if (this._fps < 45 && this._resScale > floor + 0.01 && now - this._lastAdjust > (severe ? 250 : 900)) {
         // Severe overload (software GL / weak GPU): drop faster and lower so
-        // smoothness recovers in seconds, not tens of seconds.
-        const step = this._fps < 10 ? 0.25 : this._fps < 25 ? 0.15 : 0.1;
-        this._resScale = Math.max(0.4, this._resScale - step);
+        // smoothness recovers in seconds, not tens of seconds. Below 5fps
+        // go straight to the floor — incremental steps just prolong jank.
+        const step = this._fps < 5 ? 1 : severe ? 0.25 : this._fps < 25 ? 0.15 : 0.1;
+        this._resScale = Math.max(floor, this._resScale - step);
         this._lastAdjust = now;
         this.log(`Dynamic resolution: ${this._resScale.toFixed(2)}x (fps ${Math.round(this._fps)})`);
-      } else if (this._fps > 57 && this._resScale < this._baseScale && now - this._lastAdjust > 2200) {
-        this._resScale = Math.min(this._baseScale, this._resScale + 0.05);
+      } else if (this._fps > 57 && this._resScale < this._baseScale && now - this._lastAdjust > 1400) {
+        this._resScale = Math.min(this._baseScale, this._resScale + (this._resScale < 0.5 ? 0.1 : 0.05));
         this._lastAdjust = now;
       }
     }

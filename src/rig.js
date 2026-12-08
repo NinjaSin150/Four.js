@@ -709,12 +709,27 @@ export class Rig {
         bone.position[2] = clampCoord(bone.position[2]);
       }
       if (!Array.isArray(bone.rotation) || !finite(bone.rotation[0]) || !finite(bone.rotation[1])
-        || !finite(bone.rotation[2]) || !finite(bone.rotation[3])
-        || Math.hypot(bone.rotation[0], bone.rotation[1], bone.rotation[2], bone.rotation[3]) < EPS) {
+        || !finite(bone.rotation[2]) || !finite(bone.rotation[3])) {
         bone.rotation = sanitizeRotation(bone.rotation, bone.name, () => {});
+      } else {
+        // Direct mutation to a non-unit quaternion would act as scale in
+        // fromTRS; renormalize in place (authored/setPose values already are).
+        const rl = Math.hypot(bone.rotation[0], bone.rotation[1], bone.rotation[2], bone.rotation[3]);
+        if (rl < EPS) bone.rotation = [0, 0, 0, 1];
+        else if (Math.abs(rl - 1) > 1e-6) {
+          bone.rotation[0] /= rl; bone.rotation[1] /= rl;
+          bone.rotation[2] /= rl; bone.rotation[3] /= rl;
+        }
       }
       if (!Array.isArray(bone.scale) || !finite(bone.scale[0]) || !finite(bone.scale[1]) || !finite(bone.scale[2])) {
         bone.scale = sanitizeScale(bone.scale, bone.name, () => {});
+      }
+      // Clamp magnitude (sign kept: authored negative scale with
+      // normalizeScale:false is legal) so a huge mutated scale cannot
+      // overflow local/skin matrices to Infinity.
+      for (let k = 0; k < 3; k++) {
+        const s = bone.scale[k];
+        bone.scale[k] = (s < 0 ? -1 : 1) * clamp(Math.abs(s), 1e-4, 1e6);
       }
       m4.fromTRS(bone.localMatrix, bone.position, bone.rotation, bone.scale);
       if (bone.parentIndex >= 0 && this.bones[bone.parentIndex]) {
@@ -740,14 +755,19 @@ export class Rig {
   _updateBoxWorld(box, bone) {
     const m = bone.worldMatrix;
     const put = (off, out) => {
+      // A mutated NaN/huge offset keeps the last good world position
+      // instead of poisoning the box (combat would skip it either way).
+      if (!finite(off[0]) || !finite(off[1]) || !finite(off[2])) return;
       const w = m[3] * off[0] + m[7] * off[1] + m[11] * off[2] + m[15] || 1;
       out[0] = (m[0] * off[0] + m[4] * off[1] + m[8] * off[2] + m[12]) / w;
       out[1] = (m[1] * off[0] + m[5] * off[1] + m[9] * off[2] + m[13]) / w;
       out[2] = (m[2] * off[0] + m[6] * off[1] + m[10] * off[2] + m[14]) / w;
     };
     put(box.offset, box.position);
-    if (box.shape === 'capsule' && box.offsetB && box.positionB) put(box.offsetB, box.positionB);
-    if (box.shape === 'box' && box.axes && box.worldHalfExtents) {
+    if (box.shape === 'capsule' && Array.isArray(box.offsetB) && Array.isArray(box.positionB)) put(box.offsetB, box.positionB);
+    if (box.shape === 'box' && Array.isArray(box.axes) && Array.isArray(box.worldHalfExtents)
+      && Array.isArray(box.halfExtents)
+      && box.axes.length >= 3 && box.axes.every((ax) => Array.isArray(ax) && ax.length >= 3)) {
       // World axes = normalized matrix columns; authored half extents scale
       // by each column's length (bone scale), so the OBB tracks the bone.
       for (let c = 0; c < 3; c++) {
@@ -755,7 +775,9 @@ export class Rig {
         const len = Math.hypot(x, y, z);
         const inv = len > EPS ? 1 / len : 0;
         box.axes[c][0] = x * inv; box.axes[c][1] = y * inv; box.axes[c][2] = z * inv;
-        box.worldHalfExtents[c] = box.halfExtents[c] * (len > EPS ? len : 1);
+        if (finite(box.halfExtents[c])) {
+          box.worldHalfExtents[c] = clamp(Math.abs(box.halfExtents[c]), 0.001, 100) * (len > EPS ? len : 1);
+        }
       }
     }
   }
@@ -825,6 +847,12 @@ export class Rig {
     radius = clamp(radius, 0.001, 100);
     const offset = sanitizePosition(o.offset ?? o.position, `${kind}box on "${bone.name}"`, warn);
     const list = kind === 'hit' ? this.hitboxes : this.hurtboxes;
+    if (list.length >= 4096) {
+      const msg = `attach${kind === 'hit' ? 'Hitbox' : 'Hurtbox'}: box cap (4096) reached, box not attached`;
+      console.warn(`Four.js Rig: ${msg}`);
+      this._warn(msg);
+      return null;
+    }
     let name = typeof o.name === 'string' && o.name
       ? o.name : `${bone.name}${kind === 'hit' ? 'Hitbox' : 'Hurtbox'}`;
     if (list.some((b) => b.name === name)) {

@@ -21,6 +21,21 @@ export { KeyframeTrack, Driver } from './constraints.js';
 
 let NEXT_ID = 1;
 
+/**
+ * Scale vector with signed components preserved: magnitude is clamped to
+ * [0.0001, 1e6] (zero/non-finite -> +0.0001 / default 1) but a negative
+ * component stays negative, so mirrored entities (scale [-1, 1, 1]) work.
+ * The renderer flips front-face winding for negative-determinant world
+ * matrices, so mirroring does not turn the mesh inside-out.
+ */
+function scaleVec(v) {
+  return vec3(v, [1, 1, 1], -1e6, 1e6).map((s) => {
+    if (s === 0) return 0.0001;
+    const mag = Math.min(1e6, Math.max(0.0001, Math.abs(s)));
+    return s < 0 ? -mag : mag;
+  });
+}
+
 export class Entity {
   constructor(props = {}) {
     this.id = NEXT_ID++;
@@ -28,7 +43,7 @@ export class Entity {
     this.parent = props.parent ?? null;
     this.position = vec3(props.position, [0, 0, 0]);
     this.rotation = quatNorm(props.rotation, [0, 0, 0, 1]);
-    this.scale = vec3(props.scale, [1, 1, 1], 0.0001, 1e6);
+    this.scale = scaleVec(props.scale);
     this.visible = props.visible !== false;
     this.collection = props.collection ? String(props.collection) : null;
     this.mesh = props.mesh || null;       // { geo, material }
@@ -52,7 +67,7 @@ export class Entity {
   get position() { return this._position; }
   set rotation(v) { this._rotation = quatNorm(v, [0, 0, 0, 1]); this._dirty = true; }
   get rotation() { return this._rotation; }
-  set scale(v) { this._scale = vec3(v, [1, 1, 1], 0.0001, 1e6); this._dirty = true; }
+  set scale(v) { this._scale = scaleVec(v); this._dirty = true; }
   get scale() { return this._scale; }
   /** Documented convenience: queue/delegate a constraint spec. */
   addConstraint(spec) {

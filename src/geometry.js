@@ -109,6 +109,54 @@ export function withComputedNormals(g) {
 }
 
 /**
+ * De-indexed copy of g with one face normal per triangle (flat shading).
+ * The source geometry is untouched, so smooth and flat materials can share
+ * it; the renderer caches this variant per source geometry. UVs and skin
+ * attributes are expanded alongside positions. Degenerate triangles fall
+ * back to the average of their (sanitized) vertex normals. LODs are
+ * dropped — a flat LOD is derived from that LOD geometry, not from g.
+ */
+export function withFlatNormals(g) {
+  if (!g || !g.positions) throw new TypeError('withFlatNormals: geometry with positions is required');
+  const P = g.positions, N = g.normals || [], U = g.uvs || [], I = g.indices || [];
+  const vCount = Math.floor(P.length / 3);
+  const skinned = hasSkin(g);
+  const positions = [], normals = [], uvs = [], indices = [];
+  const skinIndices = skinned ? [] : null, skinWeights = skinned ? [] : null;
+  for (let i = 0; i + 2 < I.length; i += 3) {
+    const a = I[i], b = I[i + 1], c = I[i + 2];
+    if (![a, b, c].every((v) => Number.isInteger(v) && v >= 0 && v < vCount)) continue;
+    if (a === b || b === c || a === c) continue;
+    const ax = num(P[a * 3]), ay = num(P[a * 3 + 1]), az = num(P[a * 3 + 2]);
+    const ux = num(P[b * 3]) - ax, uy = num(P[b * 3 + 1]) - ay, uz = num(P[b * 3 + 2]) - az;
+    const vx = num(P[c * 3]) - ax, vy = num(P[c * 3 + 1]) - ay, vz = num(P[c * 3 + 2]) - az;
+    let nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+    const nl = Math.hypot(nx, ny, nz);
+    if (nl < 1e-12) {
+      nx = num(N[a * 3]) + num(N[b * 3]) + num(N[c * 3]);
+      ny = num(N[a * 3 + 1]) + num(N[b * 3 + 1]) + num(N[c * 3 + 1]);
+      nz = num(N[a * 3 + 2]) + num(N[b * 3 + 2]) + num(N[c * 3 + 2]);
+      const fl = Math.hypot(nx, ny, nz);
+      if (fl < 1e-12) { nx = 0; ny = 1; nz = 0; } else { nx /= fl; ny /= fl; nz /= fl; }
+    } else { nx /= nl; ny /= nl; nz /= nl; }
+    for (const v of [a, b, c]) {
+      indices.push(positions.length / 3);
+      positions.push(num(P[v * 3]), num(P[v * 3 + 1]), num(P[v * 3 + 2]));
+      normals.push(nx, ny, nz);
+      uvs.push(num(U[v * 2]), num(U[v * 2 + 1]));
+      if (skinned) {
+        for (let k = 0; k < 4; k++) {
+          skinIndices.push(g.skinIndices[v * 4 + k]);
+          skinWeights.push(g.skinWeights[v * 4 + k]);
+        }
+      }
+    }
+  }
+  return geo(positions, normals, uvs, indices,
+    skinned ? { skinIndices, skinWeights } : null);
+}
+
+/**
  * Return a skinned copy of g with sanitized skin attributes (g is untouched,
  * so any cached GPU upload of g stays valid; LODs are dropped as stale).
  * skinIndices/skinWeights are 4-per-vertex array-likes: short inputs are
@@ -675,6 +723,9 @@ export function mergeGeos(list) {
 }
 
 /** Copy of g transformed by matrix m (normals via inverse-transpose).
+ *  A mirrored matrix (negative determinant) also flips each triangle's
+ *  winding, so baked negative scale keeps outward faces outward instead
+ *  of turning the mesh inside-out under back-face culling.
  *  Skin attributes carry over verbatim (bind-pose change is the caller's call). */
 export function transformGeo(g, m) {
   if (!g || !g.positions) throw new TypeError('transformGeo: geometry with positions is required');
@@ -697,7 +748,20 @@ export function transformGeo(g, m) {
     n[o + 1] = nm[1] * nx + nm[5] * ny + nm[9] * nz;
     n[o + 2] = nm[2] * nx + nm[6] * ny + nm[10] * nz;
   }
-  return geo(p, n, g.uvs, g.indices, hasSkin(g) ? { skinIndices: g.skinIndices, skinWeights: g.skinWeights } : null);
+  let indices = g.indices;
+  // Determinant of the upper 3x3: negative = mirrored, winding flips.
+  const det = mat[0] * (mat[5] * mat[10] - mat[6] * mat[9])
+    - mat[4] * (mat[1] * mat[10] - mat[2] * mat[9])
+    + mat[8] * (mat[1] * mat[6] - mat[2] * mat[5]);
+  if (det < 0 && indices) {
+    indices = Array.from(indices);
+    for (let i = 0; i + 2 < indices.length; i += 3) {
+      const tmp = indices[i + 1];
+      indices[i + 1] = indices[i + 2];
+      indices[i + 2] = tmp;
+    }
+  }
+  return geo(p, n, g.uvs, indices, hasSkin(g) ? { skinIndices: g.skinIndices, skinWeights: g.skinWeights } : null);
 }
 
 /** Unique undirected edges from a triangle index buffer, as index pairs. */

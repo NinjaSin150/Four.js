@@ -31,7 +31,7 @@ import * as math from './math.js';
 import { quat, num } from './math.js';
 import * as geo from './geometry.js';
 import { buildDemo, DEMOS } from './demos.js';
-import { GENERATORS } from './geometry.js';
+import { GENERATORS, withFlatNormals } from './geometry.js';
 
 export const VERSION = '2.0.0';
 export const RENDER_MODES = Object.freeze(['headed', 'headless', 'hybrid']);
@@ -417,7 +417,7 @@ export {
   ParticleSystem, AudioEngine, HUD,
   loadWasmCore, createCoreFromBytes, createJsCore, FourCore, WasmBuffer,
   jsKernels, DEFAULT_THRESHOLDS, WASM_ABI_VERSION,
-  math, geo, quat, DEMOS, GENERATORS, buildDemo,
+  math, geo, quat, DEMOS, GENERATORS, buildDemo, withFlatNormals,
 };
 
 const BASE = {
@@ -440,7 +440,7 @@ const BASE = {
   ParticleSystem, AudioEngine, HUD,
   loadWasmCore, createCoreFromBytes, createJsCore, FourCore, WasmBuffer,
   jsKernels, DEFAULT_THRESHOLDS, WASM_ABI_VERSION,
-  math, geo, quat, GENERATORS,
+  math, geo, quat, GENERATORS, withFlatNormals,
   Vector3, Color, Camera, PerspectiveCamera, OrthographicCamera,
   Mesh, Group, PointLight, SpotLight, AmbientLight, DirectionalLight, HemisphereLight,
   Fog, Clock,

@@ -2,6 +2,7 @@
 // scene graph, physics and material guardrails against the built bundle,
 // plus the v2 rig/animation/combat/physics/GLB contract. Numeric assertions
 // use ranges and finiteness, never exact values, so solver/clip tuning can move.
+import { execFileSync } from 'node:child_process';
 import * as FOUR from '../dist/four.js';
 import {
   createScene, material, math, geo, PhysicsWorld, Body, quat,
@@ -1235,6 +1236,558 @@ function ccSettle(cc, world, maxSteps = 300) {
       detail = `bloom=${fake.bloom} ssao=${fake.ssao} bogus=${String(fake.__bogus_pass__)} getPost=${getPostOk}`;
     } catch (e) { detail = 'threw: ' + e.message; }
     check('engine setPost toggles + unknown key ignored', ok, detail);
+  }
+}
+
+// ================= wasm core / core entry / hostile surfaces =================
+// Direct assertions (no feature-detect skips): these surfaces ship in the
+// current dist, so a regression must fail loudly. Hostile batteries group
+// many sub-cases into one check and name any failing sub-case in detail.
+{
+  const maxDiff = (a, b) => {
+    let m = 0;
+    for (let i = 0; i < Math.min(a.length, b.length); i++) m = Math.max(m, Math.abs(a[i] - b[i]));
+    return m;
+  };
+  const particleData = (n) => {
+    const pos = new Float32Array(n * 3), vel = new Float32Array(n * 3);
+    const life = new Float32Array(n), grav = new Float32Array(n), drag = new Float32Array(n);
+    const swirl = new Float32Array(n), turb = new Float32Array(n), seed = new Float32Array(n);
+    const center = new Float32Array(n * 3);
+    for (let i = 0; i < n; i++) {
+      pos.set([i % 7 - 3, i % 5, i % 3], i * 3);
+      vel.set([0.1, -0.2, 0.05], i * 3);
+      life[i] = 1 + (i % 3); grav[i] = -9.8; drag[i] = 0.99;
+      swirl[i] = 0.1; turb[i] = 0.2; seed[i] = i * 0.37;
+    }
+    return [pos, vel, life, grav, drag, swirl, turb, seed, center];
+  };
+
+  // --- wasm exports / thresholds ---
+  {
+    const t = FOUR.DEFAULT_THRESHOLDS || {};
+    const kernels = ['particlesStep', 'physicsSpheres', 'worldMatrices', 'skinPalette', 'skinVertices'];
+    const ok = Number.isInteger(FOUR.WASM_ABI_VERSION) && FOUR.WASM_ABI_VERSION >= 1 &&
+      Object.isFrozen(t) &&
+      ['particles', 'physics', 'worldMatrices', 'skinPalette', 'skinVertices']
+        .every((k) => t[k] > 0) && // Infinity (never copy-path) is a valid threshold
+      kernels.every((k) => typeof FOUR.jsKernels?.[k] === 'function') &&
+      ['loadWasmCore', 'createCoreFromBytes', 'createJsCore', 'FourCore', 'WasmBuffer']
+        .every((k) => typeof FOUR[k] === 'function');
+    check('wasm exports + frozen thresholds', ok,
+      `abi=${FOUR.WASM_ABI_VERSION} thresholds=${Object.entries(t).map(([k, v]) => k + '=' + v).join(',')}`);
+  }
+
+  // --- wasm embedded load + garbage-bytes fallback ---
+  let wasmCore = null;
+  {
+    let ok = false, detail = '';
+    try {
+      wasmCore = await FOUR.loadWasmCore(undefined, { force: 'wasm' });
+      ok = wasmCore.wasmAvailable === true && wasmCore.backend === 'wasm' &&
+        wasmCore.loadError === null && wasmCore.memoryBytes > 0;
+      detail = `backend=${wasmCore.backend} memoryBytes=${wasmCore.memoryBytes} loadError=${wasmCore.loadError}`;
+    } catch (e) { detail = 'threw: ' + e.message; }
+    check('wasm embedded core loads', ok, detail);
+  }
+  {
+    let ok = false, detail = '';
+    try {
+      const bad = await FOUR.createCoreFromBytes(new Uint8Array([1, 2, 3]));
+      const empty = await FOUR.loadWasmCore(new Uint8Array(0));
+      const data = particleData(4);
+      const alive = bad.particlesStep(...data, 1 / 60, [0, 0, 0], 0);
+      ok = bad.wasmAvailable === false && bad.backend === 'js' &&
+        typeof bad.loadError === 'string' && bad.loadError.length > 0 &&
+        empty.backend === 'js' && !!empty.loadError &&
+        alive === 4 && data[0].every(Number.isFinite) && bad.stats.jsCalls === 1;
+      detail = `backend=${bad.backend} loadError=${JSON.stringify(bad.loadError)} alive=${alive}`;
+    } catch (e) { detail = 'threw: ' + e.message; }
+    check('wasm garbage bytes fall back to JS kernels', ok, detail);
+  }
+  {
+    const js = FOUR.createJsCore();
+    let ptrMsg = '', allocMsg = '';
+    try { js.ptr.particlesStep(); } catch (e) { ptrMsg = e.message; }
+    try { js.allocF32(4); } catch (e) { allocMsg = e.message; }
+    check('JS core ptr/alloc throw clear WASM error',
+      js.wasmAvailable === false && js.backend === 'js' && js.memoryBytes === 0 &&
+      /WASM/.test(ptrMsg) && /JS fallback/.test(ptrMsg) && /WASM/.test(allocMsg),
+      `ptr=${JSON.stringify(ptrMsg.slice(0, 60))}...`);
+  }
+
+  // --- wasm vs JS kernel equivalence (forced wasm, epsilon equality) ---
+  {
+    let ok = false, detail = '';
+    try {
+      const a = particleData(64), b = particleData(64);
+      const aliveW = wasmCore.particlesStep(...a, 1 / 60, [0.5, 0, -0.25], 1.25);
+      const aliveJ = FOUR.createJsCore().particlesStep(...b, 1 / 60, [0.5, 0, -0.25], 1.25);
+      const diff = Math.max(maxDiff(a[0], b[0]), maxDiff(a[1], b[1]), maxDiff(a[2], b[2]));
+      ok = aliveW === aliveJ && aliveW === 64 && diff < 1e-5 && a[0].every(Number.isFinite);
+      detail = `alive wasm/js=${aliveW}/${aliveJ} maxDiff=${diff.toExponential(2)}`;
+    } catch (e) { detail = 'threw: ' + e.message; }
+    check('wasm particlesStep matches JS twin', ok, detail);
+  }
+  {
+    let ok = false, detail = '';
+    try {
+      // Overlapping pair + floor contact + static body.
+      const mk = () => [
+        new Float32Array([0, 0.4, 0, 0.6, 0.4, 0, 5, 5, 5]),
+        new Float32Array([1, 0, 0, -1, 0, 0, 0, 0, 0]),
+        new Float32Array([0.5, 0.5, 0.5]),
+        new Float32Array([1, 1, 0]),
+      ];
+      const a = mk(), b = mk();
+      wasmCore.physicsSpheres(...a, 1 / 60, { restitution: 0.5, friction: 0.1 });
+      FOUR.createJsCore().physicsSpheres(...b, 1 / 60, { restitution: 0.5, friction: 0.1 });
+      const diff = Math.max(maxDiff(a[0], b[0]), maxDiff(a[1], b[1]));
+      const separated = a[0][3] - a[0][0] > 0.6; // pushed apart from 0.6 overlap
+      const floored = a[0][1] >= 0.5 - 1e-6 && a[0][4] >= 0.5 - 1e-6;
+      const staticHeld = a[0][6] === 5 && a[0][7] === 5 && a[0][8] === 5;
+      ok = diff < 1e-5 && separated && floored && staticHeld && a[0].every(Number.isFinite);
+      detail = `maxDiff=${diff.toExponential(2)} separated=${separated} floored=${floored} staticHeld=${staticHeld}`;
+    } catch (e) { detail = 'threw: ' + e.message; }
+    check('wasm physicsSpheres matches JS twin', ok, detail);
+  }
+  {
+    let ok = false, detail = '';
+    try {
+      const js = FOUR.createJsCore();
+      // worldMatrices: parent chain, zero quat (identity), NaN quat, bad parent.
+      const mkWorld = () => [
+        new Float32Array([
+          0, 1, 0, 0, 0, 0, 1, 1, 1, 1,
+          2, 0, 0, 0, 0, 0, 0, 2, 2, 2,
+          0, 0, 3, NaN, NaN, NaN, NaN, 1, 1, 1,
+        ]),
+        new Int32Array([-1, 0, 99]),
+        new Float32Array(48),
+      ];
+      const wa = mkWorld(), wb = mkWorld();
+      const nW = wasmCore.worldMatrices(...wa), nJ = js.worldMatrices(...wb);
+      const worldDiff = maxDiff(wa[2], wb[2]);
+      const childWorld = [wa[2][28], wa[2][29], wa[2][30]]; // parent offset applied
+      // skinPalette: translate +3 then inverse-bind -3 cancels.
+      const bw = new Float32Array(16); bw[0] = bw[5] = bw[10] = bw[15] = 1; bw[12] = 3;
+      const ib = new Float32Array(16); ib[0] = ib[5] = ib[10] = ib[15] = 1; ib[12] = -3;
+      const palW = new Float32Array(16), palJ = new Float32Array(16);
+      wasmCore.skinPalette(bw, ib, palW); js.skinPalette(bw, ib, palJ);
+      // skinVertices: out-of-range bone index clamps, zero weights pass through.
+      const palette = new Float32Array(32);
+      palette[0] = palette[5] = palette[10] = palette[15] = 1;
+      palette[16] = palette[21] = palette[26] = palette[31] = 1; palette[28] = 2;
+      const mkSkin = () => [
+        new Float32Array([1, 0, 0, 1, 0, 0, 1, 2, 3]),
+        new Float32Array([0, 1, 0, 0, 1, 0, 0, 0, 1]),
+        new Uint32Array([0, 999, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]),
+        new Float32Array([0.5, 0.5, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]),
+        palette, new Float32Array(9), new Float32Array(9),
+      ];
+      const sa = mkSkin(), sb = mkSkin();
+      const vW = wasmCore.skinVertices(...sa), vJ = js.skinVertices(...sb);
+      const skinDiff = Math.max(maxDiff(sa[5], sb[5]), maxDiff(sa[6], sb[6]));
+      ok = nW === 3 && nJ === 3 && worldDiff < 1e-6 &&
+        childWorld[0] === 2 && childWorld[1] === 1 &&
+        wa[2].every(Number.isFinite) &&
+        maxDiff(palW, palJ) < 1e-6 && Math.abs(palW[12]) < 1e-6 &&
+        vW === 3 && vJ === 3 && skinDiff < 1e-6 &&
+        sa[5][0] === 2 && sa[5][3] === 3 && // blended / bone-1 translated
+        sa[5][6] === 1 && sa[5][7] === 2 && sa[5][8] === 3; // zero-weight passthrough
+      detail = `worldDiff=${worldDiff.toExponential(2)} child=${childWorld.join(',')} skinDiff=${skinDiff.toExponential(2)} out=${[...sa[5]].join(',')}`;
+    } catch (e) { detail = 'threw: ' + e.message; }
+    check('wasm worldMatrices/skin matches JS twin (hostile inputs)', ok, detail);
+  }
+  {
+    // Auto routing: small batch stays on JS even when WASM is available.
+    let ok = false, detail = '';
+    try {
+      const auto = await FOUR.loadWasmCore();
+      auto.particlesStep(...particleData(4), 1 / 60, [0, 0, 0], 0);
+      const buf = wasmCore.allocF32(4);
+      buf.view().set([1, 2, 3, 4]);
+      const readBack = [...buf.view()];
+      buf.free(); buf.free(); // double-free is a no-op
+      let afterFree = '';
+      try { buf.view(); } catch (e) { afterFree = e.message; }
+      const ibuf = wasmCore.allocI32(2);
+      ibuf.view().set([-3, 7]);
+      const iRead = [...ibuf.view()];
+      ibuf.free();
+      wasmCore.dispose();
+      ok = auto.wasmAvailable && auto.stats.jsCalls === 1 && auto.stats.wasmCalls === 0 &&
+        readBack.join(',') === '1,2,3,4' && iRead.join(',') === '-3,7' &&
+        /already freed/.test(afterFree);
+      detail = `autoStats=${JSON.stringify(auto.stats)} readBack=${readBack.join(',')} afterFree=${JSON.stringify(afterFree)}`;
+    } catch (e) { detail = 'threw: ' + e.message; }
+    check('wasm threshold routing + buffer lifecycle', ok, detail);
+  }
+  {
+    // JS kernels directly: empty batches and a NaN particle.
+    const empty = new Float32Array(0);
+    const r0 = FOUR.jsKernels.particlesStep(empty, empty, empty, empty, empty, empty, empty, empty, empty, NaN, null, NaN);
+    const r1 = FOUR.jsKernels.worldMatrices(empty, new Int32Array(0), empty);
+    const r2 = FOUR.jsKernels.skinVertices(new Float32Array(3), new Float32Array(3),
+      new Uint32Array(4), new Float32Array(4), empty, new Float32Array(3), new Float32Array(3));
+    const data = particleData(2);
+    data[0][0] = NaN; // poisoned particle is skipped, the other still steps
+    const alive = FOUR.jsKernels.particlesStep(...data, 1 / 60, [0, 0, 0], 0);
+    check('jsKernels empty/NaN inputs safe',
+      r0 === 0 && r1 === 0 && r2 === 0 && alive === 1 &&
+      [data[0][3], data[0][4], data[0][5]].every(Number.isFinite),
+      `empty=${r0}/${r1}/${r2} aliveWithNaN=${alive}`);
+  }
+
+  // --- core entry (dist/four.core.js): included surfaces + exclusions ---
+  const CORE = await import('../dist/four.core.js');
+  {
+    let ok = false, detail = '';
+    try {
+      const s = CORE.createScene();
+      const e = s.add({ mesh: { geo: CORE.geo.cube(), material: CORE.material() }, position: [1, 2, 3] });
+      s.evaluate();
+      const mod = CORE.applyModifiers(CORE.geo.cube(), [{ type: 'array', count: 2, offset: [2, 0, 0] }]);
+      const pts = CORE.scatter({ count: 8, seed: 7 });
+      const pts2 = CORE.scatter({ count: 8, seed: 7 });
+      ok = Math.abs(e.world[12] - 1) < 1e-6 && Math.abs(e.world[13] - 2) < 1e-6 &&
+        mod.indices.length === 72 && mod.positions.every(Number.isFinite) &&
+        pts.length === 8 && JSON.stringify(pts) === JSON.stringify(pts2) &&
+        typeof CORE.create === 'function' && typeof CORE.Engine === 'function' &&
+        typeof CORE.PhysicsWorld === 'function' && typeof CORE.ModifierStack === 'function';
+      detail = `world=${e.world[12]},${e.world[13]} modTris=${mod.indices.length / 3} scatter=${pts.length}`;
+    } catch (e) { detail = 'threw: ' + e.message; }
+    check('core entry included surfaces work', ok, detail);
+  }
+  {
+    const attempts = [
+      ['Rig', () => new CORE.Rig()], ['Bone', () => new CORE.Bone()],
+      ['Animator', () => new CORE.Animator()], ['AnimationClip', () => new CORE.AnimationClip()],
+      ['CombatSystem', () => new CORE.CombatSystem()], ['ImpactFX', () => new CORE.ImpactFX()],
+      ['SceneEditor', () => new CORE.SceneEditor()],
+      ['parseGLB', () => CORE.parseGLB()], ['loadGLB', () => CORE.loadGLB()],
+      ['exportGLB', () => CORE.exportGLB()], ['createFighter', () => CORE.createFighter()],
+      ['buildDemo', () => CORE.buildDemo()], ['createFightClips', () => CORE.createFightClips()],
+      ['normalizeSkinWeights', () => CORE.normalizeSkinWeights()],
+      ['attachFighterBoxes', () => CORE.attachFighterBoxes()],
+    ];
+    const bad = [];
+    for (const [name, fn] of attempts) {
+      try { fn(); bad.push(name + ':no-throw'); }
+      catch (e) { if (!/core build excludes/.test(e.message)) bad.push(name + ':' + e.message); }
+    }
+    check('core entry exclusions throw clear error',
+      bad.length === 0 && Array.isArray(CORE.DEMOS) && CORE.DEMOS.length === 0 &&
+      Array.isArray(CORE.HUMANOID_BONES) && CORE.HUMANOID_BONES.length === 0 &&
+      Object.isFrozen(CORE.DEMOS) && Object.isFrozen(CORE.HUMANOID_BONES),
+      bad.length ? `bad=${bad.join(';')}` : `${attempts.length} stubs throw, DEMOS/HUMANOID_BONES empty+frozen`);
+  }
+  {
+    // No-globals can only be proven in a fresh process (full entry already
+    // installed window/global FOUR in this one).
+    let ok = false, detail = '';
+    try {
+      const coreUrl = new URL('../dist/four.core.js', import.meta.url).href;
+      const script = `const C = await import(${JSON.stringify(coreUrl)});` +
+        `const s = C.createScene(); const e = s.add({ position: [1, 0, 0] }); s.evaluate();` +
+        `console.log(JSON.stringify({ four: typeof globalThis.FOUR, Four: typeof globalThis.Four, x: e.world[12] }));`;
+      const out = execFileSync(process.execPath,
+        ['--input-type=module', '-e', script], { encoding: 'utf8', timeout: 15000 });
+      const parsed = JSON.parse(out.trim().split('\n').pop());
+      ok = parsed.four === 'undefined' && parsed.Four === 'undefined' && parsed.x === 1;
+      detail = `child=${out.trim()}`;
+    } catch (e) { detail = 'threw: ' + e.message; }
+    check('core entry installs no globals (fresh process)', ok, detail);
+  }
+
+  // --- modifiers: hostile battery ---
+  {
+    const geoFinite = (g) => !!g && g.positions.length > 0 &&
+      g.positions.every(Number.isFinite) &&
+      (!g.normals || g.normals.every(Number.isFinite)) &&
+      Array.from(g.indices).every((i) => Number.isInteger(i) && i >= 0 && i < g.positions.length / 3);
+    const cases = [
+      ['subdiv levels NaN', [{ type: 'subdivision', levels: NaN }], (g) => g.indices.length > 36],
+      ['subdiv levels 99 clamped', [{ type: 'subdivision', levels: 99 }], (g) => g.indices.length / 3 <= 768],
+      ['subdiv levels -5 clamped', [{ type: 'subdivision', levels: -5 }], (g) => g.indices.length === 36],
+      ['array count NaN', [{ type: 'array', count: NaN, offset: [2, 0, 0] }], null],
+      ['array count 1e9 clamped', [{ type: 'array', count: 1e9, offset: [2, 0, 0] }], (g) => g.indices.length / 3 <= 12000],
+      ['array count -3 + NaN offset', [{ type: 'array', count: -3, offset: [NaN, Infinity, null] }], null],
+      ['mirror bogus axis', [{ type: 'mirror', axis: 'banana' }], null],
+      ['mirror axis array', [{ type: 'mirror', axis: ['x', 'y'] }], null],
+      ['solidify thickness NaN', [{ type: 'solidify', thickness: NaN }], null],
+      ['solidify thickness -1', [{ type: 'solidify', thickness: -1 }], null],
+      ['bevel NaN', [{ type: 'bevel', width: NaN, segments: NaN }], null],
+      ['decimate ratio NaN', [{ type: 'decimate', ratio: NaN }], null],
+      ['decimate ratio 99', [{ type: 'decimate', ratio: 99 }], null],
+      ['null spec', [null], (g) => g.indices.length === 36],
+      ['string spec', ['mirror'], null],
+      ['empty stack', [], (g) => g.indices.length === 36],
+      ['__proto__ type', [{ type: '__proto__' }], (g) => g.indices.length === 36],
+      ['constructor type', [{ type: 'constructor' }], (g) => g.indices.length === 36],
+    ];
+    const bad = [];
+    let warnings = 0;
+    for (const [name, specs, extra] of cases) {
+      const r = captureWarn(() => FOUR.applyModifiers(geo.cube(), specs));
+      warnings += r.warnings.length;
+      if (r.threw || !geoFinite(r.result) || (extra && !extra(r.result))) {
+        bad.push(name + (r.threw ? ':threw' : ':bad-geo'));
+      }
+    }
+    const nullGeo = captureWarn(() => FOUR.applyModifiers(null, [{ type: 'mirror' }]));
+    const nullStack = captureWarn(() => FOUR.applyModifiers(geo.cube(), null));
+    warnings += nullGeo.warnings.length + nullStack.warnings.length;
+    if (nullGeo.threw || !nullGeo.result || nullGeo.result.positions.length !== 0) bad.push('null geo');
+    if (nullStack.threw || !geoFinite(nullStack.result)) bad.push('null stack');
+    check('modifiers hostile battery finite + clamped',
+      bad.length === 0 && warnings > 0 && ({}).polluted === undefined,
+      `${cases.length + 2} cases warnings=${warnings}${bad.length ? ' bad=' + bad.join(';') : ''}`);
+  }
+  {
+    let ok = false, detail = '';
+    const r = captureWarn(() => {
+      const s = createScene();
+      const e = s.add({ mesh: { geo: geo.cube(), material: material() } });
+      const stack = new FOUR.ModifierStack(e);
+      stack.add(null); stack.add({}); stack.add('mirror');
+      stack.add(FOUR.modifiers.array({ count: 2, offset: [2, 0, 0] }));
+      const g = stack.apply();
+      return { stackLen: stack.stack.length, tris: g.indices.length / 3, finite: g.positions.every(Number.isFinite) };
+    });
+    const factories = [FOUR.modifiers.mirror(null), FOUR.modifiers.mirror('x'), FOUR.modifiers.array({ count: NaN })];
+    ok = !r.threw && r.result.stackLen === 1 && r.result.tris === 24 && r.result.finite &&
+      r.warnings.length >= 3 &&
+      factories.every((d) => d && typeof d.type === 'string' && d.enabled === true);
+    detail = r.threw ? 'threw: ' + r.threw.message
+      : `stack=${r.result.stackLen} tris=${r.result.tris} warnings=${r.warnings.length}`;
+    check('ModifierStack hostile descriptors rejected', ok, detail);
+  }
+
+  // --- procedural: hostile battery ---
+  {
+    const ptsFinite = (a) => Array.isArray(a) && a.every((p) => {
+      const q = p?.position || p;
+      return Array.isArray(q) && q.length >= 3 && q.slice(0, 3).every(Number.isFinite) &&
+        (!p?.scale || p.scale.every(Number.isFinite)) &&
+        (!p?.rotation || p.rotation.every(Number.isFinite));
+    });
+    const nanPlane = () => { const g = geo.plane(2, 2, 1); g.positions[0] = NaN; return g; };
+    const cases = [
+      ['scatter count NaN defaults', () => FOUR.scatter({ count: NaN, seed: 1 }), (a) => a.length > 0],
+      ['scatter count -5 empty', () => FOUR.scatter({ count: -5 }), (a) => a.length === 0],
+      ['scatter impossible minDistance terminates',
+        () => FOUR.scatter({ count: 1000, area: [1, 1], minDistance: 10, seed: 1 }), (a) => a.length >= 1 && a.length < 1000],
+      ['scatter area/seed NaN', () => FOUR.scatter({ count: 5, area: [NaN, Infinity], seed: NaN }), (a) => a.length === 5],
+      ['scatter null opts', () => FOUR.scatter(null), (a) => a.length > 0],
+      ['scatter hostile scale', () => FOUR.scatter({ count: 3, seed: 1, scale: [NaN, Infinity] }), (a) => a.length === 3],
+      ['scatterInVolume inverted bounds',
+        () => FOUR.scatterInVolume({ count: 10, seed: 1, bounds: [[10, 2, 10], [-10, 0, -10]] }), (a) => a.length === 10],
+      ['scatterInVolume NaN bounds',
+        () => FOUR.scatterInVolume({ count: 10, seed: 1, bounds: [[NaN, 0, 0], [Infinity, 1, 1]] }), (a) => a.length === 10],
+      ['scatterOnSurface empty geo',
+        () => FOUR.scatterOnSurface({ positions: new Float32Array(0), indices: new Uint32Array(0) }, { count: 5, seed: 1 }),
+        (a) => a.length === 0],
+      ['scatterOnSurface null geo', () => FOUR.scatterOnSurface(null, { count: 5 }), (a) => a.length === 0],
+      ['scatterOnSurface NaN verts', () => FOUR.scatterOnSurface(nanPlane(), { count: 5, seed: 1 }), (a) => a.length === 5],
+      ['instanceTransforms hostile',
+        () => FOUR.instanceTransforms([{ position: [NaN, Infinity, 0], scale: NaN }, {}, null, 'x'], { seed: 1 }),
+        (a) => a.length === 4],
+      ['radialArray hostile', () => FOUR.radialArray({ count: NaN, radius: NaN }), (a) => a.length > 0 && a.length <= 100000],
+      ['gridArray hostile', () => FOUR.gridArray({ count: [NaN, -1], spacing: NaN }), (a) => a.length > 0 && a.length <= 100000],
+    ];
+    const bad = [];
+    for (const [name, fn, extra] of cases) {
+      try {
+        const a = fn();
+        if (!ptsFinite(a) || !extra(a)) bad.push(name);
+      } catch { bad.push(name + ':threw'); }
+    }
+    // RNG / merge / transform / instances hostile inputs.
+    const rngVals = [NaN, -1, 'x', Infinity].map((s) => FOUR.createRNG(s)());
+    if (!rngVals.every((v) => Number.isFinite(v) && v >= 0 && v < 1)) bad.push('createRNG hostile seed');
+    const merged = captureWarn(() => FOUR.mergeGeometries([geo.cube(), null, {}]));
+    if (merged.threw || merged.result.positions.length !== 72 ||
+      !merged.result.positions.every(Number.isFinite)) bad.push('mergeGeometries hostile');
+    const transformed = FOUR.transformGeometry(geo.cube(),
+      { position: [NaN, 0, 0], scale: NaN, rotation: [NaN, 0, 0, NaN] });
+    if (!transformed.positions.every(Number.isFinite)) bad.push('transformGeometry NaN');
+    const inst = FOUR.createInstances({ geoName: 'constructor', transforms: [{ position: [0, 0, 0] }] });
+    if (!inst.mesh.geo.positions.every(Number.isFinite) || !inst.mesh.geo.positions.length) {
+      bad.push('createInstances geoName=constructor');
+    }
+    check('procedural hostile battery finite + bounded', bad.length === 0,
+      `${cases.length + 4} cases${bad.length ? ' bad=' + bad.join(';') : ''}`);
+  }
+
+  // --- constraints / drivers / keyframes: hostile battery ---
+  {
+    const bad = [];
+    const run = (name, fn) => {
+      const r = captureWarn(fn);
+      if (r.threw) bad.push(name + ':threw');
+      else if (!r.result) bad.push(name);
+    };
+    run('unknown type', () => {
+      const s = createScene(); const e = s.add({ position: [0, 0, 0] });
+      const r = captureWarn(() => s.addConstraint(e, { type: '__nope__' }));
+      s.evaluate();
+      return !r.threw && e.position.every(Number.isFinite);
+    });
+    run('null target', () => {
+      const s = createScene(); const e = s.add({ position: [1, 2, 3] });
+      captureWarn(() => s.addConstraint(e, { type: 'copyLocation', target: null, influence: NaN }));
+      s.evaluate();
+      return JSON.stringify(e.position) === '[1,2,3]';
+    });
+    run('self target', () => {
+      const s = createScene(); const e = s.add({ position: [1, 0, 0] });
+      captureWarn(() => s.addConstraint(e, { type: 'copyLocation', target: e }));
+      s.evaluate();
+      return e.position[0] === 1 && e.position.every(Number.isFinite);
+    });
+    run('cycle A<->B detected', () => {
+      const s = createScene();
+      const a = s.add({ position: [1, 0, 0] }); const b = s.add({ position: [0, 2, 0] });
+      captureWarn(() => {
+        s.addConstraint(a, { type: 'copyLocation', target: b });
+        s.addConstraint(b, { type: 'copyLocation', target: a });
+      });
+      s.evaluate(); s.evaluate();
+      return a.position.every(Number.isFinite) && b.position.every(Number.isFinite);
+    });
+    run('limit inverted/NaN bounds finite', () => {
+      const s = createScene(); const e = s.add({ position: [10, -5, 0] });
+      s.addConstraint(e, { type: 'limitLocation', min: [5, NaN, 0], max: [-5, 1, Infinity] });
+      s.evaluate();
+      return e.position.every(Number.isFinite);
+    });
+    run('influence clamped', () => {
+      const xs = [NaN, 99, -1, 0.5].map((inf) => {
+        const s = createScene();
+        const t = s.add({ position: [4, 0, 0] }); const e = s.add({ position: [0, 0, 0] });
+        s.addConstraint(e, { type: 'copyLocation', target: t, influence: inf });
+        s.evaluate();
+        return e.position[0];
+      });
+      return xs.every((x) => Number.isFinite(x) && x >= 0 && x <= 4) &&
+        xs[1] === 4 && xs[2] === 0 && xs[3] === 2;
+    });
+    run('lookAt coincident finite', () => {
+      const s = createScene();
+      const t = s.add({ position: [0, 0, 0] }); const e = s.add({ position: [0, 0, 0] });
+      s.addConstraint(e, { type: 'lookAt', target: t });
+      s.evaluate();
+      return e.rotation.every(Number.isFinite);
+    });
+    run('copyScale/Rotation hostile target', () => {
+      const s = createScene();
+      const t = s.add({ position: [0, 0, 0], scale: [2, NaN, Infinity] });
+      t.rotation = [NaN, 0, 0, 0];
+      const e = s.add({});
+      s.addConstraint(e, { type: 'copyScale', target: t });
+      s.addConstraint(e, { type: 'copyRotation', target: t });
+      s.evaluate();
+      return e.scale.every(Number.isFinite) && e.rotation.every(Number.isFinite);
+    });
+    check('constraints hostile battery safe', bad.length === 0,
+      `8 cases${bad.length ? ' bad=' + bad.join(';') : ''}`);
+  }
+  {
+    const bad = [];
+    const run = (name, fn) => { try { if (!fn()) bad.push(name); } catch { bad.push(name + ':threw'); } };
+    const driverScene = (path, expression) => {
+      const s = createScene();
+      const src = s.add({ position: [0, 3, 0] }); const dst = s.add({ position: [7, 0, 0] });
+      captureWarn(() => dst.addDriver(path, { target: src, path: 'position.y', expression }));
+      s.evaluate();
+      return dst;
+    };
+    run('driver injection expression inert', () => {
+      const dst = driverScene('position.x', 'x; globalThis.PWNED=1');
+      return globalThis.PWNED === undefined && dst.position.every(Number.isFinite);
+    });
+    run('driver __proto__ path no pollution', () => {
+      driverScene('__proto__.polluted', 'x');
+      return ({}).polluted === undefined;
+    });
+    run('driver constructor path no pollution', () => {
+      driverScene('constructor.prototype.polluted', 'x');
+      return ({}).polluted === undefined;
+    });
+    run('driver x/0 finite', () => driverScene('position.x', 'x/0').position.every(Number.isFinite));
+    run('keyframe hostile keys finite', () => {
+      const s = createScene(); const e = s.add({ position: [0, 0, 0] });
+      s.addKeyframeTrack(e, { target: 'position.y', keys: [[NaN, NaN], [1, Infinity], ['x', 'y'], null] });
+      s.evaluate(0.5);
+      return e.position.every(Number.isFinite);
+    });
+    run('keyframe __proto__ target no pollution', () => {
+      const s = createScene(); const e = s.add({ position: [0, 0, 0] });
+      s.addKeyframeTrack(e, { target: '__proto__.polluted', keys: [[0, 1], [1, 2]] });
+      s.evaluate(1);
+      return ({}).polluted === undefined && e.position.every(Number.isFinite);
+    });
+    run('updateConstraints hostile args', () =>
+      FOUR.updateConstraints(null, NaN) === null && !!FOUR.updateConstraints({}, NaN));
+    check('drivers/keyframes hostile battery safe', bad.length === 0,
+      `7 cases${bad.length ? ' bad=' + bad.join(';') : ''}`);
+  }
+
+  // --- editor export sanitization (headless: no document in Node) ---
+  {
+    let ok = false, detail = '';
+    try {
+      // Raw hostile entities bypass scene sanitization on purpose: this
+      // exercises the editor's own fmt/arr/JSON escaping.
+      const entities = new Map([
+        [1, {
+          name: 'x"\n; globalThis.PWNED=1 //',
+          mesh: {
+            geo: { aabb: [[0, 0, 0], [NaN, 1, 1]] },
+            material: { color: 'red', metallic: NaN, roughness: Infinity, emissive: 'x', emissiveIntensity: NaN, opacity: NaN },
+          },
+          position: 'nope', rotation: [NaN, Infinity, null, 'a'], scale: [Infinity, 0, -1],
+        }],
+        [2, { name: 'empty\n; globalThis.PWNED2=1', mesh: null, light: null }],
+        [3, {
+          name: 'lamp',
+          light: { type: 'point"\n;evil()//', color: 'red', intensity: NaN, range: Infinity, direction: null },
+          position: [0, 1, 0],
+        }],
+      ]);
+      const editor = new FOUR.SceneEditor({
+        scene: { entities, sky: { sunIntensity: NaN }, fog: { density: Infinity } },
+        exposure: 'x', preset: { bloomStrength: NaN, vignette: Infinity, grain: 'x' },
+      });
+      const code = editor.exportCode();
+      let parses = false;
+      try { new Function(code.replace(/^import.*$/m, '')); parses = true; } catch { parses = false; }
+      const injectedLine = code.split('\n').some((l) => /^\s*;\s*globalThis\.PWNED/.test(l));
+      const emptyCode = new FOUR.SceneEditor(null).exportCode();
+      ok = typeof code === 'string' && parses && !injectedLine &&
+        !/\bNaN\b|\bInfinity\b/.test(code) &&
+        code.includes('globalThis.PWNED=1') && // present only JSON-escaped
+        globalThis.PWNED === undefined && globalThis.PWNED2 === undefined &&
+        /scene was empty/.test(emptyCode);
+      detail = `parses=${parses} injectedLine=${injectedLine} nonFiniteTokens=${/\bNaN\b|\bInfinity\b/.test(code)} lines=${code.split('\n').length}`;
+    } catch (e) { detail = 'threw: ' + e.message; }
+    check('editor exportCode hostile sanitization', ok, detail);
+  }
+  {
+    let ok = false, detail = '';
+    try {
+      const good = new FOUR.SceneEditor({ scene: createScene() },
+        { exportGLB: async () => new Uint8Array([1, 2, 3]) });
+      const bytes = await good.exportGLB();
+      const empty = new FOUR.SceneEditor({ scene: createScene() },
+        { exportGLB: async () => new Uint8Array(0) });
+      let emptyMsg = '';
+      try { await empty.exportGLB(); } catch (e) { emptyMsg = e.message; }
+      ok = bytes.length === 3 && bytes[0] === 1 && /no data/.test(emptyMsg);
+      detail = `bytes=${bytes.length} emptyRejects=${JSON.stringify(emptyMsg)}`;
+    } catch (e) { detail = 'threw: ' + e.message; }
+    check('editor exportGLB headless resolution', ok, detail);
   }
 }
 

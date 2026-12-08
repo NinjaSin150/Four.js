@@ -329,7 +329,8 @@ export class Animator {
       this.clips.set(name, clipOrFn); return this;
     }
     if (clipOrFn && typeof clipOrFn === 'object' && clipOrFn.tracks) {
-      this.clips.set(name, new AnimationClip({ name, ...clipOrFn })); return this;
+      // Registered name wins over any name inside the spec.
+      this.clips.set(name, new AnimationClip({ ...clipOrFn, name })); return this;
     }
     this._warnOnce(`add:${name}`, `Four.js Animator.add: "${name}" is not a clip or function`);
     return this;
@@ -340,7 +341,16 @@ export class Animator {
     const c = clip instanceof AnimationClip ? clip
       : clip && typeof clip === 'object' ? new AnimationClip(clip) : null;
     if (!c) { this._warnOnce('addClip', 'Four.js Animator.addClip: not a clip'); return this; }
-    this.clips.set(maybeClip !== undefined ? String(nameOrClip) : c.name, c);
+    const name = maybeClip !== undefined ? nameOrClip : c.name;
+    if (typeof name !== 'string' || !name) {
+      this._warnOnce('addClip:name', 'Four.js Animator.addClip: name must be a non-empty string');
+      return this;
+    }
+    if (!this.clips.has(name) && this.clips.size >= 1024) {
+      this._warnOnce('add:cap', 'Four.js Animator.add: clip cap (1024) reached');
+      return this;
+    }
+    this.clips.set(name, c);
     return this;
   }
 
@@ -451,8 +461,9 @@ export class Animator {
       return false;
     }
     resolved.sort((a, b) => a.at - b.at);
-    const layerName = typeof o.layer === 'string' && o.layer ? o.layer : 'base';
+    const layerName = typeof o.layer === 'string' && o.layer ? o.layer.slice(0, 128) : 'base';
     const existing = this.layers.get(layerName);
+    if (!existing && this.layers.size >= 64) { this._warnOnce('layers', 'Four.js Animator: layer cap (64) reached'); return false; }
     let fromPose = null;
     if (existing && existing.clip) fromPose = this._layerPose(existing, null);
     if (o.rootMotion) this._warnOnce('playBlend:root', 'Four.js Animator.playBlend: rootMotion is not extracted from blend layers');
@@ -815,12 +826,16 @@ export class Animator {
     }
     l.prevRootPos = pos;
     if (!finalPose?.[bone]) return;
+    // A layer masked away from the root bone must not drive its pose at
+    // all (delta above is still extracted: rootMotion was opted into).
+    if (l.mask && !l.mask.has(bone)) return;
     // Keep the character in place; the game moves it by rootMotion.delta.
-    // XZ is pinned to bind; authored Y (absolute local, per clip semantics)
-    // is preserved so run bob / jump height survive and a Hips-rooted clip
-    // does not sink to the floor.
+    // XZ is pinned to bind; Y comes from the already-blended pose, so run
+    // bob / jump height survive at full weight, ramp with fade/weight
+    // below it, and a Hips-rooted clip does not sink to the floor.
     const bind = bindRoot[bone] || [0, 0, 0];
-    finalPose[bone].position = [bind[0], pos[1], bind[2]];
+    const blendedY = finalPose[bone].position?.[1];
+    finalPose[bone].position = [bind[0], Number.isFinite(blendedY) ? blendedY : pos[1], bind[2]];
   }
 
   _applyFootIK(pose) {
@@ -832,17 +847,22 @@ export class Animator {
         const footW = this._worldPos(pose, leg.foot);
         if (!hipW || !kneeW || !footW) break;
         if (footW[1] >= this._footIK.groundY - 1e-4) break;
-        const l1 = v3.dist(hipW, kneeW), l2 = v3.dist(kneeW, footW);
+        // Pitch-only solve: work with YZ-projected segment lengths (pitch
+        // about X preserves them and the X offsets). Using full 3D lengths
+        // overstates reach for an abducted leg and misplaces the knee.
+        const l1 = Math.hypot(kneeW[1] - hipW[1], kneeW[2] - hipW[2]);
+        const l2 = Math.hypot(footW[1] - kneeW[1], footW[2] - kneeW[2]);
         if (l1 < EPS || l2 < EPS) break;
-        // Target: same XZ, lifted to the ground plane, reach-clamped.
+        // Target: same XZ, lifted to the ground plane, reach-clamped in YZ.
         let target = [footW[0], this._footIK.groundY, footW[2]];
-        let d = v3.dist(hipW, target);
+        let d = Math.hypot(target[1] - hipW[1], target[2] - hipW[2]);
         const maxD = Math.min(l1 + l2 - 1e-4, this._footIK.maxReach > 0 ? this._footIK.maxReach : Infinity);
         const minD = Math.abs(l1 - l2) + 1e-4;
         if (!(d > EPS) || maxD <= minD) break;
         if (d > maxD || d < minD) {
           const clamped = clamp(d, minD, maxD);
-          target = v3.add(hipW, v3.scale(v3.sub(target, hipW), clamped / d));
+          const s = clamped / d;
+          target = [target[0], hipW[1] + (target[1] - hipW[1]) * s, hipW[2] + (target[2] - hipW[2]) * s];
           d = clamped;
         }
         // Angles in the YZ plane, measured from straight down toward +Z.

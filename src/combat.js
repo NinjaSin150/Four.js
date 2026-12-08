@@ -35,7 +35,14 @@ function warn(msg) {
 function centerOf(box) {
   const p = box && (box.position || box.pos || box.center);
   if (!p || !Number.isFinite(p[0]) || !Number.isFinite(p[1]) || !Number.isFinite(p[2])) return null;
-  return p;
+  return clampVec(p);
+}
+// Finite-but-huge coordinates overflow midpoint/distance math to Infinity;
+// clamp to the same magnitude rig/physics positions live in. Returns the
+// original array untouched on the normal path (no per-frame allocation).
+function clampVec(p) {
+  if (Math.abs(p[0]) <= 1e7 && Math.abs(p[1]) <= 1e7 && Math.abs(p[2]) <= 1e7) return p;
+  return [clamp(p[0], -1e7, 1e7), clamp(p[1], -1e7, 1e7), clamp(p[2], -1e7, 1e7)];
 }
 function radiusOf(box) {
   const r = box && (box.radius ?? box.r);
@@ -73,7 +80,8 @@ function shapeOf(box) {
   if (!c) return null;
   const shape = typeof box.shape === 'string' ? box.shape.toLowerCase() : 'sphere';
   if (shape === 'capsule') {
-    const b = box.positionB || box.end || box.b;
+    const rawB = box.positionB || box.end || box.b;
+    const b = isVec(rawB) ? clampVec(rawB) : rawB;
     const r = radiusOf(box);
     if (isVec(b) && r !== null) {
       const mid = [(c[0] + b[0]) / 2, (c[1] + b[1]) / 2, (c[2] + b[2]) / 2];
@@ -198,7 +206,7 @@ function shapeClosest(A, B) {
         return Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2]);
       };
       let lo = 0, hi = 1;
-      for (let i = 0; i < 32; i++) {
+      for (let i = 0; i < 32 && hi - lo > 1e-4; i++) {
         const m1 = lo + (hi - lo) / 3, m2 = hi - (hi - lo) / 3;
         if (distAt(m1) < distAt(m2)) hi = m2; else lo = m1;
       }
@@ -252,7 +260,7 @@ export class CombatSystem {
     this.fighters = new Map(); // id -> fighter
     this._fighterList = null; // cached values array for update()
     this.time = 0;
-    // hitbox object -> { wasActive, activation, seenStamp, hits: Map<defenderId, time> }
+    // hitbox object -> { wasActive, activation, seenStamp, hits: Map<defender, time> }
     this._state = new WeakMap();
   }
 
@@ -260,16 +268,19 @@ export class CombatSystem {
   register(fighter) {
     if (!fighter || typeof fighter !== 'object') { warn('register(fighter) needs an object {id, rig, team?, onHit?}.'); return null; }
     if (!fighter.rig || typeof fighter.rig !== 'object') { warn(`fighter "${fighter.id ?? '?'}" has no rig; not registered.`); return null; }
-    if (fighter.id === undefined || fighter.id === null) {
-      fighter.id = `fighter-${NEXT_FIGHTER++}`;
-      warn(`fighter had no id; assigned "${fighter.id}".`);
+    let id = fighter.id;
+    if (id === undefined || id === null) {
+      id = `fighter-${NEXT_FIGHTER++}`;
+      warn(`fighter had no id; assigned "${id}".`);
+      // A frozen fighter cannot take the id; register under it anyway.
+      try { fighter.id = id; } catch { /* frozen fighter */ }
     }
-    if (this.fighters.has(fighter.id)) warn(`fighter id "${fighter.id}" already registered; replacing it.`);
+    if (this.fighters.has(id)) warn(`fighter id "${id}" already registered; replacing it.`);
     if (fighter.onHit !== undefined && typeof fighter.onHit !== 'function') {
-      warn(`fighter "${fighter.id}" onHit is not a function; ignoring it.`);
+      warn(`fighter "${id}" onHit is not a function; ignoring it.`);
       fighter = { ...fighter, onHit: undefined };
     }
-    this.fighters.set(fighter.id, fighter);
+    this.fighters.set(id, fighter);
     this._fighterList = null;
     return fighter;
   }
@@ -364,16 +375,19 @@ export class CombatSystem {
           const shapeA = shapeOf(hitbox);
           if (!shapeA) { warn(`hitbox "${hitbox.name ?? '?'}" has no valid position/radius; skipping.`); continue; }
           const hp = shapeA.c, hr = shapeA.r;
-          const cooldown = Math.max(0, finite(hitbox.cooldown, this.hitCooldown));
+          const cooldown = Math.min(3600, Math.max(0, finite(hitbox.cooldown, this.hitCooldown)));
 
           for (const defender of fighters) {
-            if (defender === attacker || defender.id === attacker.id || defender.rig === attacker.rig) continue;
+            if (defender === attacker || defender.rig === attacker.rig) continue;
+            if (defender.id !== undefined && defender.id !== null && defender.id === attacker.id) continue;
             if (!this.friendlyFire
               && attacker.team !== undefined && attacker.team !== null
               && defender.team !== undefined && defender.team !== null
               && attacker.team === defender.team) continue;
 
-            const lastHit = state.hits.get(defender.id);
+            // Keyed by fighter object, not id: a frozen fighter registered
+            // without an id has id===undefined, shared by every such fighter.
+            const lastHit = state.hits.get(defender);
             if (lastHit !== undefined && (cooldown <= 0 || this.time - lastHit < cooldown)) continue;
 
             // One event per defender per activation: report the closest hurtbox.
@@ -388,7 +402,7 @@ export class CombatSystem {
             }
             if (!best) continue;
 
-            state.hits.set(defender.id, this.time);
+            state.hits.set(defender, this.time);
             const bestPos = bestShape.c, bestR = bestShape.r;
             let direction, point;
             if (shapeA.kind === 'sphere' && bestShape.kind === 'sphere') {
@@ -424,15 +438,18 @@ export class CombatSystem {
               point,
               damage: Math.min(1e9, Math.max(0, finite(hitbox.damage, this.defaultDamage))),
               knockback: Array.isArray(rawKb) || ArrayBuffer.isView(rawKb)
-                ? [finite(rawKb[0], 0), finite(rawKb[1], 0), finite(rawKb[2], 0)]
+                ? [clamp(finite(rawKb[0], 0), -1e6, 1e6), clamp(finite(rawKb[1], 0), -1e6, 1e6), clamp(finite(rawKb[2], 0), -1e6, 1e6)]
                 : rawKb && typeof rawKb === 'object'
-                  ? [finite(rawKb.x, 0), finite(rawKb.y, 0), finite(rawKb.z, 0)]
-                  : finite(rawKb, 0),
+                  ? [clamp(finite(rawKb.x, 0), -1e6, 1e6), clamp(finite(rawKb.y, 0), -1e6, 1e6), clamp(finite(rawKb.z, 0), -1e6, 1e6)]
+                  : clamp(finite(rawKb, 0), -1e6, 1e6),
               direction,
               activation: state.activation,
               time: this.time,
             };
-            if (Number.isFinite(defender.hp)) defender.hp = Math.max(0, defender.hp - event.damage);
+            // A frozen defender must not lose the hit event itself.
+            if (Number.isFinite(defender.hp)) {
+              try { defender.hp = Math.max(0, defender.hp - event.damage); } catch { /* frozen defender */ }
+            }
             events.push(event);
             if (typeof defender.onHit === 'function') {
               try { defender.onHit(event); } catch (err) { warn(`onHit callback threw (${err?.message || err}); combat continues.`); }
@@ -482,9 +499,11 @@ function attachOne(rig, kind, spec) {
   if (Array.isArray(existingList)) {
     const existing = existingList.find((b) => b && b.name === name);
     if (existing) {
-      if (spec.damage !== undefined) existing.damage = spec.damage;
-      if (spec.knockback !== undefined) existing.knockback = spec.knockback;
-      existing.active = kind === 'hurt';
+      try {
+        if (spec.damage !== undefined) existing.damage = spec.damage;
+        if (spec.knockback !== undefined) existing.knockback = spec.knockback;
+        existing.active = kind === 'hurt';
+      } catch { warn(`existing ${kind}box "${name}" is read-only; leaving it as-is.`); }
       return existing;
     }
   }
@@ -572,8 +591,13 @@ export function setHitboxActive(rig, name, active) {
     box = rig.hitboxes.find((b) => b && b.name === name) || null;
   }
   if (!box) { warn(`setHitboxActive: no hitbox named "${name}" on this rig.`); return null; }
-  box.active = !!active;
-  box._combatActivation = (box._combatActivation || 0) + 1; // CombatSystem sees the stamp and re-arms
+  try {
+    box.active = !!active;
+    box._combatActivation = (box._combatActivation || 0) + 1; // CombatSystem sees the stamp and re-arms
+  } catch {
+    warn(`setHitboxActive: hitbox "${box.name ?? name}" is read-only; not ${active ? 'armed' : 'disarmed'}.`);
+    return null;
+  }
   if (box._combatHits instanceof Set) box._combatHits.clear();
   return box;
 }
@@ -586,7 +610,10 @@ export function setBoxActive(rig, name, active) {
   const box = rig && Array.isArray(rig.hurtboxes)
     ? rig.hurtboxes.find((b) => b && b.name === name) || null : null;
   if (!box) { warn(`setBoxActive: no box named "${name}" on this rig.`); return null; }
-  box.active = !!active;
+  try { box.active = !!active; } catch {
+    warn(`setBoxActive: box "${box.name ?? name}" is read-only; unchanged.`);
+    return null;
+  }
   return box;
 }
 

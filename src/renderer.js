@@ -7,7 +7,14 @@
 // is skipped outright — no draw, no render-target allocation for it, and the
 // normal (MRT) attachment is only written when SSAO/SSR will read it. With
 // FXAA off the ACES composite renders straight to the canvas (no LDR
-// intermediate + blit). Scalar/vector uniform uploads are value-cached per
+// intermediate + blit). Under dynamic resolution (scale < 1) the whole
+// post chain runs at render resolution and presents with one bilinear
+// blit upscale — composite/FXAA at canvas resolution would cost more
+// than the scene they post-process on software/weak GPUs. Simple
+// materials (no texture/procedural/extended fields) shade through the
+// lean FS_FAST/FS_INST programs, which match FS_MESH exactly when those
+// features are at their defaults. Scalar/vector uniform uploads are
+// value-cached per
 // program, so re-setting the same material/post state costs nothing.
 //
 // Auto-batching: opaque repeats instance through a twin of the full PBR
@@ -19,15 +26,33 @@
 
 import { m4, M4, num, clamp, frustumPlanes, aabbInFrustum, colorToRGB } from './math.js';
 import {
-  VS_MESH, VS_MESH_BASIC, FS_MESH, VS_INST, FS_INST, VS_DEPTH, FS_DEPTH, VS_PART, FS_PART,
+  VS_MESH, VS_MESH_BASIC, FS_MESH, FS_FAST, VS_INST, FS_INST, VS_DEPTH, FS_DEPTH, VS_PART, FS_PART,
   VS_SKY, FS_SKY, VS_POST, FS_BRIGHT, FS_BLUR, FS_SSAO, FS_SSAO_BLUR, FS_SSR,
   FS_COMPOSITE, FS_FXAA, FS_FALLBACK, VS_LINES, FS_LINES,
 } from './shaders.js';
-import { buildLods, pickLod, hasSkin, MAX_SKIN_BONES } from './geometry.js';
+import { buildLods, pickLod, decimate, hasSkin, withFlatNormals, MAX_SKIN_BONES } from './geometry.js';
+import { Material } from './materials.js';
 
 const MAX_LIGHTS = 8;
 const MAX_PROBES = 8;
 let GEO_ID = 1;
+
+/** True when a world matrix mirrors (negative determinant: odd number of
+ *  negative scale axes, own or inherited). Mirroring flips triangle
+ *  winding on screen, so such draws need frontFace(CW) to keep the same
+ *  faces culled as their unmirrored twins. */
+function isMirrored(m) {
+  return m[0] * (m[5] * m[10] - m[6] * m[9])
+    - m[4] * (m[1] * m[10] - m[2] * m[9])
+    + m[8] * (m[1] * m[6] - m[2] * m[5]) < 0;
+}
+
+/** Double-sided material (side: 'double' | 'both' | 2). Flat shading is
+ *  NOT double-sided — it only changes normals (see _flatGeo). */
+function isDoubleSided(mat) {
+  const s = mat?.side;
+  return s === 'double' || s === 'both' || s === 2;
+}
 
 // Instanced twin of the full PBR mesh program. The fragment stage is the
 // exact FS_MESH source with the base colour taken from a per-instance
@@ -142,7 +167,10 @@ export class Renderer {
   _initGL() {
     const gl = this.canvas.getContext('webgl2', {
       antialias: false, alpha: false, depth: true, stencil: false,
-      powerPreference: 'high-performance', preserveDrawingBuffer: true,
+      // preserveDrawingBuffer stays off: it forces a full-canvas copy on
+      // every present (very costly on software GPUs). captureFrame()
+      // renders then reads back synchronously, which works without it.
+      powerPreference: 'high-performance', preserveDrawingBuffer: false,
       failIfMajorPerformanceCaveat: false,
     });
     if (!gl) {
@@ -164,6 +192,8 @@ export class Renderer {
     this.texCache = new Map();
     this.batchCache = new Map();
     this.pInstFull = null; this._instFullTried = false;
+    this.pFast = null; this._fastTried = false;
+    this._shadowValid = false; this._shadowFrame = 0;
     this.pInstDepth = null; this._instDepthTried = false;
     this._canonCache = new WeakMap();
     this._canonRegistry = new Map();
@@ -171,6 +201,17 @@ export class Renderer {
     this._texIds = new WeakMap();
     this._texSeq = 0;
     this.partCache = new Map();
+    // Material batch-key cache: the legacy key depends on the instanced
+    // program's procedural uniforms, so it must not survive a recompile.
+    this._matKeyCache = new WeakMap();
+    this._matKeyIds = new Map(); this._matKeySeq = 0;
+    // Flat-shaded geometry variants are CPU data (valid across context
+    // loss; their VAOs live in vaoCache/batchCache, which reset above).
+    if (!this._flatCache) this._flatCache = new WeakMap();
+    if (!this._shedGeoCache) this._shedGeoCache = new WeakMap();
+    // Handles from a lost context are invalid; never delete/reuse them.
+    this.shadowTex = null;
+    this.shadowFbo = null;
     this._postVAO = null;
     this._corners = null;
     this._lineVAO = null;
@@ -202,6 +243,13 @@ export class Renderer {
       console.warn('Four.js: composite shader failed — direct fallback output enabled.');
       this._directOnly = true;
     } else this._directOnly = false;
+    // Core-path programs compile now, not on the first visible frame:
+    // a lazy compile mid-scene is a multi-hundred-ms hitch on software
+    // GPUs. SSAO/SSR/particles/lines stay lazy (optional passes).
+    this.pSky = this._compile(VS_SKY, FS_SKY, 'sky');
+    this.pFXAA = this._compile(VS_POST, FS_FXAA, 'fxaa');
+    this._fastProgram();
+    this._instDepthProgram();
     this._initShadow();
     this._buildCorners();
     this._buildPostVAO();
@@ -335,6 +383,7 @@ export class Renderer {
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     this.shadowTex = tex;
     this.shadowFbo = fbo;
+    this._shadowValid = false;
     this.shadowVP = new Float32Array(16);
     this._shadowSize = size;
   }
@@ -426,15 +475,18 @@ export class Renderer {
   // allocated at all (setPost({bloom:false}) frees the bloom chain). Toggling
   // a pass rebuilds the set once; steady state is a key comparison.
   _ensureTargets(RW, RH, W, H, needs = {}) {
-    const key = `${RW}x${RH}/${W}x${H}/${needs.bloom ? 1 : 0}${needs.ssao ? 1 : 0}${needs.ssr ? 1 : 0}${needs.ldr ? 1 : 0}`;
+    const key = `${RW}x${RH}/${W}x${H}/${needs.bloom ? 1 : 0}${needs.ssao ? 1 : 0}${needs.ssr ? 1 : 0}${needs.ldr ? 1 : 0}${needs.fxaa ? 1 : 0}${needs.hdr === false ? 0 : 1}`;
     if (this._targets && this._targetKey === key) return;
     if (this._targets) {
       for (const k of Object.keys(this._targets)) this._freeTarget(this._targets[k]);
     }
     const halfW = Math.max(2, RW >> 1), halfH = Math.max(2, RH >> 1);
-    const scene = this._mkTarget(RW, RH, { hdr: true, depth: true, normal: true });
+    const scene = this._mkTarget(RW, RH, { hdr: needs.hdr !== false, depth: true, normal: true });
     if (!scene) {
-      // EXT_color_buffer_float missing: retry as LDR
+      // EXT_color_buffer_float missing: retry once as LDR. If the LDR
+      // target is incomplete too, give up instead of recursing forever;
+      // render() already bails on a null target set.
+      if (!this._extFloat) { this._targets = null; this._targetKey = null; return; }
       this._extFloat = false;
       return this._ensureTargets(RW, RH, W, H, needs);
     }
@@ -445,7 +497,10 @@ export class Renderer {
       ssao: needs.ssao ? this._mkTarget(halfW, halfH, {}) : null,
       ssaoB: needs.ssao ? this._mkTarget(halfW, halfH, {}) : null,
       ssr: needs.ssr ? this._mkTarget(halfW, halfH, { hdr: true }) : null,
-      ldr: needs.ldr ? this._mkTarget(W, H, {}) : null,
+      // LDR intermediate is render-resolution (== canvas at scale 1): the
+      // composite runs at RW x RH and the present step upscales.
+      ldr: needs.ldr ? this._mkTarget(RW, RH, {}) : null,
+      fxaa: needs.fxaa ? this._mkTarget(RW, RH, {}) : null,
     };
     this._tw = RW; this._th = RH; this._sw = W; this._sh = H;
     this._targetKey = key;
@@ -516,8 +571,40 @@ export class Renderer {
     return e;
   }
 
+  /**
+   * Flat-shaded variant of g (de-indexed, face normals), cached per
+   * source geometry. This is what material.flat actually does: the mesh
+   * shader interpolates vertex normals, so faceting must come from the
+   * geometry — previously flat only disabled culling and asteroids
+   * shaded smooth. Returns g itself when expansion is impossible.
+   */
+  _flatGeo(g) {
+    if (!g) return g;
+    let flat = this._flatCache?.get(g);
+    if (flat) return flat;
+    try { flat = withFlatNormals(g); } catch { flat = g; }
+    if (!flat?.indices?.length) flat = g;
+    (this._flatCache ??= new WeakMap()).set(g, flat);
+    return flat;
+  }
+
   releaseGeo(g) {
     const gl = this.gl;
+    if (!gl || !g) return;
+    // The flat variant owns its own VAO/batch buffers; free those too.
+    const flat = this._flatCache?.get(g);
+    if (flat && flat !== g) {
+      this._flatCache.delete(g);
+      this.releaseGeo(flat);
+    }
+    // Shed-decimated variants own their own VAO/batch buffers too.
+    const shedVariants = this._shedGeoCache?.get(g);
+    if (shedVariants) {
+      this._shedGeoCache.delete(g);
+      for (const v of Object.values(shedVariants)) {
+        if (v && v !== g) this.releaseGeo(v);
+      }
+    }
     // A batch VAO references this geometry's buffers; drop it first.
     const batch = this.batchCache.get(g);
     if (batch) {
@@ -528,10 +615,24 @@ export class Renderer {
       this.batchCache.delete(g);
     }
     const e = this.vaoCache.get(g);
-    if (!e) return;
-    gl.deleteVertexArray(e.vao);
-    for (const b of e.bufs) gl.deleteBuffer(b);
-    this.vaoCache.delete(g);
+    if (e) {
+      gl.deleteVertexArray(e.vao);
+      for (const b of e.bufs) gl.deleteBuffer(b);
+      this.vaoCache.delete(g);
+    }
+    // Canonical representatives are held strongly by the registry; a
+    // released geometry must not pin itself (and its normalized copy)
+    // forever. Existing canonical hits keep working — their VAO is
+    // simply recreated if drawn again.
+    if (this._canonRegistry) {
+      for (const [hash, reps] of this._canonRegistry) {
+        const kept = reps.filter((r) => r.geo !== g);
+        if (kept.length !== reps.length) {
+          if (kept.length) this._canonRegistry.set(hash, kept);
+          else this._canonRegistry.delete(hash);
+        }
+      }
+    }
   }
 
   /** Lazily compile the full-PBR instanced program (once). Null when the
@@ -682,14 +783,164 @@ export class Renderer {
    * extended Principled fields, procedural spec and texture identity;
    * the legacy program keeps its old exclusions.
    */
+  /**
+   * Fingerprint of every material field the batch key (and therefore the
+   * batched shader state) depends on. Base colour is excluded on purpose
+   * (per-instance attribute), so colour edits never invalidate the key.
+   * Procedural fields are the ones _uploadProcedural actually forwards
+   * (type/params/colorA/colorB/contrast) — irrelevant spec fields no
+   * longer split batches. Array fields are read element-wise, so in-place
+   * mutation (mat.emissive[0] = …, mat.procedural.scale = …) is seen even
+   * though it bypasses Material._version.
+   */
+  _matFingerprint(mat) {
+    const p = (mat.procedural && typeof mat.procedural === 'object') ? mat.procedural : null;
+    const e = mat.emissive, sc = mat.sheenColor, ss = mat.subsurfaceColor;
+    const pa = p?.colorA, pb = p?.colorB;
+    return [
+      mat.metallic, mat.roughness,
+      e?.[0], e?.[1], e?.[2], mat.emissiveIntensity,
+      mat.flat ? 1 : 0, isDoubleSided(mat) ? 1 : 0,
+      mat.specular, mat.ior, mat.transmission,
+      mat.clearcoat, mat.clearcoatRoughness,
+      mat.sheen, mat.sheenRoughness, sc?.[0], sc?.[1], sc?.[2],
+      mat.subsurface, ss?.[0], ss?.[1], ss?.[2],
+      mat.anisotropy, mat.opacity, mat.normalScale,
+      mat.tex || null, mat.normalMap || null,
+      p ? 1 : 0, p?.type, p?.scale, p?.strength, p?.detail, p?.seed, p?.contrast,
+      pa?.[0], pa?.[1], pa?.[2], pb?.[0], pb?.[1], pb?.[2],
+    ];
+  }
+
+  /** Nested (array/object) part of the fingerprint: the fields an
+   *  in-place edit can change without bumping Material._version. */
+  _matNestedFingerprint(mat) {
+    const p = (mat.procedural && typeof mat.procedural === 'object') ? mat.procedural : null;
+    const e = mat.emissive, sc = mat.sheenColor, ss = mat.subsurfaceColor;
+    const pa = p?.colorA, pb = p?.colorB;
+    return [
+      e || null, e?.[0], e?.[1], e?.[2],
+      sc || null, sc?.[0], sc?.[1], sc?.[2],
+      ss || null, ss?.[0], ss?.[1], ss?.[2],
+      mat.tex || null, mat.normalMap || null,
+      p, p?.type, p?.scale, p?.strength, p?.detail, p?.seed, p?.contrast,
+      pa || null, pa?.[0], pa?.[1], pa?.[2],
+      pb || null, pb?.[0], pb?.[1], pb?.[2],
+    ];
+  }
+
+  /** Compare the nested fingerprint fields in place (no array alloc):
+   *  this runs per visible entity per frame on the batching path. */
+  _nestedMatches(mat, n) {
+    const p = (mat.procedural && typeof mat.procedural === 'object') ? mat.procedural : null;
+    const e = mat.emissive, sc = mat.sheenColor, ss = mat.subsurfaceColor;
+    const pa = p?.colorA, pb = p?.colorB;
+    const eq = (a, b) => a === b || (a !== a && b !== b);
+    return eq(e || null, n[0]) && eq(e?.[0], n[1]) && eq(e?.[1], n[2]) && eq(e?.[2], n[3])
+      && eq(sc || null, n[4]) && eq(sc?.[0], n[5]) && eq(sc?.[1], n[6]) && eq(sc?.[2], n[7])
+      && eq(ss || null, n[8]) && eq(ss?.[0], n[9]) && eq(ss?.[1], n[10]) && eq(ss?.[2], n[11])
+      && eq(mat.tex || null, n[12]) && eq(mat.normalMap || null, n[13])
+      && eq(p, n[14]) && eq(p?.type, n[15]) && eq(p?.scale, n[16]) && eq(p?.strength, n[17])
+      && eq(p?.detail, n[18]) && eq(p?.seed, n[19]) && eq(p?.contrast, n[20])
+      && eq(pa || null, n[21]) && eq(pa?.[0], n[22]) && eq(pa?.[1], n[23]) && eq(pa?.[2], n[24])
+      && eq(pb || null, n[25]) && eq(pb?.[0], n[26]) && eq(pb?.[1], n[27]) && eq(pb?.[2], n[28]);
+  }
+
+  /** True when FS_FAST shades this material identically to FS_MESH:
+   *  no texture/normal-map/procedural and every extended Principled
+   *  field at its default (specular 0.5 / ior 1.5 give F0 = 0.04). */
+  _isSimpleMaterial(mat) {
+    return !mat.tex && !mat.normalMap && !mat.procedural
+      && (mat.clearcoat ?? 0) <= 0.001 && (mat.sheen ?? 0) <= 0.001
+      && (mat.subsurface ?? 0) <= 0.001 && (mat.transmission ?? 0) <= 0.001
+      && (mat.anisotropy ?? 0) <= 0.001
+      && Math.abs((mat.specular ?? 0.5) - 0.5) <= 0.001
+      && Math.abs((mat.ior ?? 1.5) - 1.5) <= 0.001;
+  }
+
+  /** Lazily compile the fast simple-material program (once). */
+  _fastProgram() {
+    if (!this._fastTried) {
+      this._fastTried = true;
+      if (!this._meshIsFallback && FS_FAST) {
+        this.pFast = this._compile(VS_MESH_BASIC, FS_FAST, 'pbr-fast');
+      }
+    }
+    return this.pFast;
+  }
+
+  /** Short stable id for a batch-key string: batchMap keys stay tiny
+   *  (hashing a 200-char material key per entity per frame adds up). */
+  _matKeyId(key, entry, slot) {
+    if (key === null) { if (entry) entry[slot] = null; return null; }
+    let id = this._matKeyIds?.get(key);
+    if (!id) {
+      id = 'm' + (++this._matKeySeq);
+      (this._matKeyIds ??= new Map()).set(key, id);
+    }
+    if (entry) entry[slot] = id;
+    return id;
+  }
+
   _materialBatchKey(mat, full) {
+    // Version-keyed cache, fingerprint-validated. Material._version bumps
+    // on every proxied assignment, so for real Materials an unchanged
+    // version plus an unchanged nested fingerprint (in-place array /
+    // procedural edits bypass _version) proves the key is current —
+    // that skips ~30 proxied scalar reads per entity per frame. Plain
+    // objects have no trustworthy version and take the full fingerprint
+    // path. Either way the key string (and the old JSON.stringify of
+    // the procedural spec) is built once per material change, not once
+    // per visible entity per frame.
+    const cacheable = mat && (typeof mat === 'object' || typeof mat === 'function');
+    let entry = null;
+    if (cacheable) {
+      entry = (this._matKeyCache ??= new WeakMap()).get(mat);
+      const sameFp = (a, b) => a.length === b.length
+        && a.every((v, i) => v === b[i] || (v !== v && b[i] !== b[i]));
+      if (entry) {
+        const version = mat._version;
+        const trusted = entry.trusted && typeof version === 'number' && version === entry.version;
+        if (trusted && this._nestedMatches(mat, entry.nested)) {
+          const hit = full ? entry.full : entry.legacy;
+          if (hit !== undefined) return hit;
+        } else if (!trusted && sameFp(entry.fp, this._matFingerprint(mat))) {
+          entry.version = version; // e.g. colour-only edit: key unchanged
+          entry.nested = this._matNestedFingerprint(mat);
+          const hit = full ? entry.full : entry.legacy;
+          if (hit !== undefined) return hit;
+        } else {
+          entry = null; // changed: rebuild below
+        }
+      }
+      if (!entry) {
+        entry = {
+          fp: this._matFingerprint(mat),
+          nested: this._matNestedFingerprint(mat),
+          version: mat._version,
+          // instanceof, not __fourMaterial: a spread clone carries the
+          // flag but its assignments never bump _version.
+          trusted: mat instanceof Material,
+          full: undefined, legacy: undefined,
+        };
+        this._matKeyCache.set(mat, entry);
+      }
+    }
+    const p = (mat.procedural && typeof mat.procedural === 'object') ? mat.procedural : null;
     let proc = '';
-    if (mat.procedural) {
-      try { proc = JSON.stringify(mat.procedural); } catch { return null; }
+    if (p) {
+      const pa = p.colorA, pb = p.colorB;
+      proc = `${p.type}|${p.scale}|${p.strength}|${p.detail}|${p.seed}|${p.contrast}`
+        + `|${pa?.[0]},${pa?.[1]},${pa?.[2]}|${pb?.[0]},${pb?.[1]},${pb?.[2]}`;
+    } else if (mat.procedural) {
+      // Non-object procedural spec: shader reads nothing from it, but do
+      // not batch it under the legacy program (matches prior behaviour).
+      proc = 'x';
     }
     const arr = (v, d) => (v ? `${v[0]},${v[1]},${v[2]}` : d);
     let key = `${num(mat.metallic, 0, 0, 1)}|${num(mat.roughness, 0.55, 0.02, 1)}`
-      + `|${arr(mat.emissive, '0,0,0')}|${num(mat.emissiveIntensity, 1, 0, 64)}|${mat.flat ? 1 : 0}|${proc}`;
+      + `|${arr(mat.emissive, '0,0,0')}|${num(mat.emissiveIntensity, 1, 0, 64)}`
+      + `|${mat.flat ? 1 : 0}|${isDoubleSided(mat) ? 1 : 0}|${proc}`;
     if (!full) {
       const extended = (mat.clearcoat ?? 0) > 0.001 || (mat.sheen ?? 0) > 0.001
         || (mat.subsurface ?? 0) > 0.001 || (mat.transmission ?? 0) > 0.001
@@ -697,9 +948,9 @@ export class Renderer {
         || Math.abs((mat.specular ?? 0.5) - 0.5) > 0.001
         || Math.abs((mat.ior ?? 1.5) - 1.5) > 0.001
         || (mat.opacity ?? 1) < 0.999;
-      if (extended || mat.tex || mat.normalMap) return null;
-      if (proc && !this._procUniforms(this.pInst).length) return null;
-      return key;
+      if (extended || mat.tex || mat.normalMap
+        || (proc && !this._procUniforms(this.pInst).length)) key = null;
+      return this._matKeyId(key, entry, 'legacy');
     }
     key += `|${num(mat.specular, 0.5, 0, 1)}|${num(mat.ior, 1.5, 1, 2.5)}`
       + `|${num(mat.transmission, 0, 0, 1)}|${num(mat.clearcoat, 0, 0, 1)}`
@@ -708,16 +959,105 @@ export class Renderer {
       + `|${num(mat.subsurface, 0, 0, 1)}|${arr(mat.subsurfaceColor, '1,0.35,0.2')}`
       + `|${num(mat.anisotropy, 0, 0, 1)}|${num(mat.opacity, 1, 0, 1)}`
       + `|t${this._texId(mat.tex)}|n${this._texId(mat.normalMap)}|${num(mat.normalScale, 1, 0, 8)}`;
-    return key;
+    return this._matKeyId(key, entry, 'full');
+  }
+
+  /** Decimated variant for dynamic-resolution shed, cached per source
+   *  geometry. Only used for small-on-screen geometry (see _lodGeo), so
+   *  the chunkier silhouette is sub-pixel at shed resolution. Returns
+   *  null when decimation gains nothing. */
+  _shedGeo(g, segs) {
+    let entry = (this._shedGeoCache ??= new WeakMap()).get(g);
+    if (!entry) { entry = {}; this._shedGeoCache.set(g, entry); }
+    if (entry[segs] === undefined) {
+      let d = null;
+      try { d = decimate(g, segs); } catch { d = null; }
+      entry[segs] = d && d.indices.length < g.indices.length * 0.75 ? d : null;
+    }
+    return entry[segs];
+  }
+
+  /** Weld-by-position variant (cube 24 verts -> 8, averaged normals):
+   *  vertex fetch dominates software rasterizers, and at shed
+   *  resolution small-on-screen geometry reads the same. Cached;
+   *  null when welding gains nothing. */
+  _weldGeo(g) {
+    let entry = (this._shedGeoCache ??= new WeakMap()).get(g);
+    if (!entry) { entry = {}; this._shedGeoCache.set(g, entry); }
+    if (entry.weld === undefined) {
+      entry.weld = null;
+      const pos = g.positions, nor = g.normals, uv = g.uvs;
+      const vCount = Math.floor(pos.length / 3);
+      if (vCount > 8 && nor?.length >= vCount * 3 && uv?.length >= vCount * 2) {
+        const map = new Map();
+        const P = [], N = [], U = [], counts = [];
+        const remap = new Int32Array(vCount);
+        for (let i = 0; i < vCount; i++) {
+          const o = i * 3;
+          const key = Math.round(pos[o] * 4096) + ',' + Math.round(pos[o + 1] * 4096) + ',' + Math.round(pos[o + 2] * 4096);
+          let id = map.get(key);
+          if (id === undefined) {
+            id = counts.length; map.set(key, id);
+            P.push(pos[o], pos[o + 1], pos[o + 2]);
+            N.push(nor[o], nor[o + 1], nor[o + 2]);
+            U.push(uv[i * 2], uv[i * 2 + 1]);
+            counts.push(1);
+          } else {
+            N[id * 3] += nor[o]; N[id * 3 + 1] += nor[o + 1]; N[id * 3 + 2] += nor[o + 2];
+            U[id * 2] += uv[i * 2]; U[id * 2 + 1] += uv[i * 2 + 1];
+            counts[id]++;
+          }
+          remap[i] = id;
+        }
+        if (counts.length < vCount * 0.75) {
+          for (let i = 0; i < counts.length; i++) {
+            const l = Math.hypot(N[i * 3], N[i * 3 + 1], N[i * 3 + 2]) || 1;
+            N[i * 3] /= l; N[i * 3 + 1] /= l; N[i * 3 + 2] /= l;
+            U[i * 2] /= counts[i]; U[i * 2 + 1] /= counts[i];
+          }
+          const idx = [];
+          for (let i = 0; i + 2 < g.indices.length; i += 3) {
+            const a = remap[g.indices[i]], b = remap[g.indices[i + 1]], c = remap[g.indices[i + 2]];
+            if (a !== b && b !== c && a !== c) idx.push(a, b, c);
+          }
+          if (idx.length >= 12) {
+            entry.weld = {
+              positions: new Float32Array(P), normals: new Float32Array(N),
+              uvs: new Float32Array(U),
+              indices: counts.length > 65535 ? new Uint32Array(idx) : new Uint16Array(idx),
+              aabb: g.aabb,
+            };
+          }
+        }
+      }
+    }
+    return entry.weld;
   }
 
   /** Geometry to draw for an entity: LOD pick shared by the per-entity
    *  and batched paths so batching never changes triangle counts. */
   _lodGeo(e, g, camPos, state) {
+    const scale = state.resolutionScale ?? 1;
+    if (scale <= 0.62 && state.lod !== false && g.indices?.length >= 36
+      && !(g.skinIndices && hasSkin(g) && this._rigOf(e)) && g.aabb) {
+      const radius = Math.max(g.aabb[1][0] - g.aabb[0][0], g.aabb[1][1] - g.aabb[0][1], g.aabb[1][2] - g.aabb[0][2]) * 0.5
+        * Math.max(Math.abs(e.scale[0]), Math.abs(e.scale[1]), Math.abs(e.scale[2]));
+      const dx = camPos[0] - e.world[12], dy = camPos[1] - e.world[13], dz = camPos[2] - e.world[14];
+      // Small on screen (same projected-ratio bar as pickLod, squared to
+      // avoid the sqrt): triangle setup dominates software rasterizers.
+      const far = radius * 3.968;
+      if (dx * dx + dy * dy + dz * dz > far * far) {
+        const shed = g.indices.length > 72
+          ? this._shedGeo(g, scale <= 0.35 ? 2 : scale <= 0.45 ? 3 : 4)
+          : (scale <= 0.45 ? this._weldGeo(g) : null);
+        if (shed) { this.stats.lods++; return shed; }
+      }
+    }
     if (state.lod === false || !g.lods?.length) return g;
     const wantSkin = hasSkin(g) && !!this._rigOf(e);
     if (wantSkin && !g.lods.some(hasSkin)) return g;
-    const radius = Math.max(g.aabb[1][0] - g.aabb[0][0], g.aabb[1][1] - g.aabb[0][1], g.aabb[1][2] - g.aabb[0][2]) * 0.5 * Math.max(e.scale[0], e.scale[1], e.scale[2]);
+    const radius = Math.max(g.aabb[1][0] - g.aabb[0][0], g.aabb[1][1] - g.aabb[0][1], g.aabb[1][2] - g.aabb[0][2]) * 0.5
+      * Math.max(Math.abs(e.scale[0]), Math.abs(e.scale[1]), Math.abs(e.scale[2]));
     const lod = pickLod(g, radius, Math.hypot(camPos[0] - e.world[12], camPos[1] - e.world[13], camPos[2] - e.world[14]));
     if (lod && !(wantSkin && !hasSkin(lod))) { this.stats.lods++; return lod; }
     return g;
@@ -878,22 +1218,35 @@ export class Renderer {
   _cullAABB(scene, e) {
     const rig = e.rig || e.mesh?.rig || null;
     const b = rig?.bounds;
+    let lo, hi;
     if (b && b.min && b.max
       && [b.min[0], b.min[1], b.min[2], b.max[0], b.max[1], b.max[2]].every(Number.isFinite)) {
-      const out = [[Infinity, Infinity, Infinity], [-Infinity, -Infinity, -Infinity]];
-      for (let i = 0; i < 8; i++) {
-        const pt = m4.transformPoint(e.world, [
-          i & 1 ? b.max[0] : b.min[0], i & 2 ? b.max[1] : b.min[1], i & 4 ? b.max[2] : b.min[2],
-        ]);
-        for (let k = 0; k < 3; k++) {
-          if (pt[k] < out[0][k]) out[0][k] = pt[k];
-          if (pt[k] > out[1][k]) out[1][k] = pt[k];
-        }
-      }
-      return out;
+      lo = b.min; hi = b.max;
+    } else if (rig && hasSkin(e.mesh?.geo)) {
+      return null; // posed, no bounds: don't cull
+    } else {
+      const g = e.mesh?.geo;
+      if (!g?.aabb) return null;
+      lo = g.aabb[0]; hi = g.aabb[1];
     }
-    if (rig && hasSkin(e.mesh?.geo)) return null; // posed, no bounds: don't cull
-    return scene.worldAABB(e);
+    // Reused scratch (callers test it immediately and never retain it).
+    // Centre/extents form: world AABB centre is M * centre, half-extents
+    // are |M3x3| * halfExtents — exact same box as transforming all 8
+    // corners (mirroring included via the abs), at a third of the flops.
+    // This runs per entity in both the shadow and main passes.
+    const out = this._cullScratch ??= [[0, 0, 0], [0, 0, 0]];
+    const m = e.world;
+    const cx = (lo[0] + hi[0]) * 0.5, cy = (lo[1] + hi[1]) * 0.5, cz = (lo[2] + hi[2]) * 0.5;
+    const hx = (hi[0] - lo[0]) * 0.5, hy = (hi[1] - lo[1]) * 0.5, hz = (hi[2] - lo[2]) * 0.5;
+    const wx = m[0] * cx + m[4] * cy + m[8] * cz + m[12];
+    const wy = m[1] * cx + m[5] * cy + m[9] * cz + m[13];
+    const wz = m[2] * cx + m[6] * cy + m[10] * cz + m[14];
+    const ex = Math.abs(m[0]) * hx + Math.abs(m[4]) * hy + Math.abs(m[8]) * hz;
+    const ey = Math.abs(m[1]) * hx + Math.abs(m[5]) * hy + Math.abs(m[9]) * hz;
+    const ez = Math.abs(m[2]) * hx + Math.abs(m[6]) * hy + Math.abs(m[10]) * hz;
+    out[0][0] = wx - ex; out[0][1] = wy - ey; out[0][2] = wz - ez;
+    out[1][0] = wx + ex; out[1][1] = wy + ey; out[1][2] = wz + ez;
+    return out;
   }
 
   _texture(tex) {
@@ -907,6 +1260,7 @@ export class Renderer {
     gl.bindTexture(gl.TEXTURE_2D, t);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, tex.image);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false); // don't leak flip state
     gl.generateMipmap(gl.TEXTURE_2D);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
@@ -957,7 +1311,9 @@ export class Renderer {
     this._u3(prog, 'uSunDir', sun.dir);
     this._u3(prog, 'uSunColor', sun.color);
     this._u1(prog, 'uSunIntensity', sun.intensity);
-    const n = Math.min(points.length, MAX_LIGHTS);
+    const shed = (state.resolutionScale ?? 1) <= 0.62;
+    const deepShed = (state.resolutionScale ?? 1) <= 0.35;
+    const n = Math.min(points.length, deepShed ? 2 : shed ? 4 : MAX_LIGHTS);
     // Reused scratch (this runs per program per frame; no per-call garbage).
     const sc = this._lightScratch ??= {
       pos: new Float32Array(MAX_LIGHTS * 3), col: new Float32Array(MAX_LIGHTS * 3),
@@ -984,7 +1340,7 @@ export class Renderer {
     this._ui(prog, 'uNumPoints', n);
     // GI off: skip probe array uploads entirely (uNumProbes=0 gates the loop).
     const probes = state.gi === false ? [] : (scene._gi?.probes || []);
-    const pn = Math.min(probes.length, MAX_PROBES);
+    const pn = Math.min(probes.length, deepShed ? 2 : shed ? 4 : MAX_PROBES);
     if (pn > 0) {
       const { pp, pc, pr } = sc;
       pp.fill(0); pc.fill(0); pr.fill(0);
@@ -1005,7 +1361,7 @@ export class Renderer {
   }
 
   // ---------- shadow ----------
-  _renderShadow(scene, state, sun) {
+  _renderShadow(scene, state, sun, camPos = [0, 0, 0]) {
     const gl = this.gl;
     if (!this.pDepth) return;
     const size = state.shadowSize || 1024;
@@ -1033,6 +1389,7 @@ export class Renderer {
     // per-entity depth draw with skinning.
     const instDepth = state.batching !== false ? this._instDepthProgram() : null;
     const singles = [], groups = new Map();
+    const canonMemo = new Map();
     for (const e of scene.entities.values()) {
       if (!e.visible || !e.mesh?.geo) continue;
       if (e.mesh.material?.castShadow === false) continue;
@@ -1040,15 +1397,24 @@ export class Renderer {
       if (aabb && !aabbInFrustum(planes, aabb[0], aabb[1])) continue;
       const skinnedRig = hasSkin(e.mesh.geo) && !!this._rigOf(e);
       if (!instDepth || skinnedRig) { singles.push(e); continue; }
-      const canon = this._canonical(e.mesh.geo);
-      let group = groups.get(canon.key);
-      if (!group) { group = { geo: canon.geo, items: [] }; groups.set(canon.key, group); }
+      const casterGeo = this._lodGeo(e, e.mesh.geo, camPos, state);
+      let canon = canonMemo.get(casterGeo);
+      if (!canon) { canon = this._canonical(casterGeo); canonMemo.set(casterGeo, canon); }
+      // Mirrored casters flip winding; they cannot share an instanced
+      // draw (one frontFace state) with unmirrored ones.
+      const mirrored = isMirrored(e.world);
+      const gkey = canon.key + (mirrored ? '|m' : '');
+      let group = groups.get(gkey);
+      if (!group) { group = { geo: canon.geo, items: [], mirrored }; groups.set(gkey, group); }
       group.items.push({ e, local: canon.local });
     }
     for (const [key, group] of groups) {
       if (group.items.length < 2) { singles.push(group.items[0].e); groups.delete(key); }
     }
+    let frontCW = false;
     for (const e of singles) {
+      const mirrored = isMirrored(e.world);
+      if (mirrored !== frontCW) { gl.frontFace(mirrored ? gl.CW : gl.CCW); frontCW = mirrored; }
       this._um4(this.pDepth, 'uModel', e.world);
       this._setSkin(this.pDepth, e, e.mesh.geo);
       const entry = this._geo(e.mesh.geo);
@@ -1064,6 +1430,7 @@ export class Renderer {
         const entry = this._geo(group.geo);
         const cached = entry && this._batchVAO(group.geo);
         if (!cached) continue;
+        if (!!group.mirrored !== frontCW) { gl.frontFace(group.mirrored ? gl.CW : gl.CCW); frontCW = !!group.mirrored; }
         const { matrices } = this._fillInstances(group.items, null);
         gl.bindVertexArray(cached.depthVao);
         this._uploadInstances(cached, matrices, null);
@@ -1075,6 +1442,8 @@ export class Renderer {
     gl.bindVertexArray(null);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.cullFace(gl.BACK);
+    gl.frontFace(gl.CCW);
+    this._shadowValid = true;
   }
 
   // ---------- main ----------
@@ -1092,13 +1461,21 @@ export class Renderer {
     this.stats.drawCalls = 0; this.stats.tris = 0; this.stats.instances = 0; this.stats.lods = 0; this.stats.culled = 0;
 
     scene.evaluate();
-    const scale = clamp(num(state.resolutionScale, 1, 0.3, 1), 0.3, 1);
+    const scale = clamp(num(state.resolutionScale, 1, 0.25, 1), 0.25, 1);
     const RW = Math.max(2, Math.floor(W * scale));
     const RH = Math.max(2, Math.floor(H * scale));
     // Only allocate targets for enabled passes; LDR intermediate only exists
     // for FXAA (otherwise composite goes straight to the canvas).
     this._ensureTargets(RW, RH, W, H, {
-      bloom: !!state.bloom, ssao: !!state.ssao, ssr: !!state.ssr, ldr: !!state.fxaa,
+      bloom: !!state.bloom, ssao: !!state.ssao, ssr: !!state.ssr,
+      // LDR intermediate for FXAA, and for the render-res composite +
+      // blit upscale whenever dynamic resolution is below canvas size.
+      ldr: !!state.fxaa || scale < 0.999,
+      fxaa: !!state.fxaa && scale < 0.999,
+      // Half-float scene target only above shed: at low scale bloom is
+      // already shed and RGBA8 writes/reads are far cheaper on
+      // software GPUs (HDR highlights clip, ACES still applies).
+      hdr: scale > 0.62,
     });
     if (!this._targets) return;
     // Target (re)creation binds textures; clear again before any pass draws.
@@ -1110,7 +1487,17 @@ export class Renderer {
     const sun = this._sun(scene, lights);
     if (state.gi !== false && (this._giFrame++ % (state.giEvery || 4) === 0 || !scene._gi.probes.length)) scene.buildGI();
 
-    if (state.shadows) this._renderShadow(scene, state, sun);
+    if (state.shadows) {
+      // Under dynamic-resolution shed the shadow map refreshes every
+      // state.shadowEvery frames (engine sets 2 at low scale): casters
+      // lag one frame, imperceptible next to the frame-rate it buys.
+      // First frame / size change always renders (no valid map yet).
+      const every = Math.max(1, Math.floor(state.shadowEvery) || 1);
+      this._shadowFrame = (this._shadowFrame || 0) + 1;
+      if (!this._shadowValid || every === 1 || this._shadowFrame % every === 0) {
+        this._renderShadow(scene, state, sun, cam.pos);
+      }
+    }
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, t.scene.fbo);
     // Normal attachment is only read by SSAO/SSR. When both are off, write
@@ -1128,6 +1515,7 @@ export class Renderer {
     gl.disable(gl.BLEND);
     gl.enable(gl.CULL_FACE);
     gl.cullFace(gl.BACK);
+    gl.frontFace(gl.CCW);
 
     gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.NONE]);
     this._drawSky(scene, cam, sun, state, RW, RH);
@@ -1139,7 +1527,18 @@ export class Renderer {
     this._drawLines(state.lines, cam);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
 
-    this._post(scene, cam, sun, state, t, RW, RH, W, H);
+    this._post(scene, cam, sun, state, t, RW, RH, W, H, scale);
+    if (state.paceFrames) {
+      // Software rasterizer + DRS shed: wait for this frame to finish
+      // instead of queueing bursts the GPU process drains seconds
+      // later (which stalls timers/input and makes frame times — and
+      // therefore DRS decisions — meaningless). Fence wait, bounded.
+      // fenceSync signals early on SwiftShader (commands queued, not
+      // done); a 1px readback is the reliable drain. Software+shed only.
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      const px = this._pacePx ??= new Uint8Array(4);
+      gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    }
   }
 
   _drawSky(scene, cam, sun, state, W, H) {
@@ -1157,6 +1556,7 @@ export class Renderer {
     this._u1(this.pSky, 'uSunI', sun.intensity);
     this._u1(this.pSky, 'uStars', scene.sky.stars || 0);
     this._u1(this.pSky, 'uTime', state.time || 0);
+    this._u1(this.pSky, 'uSkyQuality', (state.resolutionScale ?? 1) <= 0.62 ? 1 : 0);
     gl.bindVertexArray(this._postVAO);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     gl.bindVertexArray(null);
@@ -1170,10 +1570,30 @@ export class Renderer {
     const planes = frustumPlanes(m4.mul(M4(), cam.proj, cam.view));
     const camPos = cam.pos;
     const opaque = [], transparent = [], batchMap = new Map();
-    // Full-PBR instanced program when available; legacy program (with its
-    // material restrictions) only as a compile-failure fallback.
-    const instProg = state.batching !== false ? (this._instFullProgram() || this.pInst) : null;
-    const instFull = !!instProg && instProg === this.pInstFull;
+    // Per-frame memos: repeated materials/geometries (the batching case)
+    // resolve their key/canonical form once, not per entity. Material
+    // fields are read fresh next frame, so in-place edits still land.
+    const matKeyMemo = new Map();
+    const canonMemo = new Map();
+    // Instanced programs: under dynamic-resolution shed, simple
+    // materials batch through the lean legacy program (same shading
+    // model when extended fields are at defaults, far cheaper
+    // vertex+fragment; its mat3 normals can skew under non-uniform
+    // scale, so at high resolution the full-PBR twin — exact
+    // inverse-transpose normals — handles every batch). Extended /
+    // textured / procedural materials always use the full twin.
+    const shed = (state.resolutionScale ?? 1) <= 0.62;
+    const instLegacyProg = state.batching !== false && shed ? this.pInst : null;
+    // Full twin compiles lazily on first batch that needs it — under
+    // shed with simple materials it may never compile at all.
+    let instFullProg = null, instFullResolved = false;
+    const getInstFull = () => {
+      if (!instFullResolved) {
+        instFullResolved = true;
+        instFullProg = state.batching !== false ? this._instFullProgram() : null;
+      }
+      return instFullProg;
+    };
 
     for (const e of scene.entities.values()) {
       if (!e.visible || !e.mesh?.geo) continue;
@@ -1190,17 +1610,40 @@ export class Renderer {
       // same attribute slots (3+) as skin indices/weights. Transparent
       // entities stay per-entity above (draw order is observable there).
       const skinnedRig = hasSkin(g) && !!this._rigOf(e);
-      const matKey = instProg && !skinnedRig ? this._materialBatchKey(mat, instFull) : null;
+      let matKey = null, batchProg = null, batchFull = false;
+      if (!skinnedRig && (instLegacyProg || state.batching !== false)) {
+        let memo = matKeyMemo.get(mat);
+        if (!memo) { memo = [undefined, undefined]; matKeyMemo.set(mat, memo); }
+        if (instLegacyProg) {
+          if (memo[0] === undefined) memo[0] = this._materialBatchKey(mat, false);
+          matKey = memo[0];
+          if (matKey !== null) batchProg = instLegacyProg;
+        }
+        if (matKey === null && getInstFull()) {
+          if (memo[1] === undefined) memo[1] = this._materialBatchKey(mat, true);
+          matKey = memo[1];
+          if (matKey !== null) { batchProg = instFullProg; batchFull = true; }
+        }
+      }
       if (matKey !== null) {
         // LOD pick first (same as the per-entity path), then canonical
         // geometry, so scaled copies of one shape share a batch and
         // triangle counts match the unbatched renderer.
         const lodGeo = this._lodGeo(e, g, camPos, state);
-        const canon = this._canonical(lodGeo);
-        const key = canon.key + '|' + matKey;
+        let canon = canonMemo.get(lodGeo);
+        if (!canon) { canon = this._canonical(lodGeo); canonMemo.set(lodGeo, canon); }
+        const d2 = shed
+          ? (e.world[12] - camPos[0]) ** 2 + (e.world[13] - camPos[1]) ** 2 + (e.world[14] - camPos[2]) ** 2
+          : 0;
+        // Mirrored instances flip winding and need frontFace(CW); one
+        // instanced draw has one frontFace state, so split the batch.
+        // (Canonical local matrices have positive scale ratios, so the
+        // world determinant sign is the instance determinant sign.)
+        const mirrored = isMirrored(e.world);
+        const key = canon.key + '|' + (batchFull ? 'F' : 'L') + matKey + (mirrored ? '|m' : '');
         let batch = batchMap.get(key);
-        if (!batch) { batch = { geo: canon.geo, mat, items: [] }; batchMap.set(key, batch); }
-        batch.items.push({ e, local: canon.local, color: mat.color, lod: lodGeo !== g });
+        if (!batch) { batch = { geo: canon.geo, mat, items: [], mirrored, prog: batchProg, full: batchFull }; batchMap.set(key, batch); }
+        batch.items.push({ e, local: canon.local, color: mat.color, lod: lodGeo !== g, d2 });
       } else opaque.push(e);
     }
     // A batch of one saves no draw call; route it through the regular
@@ -1213,52 +1656,100 @@ export class Renderer {
       }
     }
 
-    const prog = this._meshIsFallback ? this.pFallback : this.pMesh;
-    gl.useProgram(prog);
-    if (!this._meshIsFallback) {
+    const progFull = this._meshIsFallback ? this.pFallback : this.pMesh;
+    let progFast = null, fastResolved = false;
+    let currentProg = null;
+    const setupDone = new Set();
+    const useProg = (prog, kind) => {
+      if (prog !== currentProg) { gl.useProgram(prog); currentProg = prog; }
+      if (setupDone.has(prog)) return;
+      setupDone.add(prog);
       this._um4(prog, 'uView', cam.view);
       this._um4(prog, 'uProj', cam.proj);
+      if (kind === 'fallback') {
+        this._u3(prog, 'uSunDir', sun.dir);
+        this._u3(prog, 'uSunColor', sun.color);
+        this._u1(prog, 'uSunIntensity', sun.intensity);
+        this._u3(prog, 'uSkyCol', scene.sky.top);
+        this._u3(prog, 'uGroundCol', scene.sky.bottom);
+        return;
+      }
       this._u3(prog, 'uCamPos', camPos);
       this._u1(prog, 'uShadowEnabled', state.shadows ? 1 : 0);
       this._ui(prog, 'uShadowMap', 0);
-      this._ui(prog, 'uTex', 1);
-      this._ui(prog, 'uNormalMap', 2);
+      if (kind === 'full') { this._ui(prog, 'uTex', 1); this._ui(prog, 'uNormalMap', 2); }
       this._um4(prog, 'uShadowVP', this.shadowVP);
       this._u1(prog, 'uShadowTexel', 1 / (this._shadowSize || 1024));
+      this._u1(prog, 'uShadowQuality', (state.resolutionScale ?? 1) <= 0.62 ? 1 : 0);
+      this._u1(prog, 'uShadeQuality', (state.resolutionScale ?? 1) <= 0.45 ? 1 : 0);
       this._u1(prog, 'uTime', state.time || 0);
       this._setLightUniforms(prog, scene, sun, lights.points, state, lights.ambient);
       if (state.shadows) {
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, this.shadowTex);
       }
-    } else {
-      this._um4(prog, 'uView', cam.view);
-      this._um4(prog, 'uProj', cam.proj);
-      this._u3(prog, 'uSunDir', sun.dir);
-      this._u3(prog, 'uSunColor', sun.color);
-      this._u1(prog, 'uSunIntensity', sun.intensity);
-      this._u3(prog, 'uSkyCol', scene.sky.top);
-      this._u3(prog, 'uGroundCol', scene.sky.bottom);
-    }
+    };
 
     // Tracked GL state for this mesh pass: only touch what actually changes.
-    let boundTex = undefined, boundNmap = undefined, cullOff = false;
+    let boundTex = undefined, boundNmap = undefined, cullOff = false, frontCW = false;
     const nmScratch = this._nmScratch ??= new Float32Array(9);
+    const tintScratch = this._tintScratch ??= [0, 0, 0];
     const drawEntity = (e) => {
       const mesh = e.mesh, mat = mesh.material || {};
-      const g = this._lodGeo(e, mesh.geo, camPos, state);
+      let g = this._lodGeo(e, mesh.geo, camPos, state);
+      if (mat.flat) g = this._flatGeo(g); // face normals, not smooth
       const entry = this._geo(g);
       if (!entry) return;
+      // Culling: double-sided materials disable it; mirrored entities
+      // flip winding, so frontFace(CW) keeps back faces culled.
+      const wantCullOff = isDoubleSided(mat);
+      if (wantCullOff !== cullOff) {
+        if (wantCullOff) gl.disable(gl.CULL_FACE); else gl.enable(gl.CULL_FACE);
+        cullOff = wantCullOff;
+      }
+      const mirrored = isMirrored(e.world);
+      if (mirrored !== frontCW) { gl.frontFace(mirrored ? gl.CW : gl.CCW); frontCW = mirrored; }
+      // userData.tint multiplies base colour (same as the batched path,
+      // so a singleton batch routed here does not lose its tint).
+      const baseColor = mat.color || [0.8, 0.8, 0.8];
+      const tint = e.userData?.tint;
+      let matColor = baseColor;
+      if (Array.isArray(tint)) {
+        tintScratch[0] = baseColor[0] * (tint[0] ?? 1);
+        tintScratch[1] = baseColor[1] * (tint[1] ?? 1);
+        tintScratch[2] = baseColor[2] * (tint[2] ?? 1);
+        matColor = tintScratch;
+      } else if (Number.isFinite(tint) && tint !== 1) {
+        tintScratch[0] = baseColor[0] * tint;
+        tintScratch[1] = baseColor[1] * tint;
+        tintScratch[2] = baseColor[2] * tint;
+        matColor = tintScratch;
+      }
+      // Simple unskinned materials take the lean FS_FAST program;
+      // everything else (skinned, textured, procedural, extended) the
+      // full PBR program. Compiled lazily on first simple entity.
+      if (!fastResolved && !this._meshIsFallback) { fastResolved = true; progFast = this._fastProgram(); }
+      const useFast = !!progFast && !(hasSkin(g) && this._rigOf(e)) && this._isSimpleMaterial(mat);
+      const prog = useFast ? progFast : progFull;
       if (!this._meshIsFallback) {
+        useProg(prog, useFast ? 'fast' : 'full');
         this._um4(prog, 'uModel', e.world);
-        this._setSkin(prog, e, g);
+        if (!useFast) this._setSkin(prog, e, g);
         normalMatrix(e.world, nmScratch);
         this._um3(prog, 'uNormalMat', nmScratch);
-        this._u3(prog, 'uMatColor', mat.color || [0.8, 0.8, 0.8]);
+        this._u3(prog, 'uMatColor', matColor);
         this._u1(prog, 'uMetallic', num(mat.metallic, 0, 0, 1));
         this._u1(prog, 'uRoughness', num(mat.roughness, 0.55, 0.02, 1));
         this._u3(prog, 'uEmissive', mat.emissive || [0, 0, 0]);
         this._u1(prog, 'uEmissiveI', num(mat.emissiveIntensity, 1, 0, 64));
+        if (useFast) {
+          this._u1(prog, 'uOpacity', num(mat.opacity, 1, 0, 1));
+          gl.bindVertexArray(entry.vao);
+          gl.drawElements(gl.TRIANGLES, entry.count, this._indexType(g), 0);
+          this.stats.drawCalls++;
+          this.stats.tris += entry.count / 3;
+          return;
+        }
         this._uploadProcedural(prog, mat);
         this._uploadExtendedMaterial(prog, mat);
         // Activate the target unit before _texture(): a first-time upload
@@ -1272,19 +1763,15 @@ export class Renderer {
         this._u1(prog, 'uNormalEnabled', nmap ? 1 : 0);
         this._u1(prog, 'uNormalScale', num(mat.normalScale, 1, 0, 8));
         if (nmap !== boundNmap) { gl.bindTexture(gl.TEXTURE_2D, nmap); boundNmap = nmap; }
-        const wantCullOff = !!mat.flat;
-        if (wantCullOff !== cullOff) {
-          if (wantCullOff) gl.disable(gl.CULL_FACE); else gl.enable(gl.CULL_FACE);
-          cullOff = wantCullOff;
-        }
         gl.bindVertexArray(entry.vao);
         gl.drawElements(gl.TRIANGLES, entry.count, this._indexType(g), 0);
         this.stats.drawCalls++;
         this.stats.tris += entry.count / 3;
       } else {
+        useProg(prog, 'fallback');
         this._um4(prog, 'uModel', e.world);
         this._setSkin(prog, e, g);
-        this._u3(prog, 'uMatColor', mat.color || [0.8, 0.8, 0.8]);
+        this._u3(prog, 'uMatColor', matColor);
         this._uploadProcedural(prog, mat);
         gl.bindVertexArray(entry.vao);
         gl.drawElements(gl.TRIANGLES, entry.count, this._indexType(g), 0);
@@ -1294,51 +1781,90 @@ export class Renderer {
     };
 
     for (const e of opaque) drawEntity(e);
-    if (batchMap.size) this._drawBatches(batchMap, scene, cam, sun, lights, state, instProg, instFull);
+    if (batchMap.size) {
+      this._drawBatches(batchMap, scene, cam, sun, lights, state);
+      // _drawBatches leaves an instanced program bound, so this pass's
+      // currentProg tracker is stale: without the reset, a transparent
+      // entity whose program matches the last opaque program skips the
+      // rebind and uploads its uniform locations into the instanced
+      // program (INVALID_OPERATION flood + wrong-shader draw).
+      currentProg = null;
+      // Same staleness for texture units 1/2: batches bind their own
+      // maps there, so the tracked bindings no longer describe GL state.
+      boundTex = undefined; boundNmap = undefined;
+      cullOff = false; frontCW = false; // _drawBatches restores both
+    }
 
     if (transparent.length) {
-      gl.useProgram(prog);
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
       gl.depthMask(false);
       gl.disable(gl.CULL_FACE);
-      cullOff = true; // drawEntity re-enables per-entity exactly as before
+      cullOff = true; // drawEntity decides per material side from here
       for (const e of transparent) drawEntity(e);
       gl.depthMask(true);
       gl.disable(gl.BLEND);
       gl.enable(gl.CULL_FACE);
     }
+    gl.frontFace(gl.CCW);
     gl.bindVertexArray(null);
     gl.activeTexture(gl.TEXTURE0);
   }
 
-  _drawBatches(batchMap, scene, cam, sun, lights, state, prog, full) {
+  _drawBatches(batchMap, scene, cam, sun, lights, state) {
     const gl = this.gl;
-    if (!prog || !batchMap.size) return;
-    gl.useProgram(prog);
-    this._um4(prog, 'uView', cam.view);
-    this._um4(prog, 'uProj', cam.proj);
-    this._u3(prog, 'uCamPos', cam.pos);
-    this._u1(prog, 'uShadowEnabled', state.shadows ? 1 : 0);
-    this._um4(prog, 'uShadowVP', this.shadowVP);
-    this._u1(prog, 'uShadowTexel', 1 / (this._shadowSize || 1024));
-    this._ui(prog, 'uShadowMap', 0);
-    if (full) {
-      this._ui(prog, 'uTex', 1);
-      this._ui(prog, 'uNormalMap', 2);
-      this._u1(prog, 'uTime', state.time || 0);
-    }
-    if (state.shadows) { gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.shadowTex); }
-    this._setLightUniforms(prog, scene, sun, lights.points, state, lights.ambient);
+    if (!batchMap.size) return;
+    // Batches carry their own program (lean legacy for simple materials,
+    // full-PBR twin for extended ones); shared uniforms upload once per
+    // program per frame.
+    let currentProg = null;
+    const setupDone = new Set();
+    const useProg = (prog, full) => {
+      if (prog !== currentProg) { gl.useProgram(prog); currentProg = prog; }
+      if (setupDone.has(prog)) return;
+      setupDone.add(prog);
+      this._um4(prog, 'uView', cam.view);
+      this._um4(prog, 'uProj', cam.proj);
+      this._u3(prog, 'uCamPos', cam.pos);
+      this._u1(prog, 'uShadowEnabled', state.shadows ? 1 : 0);
+      this._um4(prog, 'uShadowVP', this.shadowVP);
+      this._u1(prog, 'uShadowTexel', 1 / (this._shadowSize || 1024));
+      this._u1(prog, 'uShadowQuality', (state.resolutionScale ?? 1) <= 0.62 ? 1 : 0);
+      this._u1(prog, 'uShadeQuality', (state.resolutionScale ?? 1) <= 0.45 ? 1 : 0);
+      this._ui(prog, 'uShadowMap', 0);
+      if (full) {
+        this._ui(prog, 'uTex', 1);
+        this._ui(prog, 'uNormalMap', 2);
+        this._u1(prog, 'uTime', state.time || 0);
+      }
+      if (state.shadows) { gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.shadowTex); }
+      this._setLightUniforms(prog, scene, sun, lights.points, state, lights.ambient);
+    };
 
-    let cullOff = false;
+    // Start from a known cull state (the per-entity pass may have left
+    // culling disabled / frontFace flipped) and restore it at the end.
+    gl.enable(gl.CULL_FACE);
+    gl.frontFace(gl.CCW);
+    let cullOff = false, frontCW = false;
     for (const batch of batchMap.values()) {
       const items = batch.items;
       if (!items.length) continue;
-      const entry = this._geo(batch.geo);
-      const cached = entry && this._batchVAO(batch.geo);
-      if (!cached) continue;
+      // Front-to-back under shed: early depth rejection then skips
+      // shading occluded fragments (opaque, so order is invisible).
+      if ((state.resolutionScale ?? 1) <= 0.62 && items.length > 64) {
+        items.sort((a, b) => a.d2 - b.d2);
+      }
       const mat = batch.mat;
+      // Flat batches draw the face-normal variant of the representative
+      // geometry; instance matrices (world * canonical local) transform
+      // its face normals correctly via the shader's inverse-transpose.
+      const geo = mat.flat ? this._flatGeo(batch.geo) : batch.geo;
+      const entry = this._geo(geo);
+      const cached = entry && this._batchVAO(geo);
+      if (!cached) continue;
+      const prog = batch.prog, full = batch.full;
+      if (!prog) continue;
+      useProg(prog, full);
       this._u1(prog, 'uMetallic', num(mat.metallic, 0, 0, 1));
       this._u1(prog, 'uRoughness', num(mat.roughness, 0.55, 0.02, 1));
       this._u3(prog, 'uEmissive', mat.emissive || [0, 0, 0]);
@@ -1356,37 +1882,75 @@ export class Renderer {
         this._u1(prog, 'uNormalScale', num(mat.normalScale, 1, 0, 8));
         gl.bindTexture(gl.TEXTURE_2D, nmap);
       }
-      const wantCullOff = !!mat.flat;
+      const wantCullOff = isDoubleSided(mat);
       if (wantCullOff !== cullOff) {
         if (wantCullOff) gl.disable(gl.CULL_FACE); else gl.enable(gl.CULL_FACE);
         cullOff = wantCullOff;
       }
+      const mirrored = !!batch.mirrored;
+      if (mirrored !== frontCW) { gl.frontFace(mirrored ? gl.CW : gl.CCW); frontCW = mirrored; }
       const { matrices, colors } = this._fillInstances(items, mat);
       gl.bindVertexArray(cached.vao);
       this._uploadInstances(cached, matrices, colors);
-      gl.drawElementsInstanced(gl.TRIANGLES, entry.count, this._indexType(batch.geo), 0, items.length);
+      gl.drawElementsInstanced(gl.TRIANGLES, entry.count, this._indexType(geo), 0, items.length);
       this.stats.drawCalls++;
       this.stats.instances += items.length;
       this.stats.tris += (entry.count / 3) * items.length;
     }
     if (cullOff) gl.enable(gl.CULL_FACE);
+    if (frontCW) gl.frontFace(gl.CCW);
     gl.bindVertexArray(null);
     gl.activeTexture(gl.TEXTURE0);
+  }
+
+  /** Free a particle system's GPU buffers (also pruned automatically in
+   *  _drawParticles when a system leaves the scene). */
+  releaseParticles(sys) {
+    const e = this.partCache?.get(sys);
+    if (!e) return;
+    this.gl?.deleteVertexArray(e.vao);
+    this.gl?.deleteBuffer(e.buf);
+    this.partCache.delete(sys);
   }
 
   _drawParticles(scene, cam, state) {
     const gl = this.gl;
     const systems = scene.particleSystems || [];
+    // Prune GPU buffers of systems removed from the scene (only when the
+    // cache outgrows the live list, so steady state costs one compare).
+    if (this.partCache.size > systems.length) {
+      const live = new Set(systems);
+      for (const sys of [...this.partCache.keys()]) {
+        if (!live.has(sys)) this.releaseParticles(sys);
+      }
+    }
     if (!systems.some((sys) => sys.alive)) { this.stats.particles = 0; return; }
     if (!this.pPart) this.pPart = this._compile(VS_PART, FS_PART, 'particles');
     if (!this.pPart) return;
     let total = 0;
     gl.enable(gl.BLEND);
-    gl.blendFunc(gl.ONE, gl.ONE);
     gl.depthMask(false);
     gl.disable(gl.CULL_FACE);
+    // Program + camera uniforms are shared by every system; set once.
+    gl.useProgram(this.pPart);
+    this._um4(this.pPart, 'uView', cam.view);
+    this._um4(this.pPart, 'uProj', cam.proj);
+    this._u3(this.pPart, 'uRight', [cam.view[0], cam.view[4], cam.view[8]]);
+    this._u3(this.pPart, 'uUp', [cam.view[1], cam.view[5], cam.view[9]]);
+    let blendMode = null;
     for (const sys of systems) {
       if (!sys.alive) continue;
+      // Honor ParticleSystem.blend. The particle shader outputs
+      // premultiplied colour (rgb * alpha, alpha), so:
+      //   additive (default): ONE, ONE
+      //   alpha / normal:     ONE, ONE_MINUS_SRC_ALPHA
+      // (SRC_ALPHA would apply alpha twice and wash the particles out.)
+      const mode = (sys.blend === 'alpha' || sys.blend === 'normal') ? 'alpha' : 'additive';
+      if (mode !== blendMode) {
+        if (mode === 'alpha') gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+        else gl.blendFunc(gl.ONE, gl.ONE);
+        blendMode = mode;
+      }
       let e = this.partCache.get(sys);
       if (!e) {
         const vao = gl.createVertexArray();
@@ -1396,24 +1960,23 @@ export class Renderer {
         gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
         const buf = gl.createBuffer();
         gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-        gl.bufferData(gl.ARRAY_BUFFER, sys.data, gl.DYNAMIC_DRAW);
+        gl.bufferData(gl.ARRAY_BUFFER, sys.data.byteLength, gl.DYNAMIC_DRAW);
         gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 32, 0); gl.vertexAttribDivisor(1, 1);
         gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 4, gl.FLOAT, false, 32, 12); gl.vertexAttribDivisor(2, 1);
         gl.enableVertexAttribArray(3); gl.vertexAttribPointer(3, 1, gl.FLOAT, false, 32, 28); gl.vertexAttribDivisor(3, 1);
         gl.bindVertexArray(null);
-        e = { vao, buf };
+        e = { vao, buf, cap: sys.data.length };
         this.partCache.set(sys, e);
       }
-      gl.useProgram(this.pPart);
-      this._um4(this.pPart, 'uView', cam.view);
-      this._um4(this.pPart, 'uProj', cam.proj);
-      const right = [cam.view[0], cam.view[4], cam.view[8]];
-      const up = [cam.view[1], cam.view[5], cam.view[9]];
-      this._u3(this.pPart, 'uRight', right);
-      this._u3(this.pPart, 'uUp', up);
       gl.bindVertexArray(e.vao);
       gl.bindBuffer(gl.ARRAY_BUFFER, e.buf);
-      gl.bufferData(gl.ARRAY_BUFFER, sys.data.subarray(0, sys.alive * 8), gl.DYNAMIC_DRAW);
+      // Grow-only capacity + bufferSubData: no per-frame reallocation.
+      const need = sys.alive * 8;
+      if (need > e.cap) {
+        e.cap = Math.max(need, e.cap * 2);
+        gl.bufferData(gl.ARRAY_BUFFER, e.cap * 4, gl.DYNAMIC_DRAW);
+      }
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, sys.data.subarray(0, need));
       gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, sys.alive);
       gl.bindVertexArray(null);
       total += sys.alive;
@@ -1456,7 +2019,7 @@ export class Renderer {
   }
 
   // ---------- post ----------
-  _post(scene, cam, sun, state, t, RW, RH, W, H) {
+  _post(scene, cam, sun, state, t, RW, RH, W, H, scale = 1) {
     const gl = this.gl;
     // Post quads need no depth/blend/cull — set once for the whole chain
     // instead of toggling per pass. Disabled passes below are skipped
@@ -1508,8 +2071,10 @@ export class Renderer {
       };
       blur(t.bloomA, t.bloomB, 1, 0);
       blur(t.bloomB, t.bloomA, 0, 1);
-      blur(t.bloomA, t.bloomB, 1.5, 0);
-      blur(t.bloomB, t.bloomA, 0, 1.5);
+      if ((state.bloomBlurPasses ?? 4) > 2) {
+        blur(t.bloomA, t.bloomB, 1.5, 0);
+        blur(t.bloomB, t.bloomA, 0, 1.5);
+      }
       bloomTex = t.bloomA.tex;
     }
 
@@ -1578,14 +2143,17 @@ export class Renderer {
       ssrTex = t.ssr.tex;
     }
 
-    // composite (HDR -> LDR with ACES). The LDR intermediate only exists for
-    // FXAA; without it, composite renders straight to the canvas — same
-    // shader, same viewport, one full-screen pass + blit saved.
+    // composite (HDR -> LDR with ACES) at render resolution. At scale 1
+    // with FXAA off it renders straight to the canvas (no intermediate);
+    // otherwise into the render-res LDR target, and the present step
+    // upscales with one bilinear blit. Running composite+FXAA at canvas
+    // resolution under dynamic resolution cost more than the scene.
     if (state.fxaa && !this.pFXAA) this.pFXAA = this._compile(VS_POST, FS_FXAA, 'fxaa');
     const useFxaa = !!(state.fxaa && this.pFXAA && t.ldr);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, useFxaa ? t.ldr.fbo : null);
-    if (useFxaa) gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
-    gl.viewport(0, 0, W, H);
+    const toLdr = !!(t.ldr && (useFxaa || scale < 0.999));
+    gl.bindFramebuffer(gl.FRAMEBUFFER, toLdr ? t.ldr.fbo : null);
+    if (toLdr) gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
+    gl.viewport(0, 0, toLdr ? RW : W, toLdr ? RH : H);
     gl.useProgram(this.pComposite);
     const bind = (unit, tex, name) => {
       gl.activeTexture(gl.TEXTURE0 + unit);
@@ -1618,10 +2186,33 @@ export class Renderer {
     this._u1(this.pComposite, 'uChromatic', num(state.chromatic, 0, 0, 0.02));
     this._u1(this.pComposite, 'uExposure', num(state.exposure, 1.0, 0.1, 4));
     this._u1(this.pComposite, 'uTime', state.time || 0);
+    this._u1(this.pComposite, 'uCompositeQuality', scale <= 0.62 ? 1 : 0);
     quad();
 
-    // FXAA / present (composite already presented directly when !useFxaa)
-    if (useFxaa) {
+    // FXAA / present. Scale 1: FXAA straight to canvas (unchanged).
+    // Scale < 1: FXAA at render resolution into its target, then a
+    // bilinear blit upscale presents — FXAA per canvas pixel would
+    // defeat dynamic resolution entirely.
+    const blitPresent = (src) => {
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, src.fbo);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+      gl.blitFramebuffer(0, 0, src.w, src.h, 0, 0, W, H, gl.COLOR_BUFFER_BIT, gl.LINEAR);
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+      this.stats.drawCalls++;
+    };
+    if (useFxaa && scale < 0.999 && t.fxaa) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, t.fxaa.fbo);
+      gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
+      gl.viewport(0, 0, RW, RH);
+      gl.useProgram(this.pFXAA);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, t.ldr.tex);
+      this._ui(this.pFXAA, 'uTex', 0);
+      this._u2(this.pFXAA, 'uTexel', [1 / RW, 1 / RH]);
+      quad();
+      blitPresent(t.fxaa);
+    } else if (useFxaa) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       gl.viewport(0, 0, W, H);
       gl.useProgram(this.pFXAA);
@@ -1630,16 +2221,22 @@ export class Renderer {
       this._ui(this.pFXAA, 'uTex', 0);
       this._u2(this.pFXAA, 'uTexel', [1 / W, 1 / H]);
       quad();
+    } else if (toLdr) {
+      blitPresent(t.ldr);
     }
     gl.bindVertexArray(null);
     gl.depthMask(true);
   }
 
   dispose() {
-    const gl = this.gl;
-    if (!gl) return;
+    // Listeners go first and unconditionally: a disposed renderer must
+    // never resurrect on a later context-restored event, even when GL
+    // was unavailable at construction. Safe to call more than once.
     this.canvas.removeEventListener('webglcontextlost', this._onLost);
     this.canvas.removeEventListener('webglcontextrestored', this._onRestored);
+    const gl = this.gl;
+    this._lost = true;
+    if (!gl) return;
     for (const e of this.vaoCache.values()) { gl.deleteVertexArray(e.vao); for (const b of e.bufs) gl.deleteBuffer(b); }
     for (const e of this.texCache.values()) gl.deleteTexture(e.tex);
     for (const e of this.batchCache.values()) {
@@ -1648,7 +2245,7 @@ export class Renderer {
       gl.deleteBuffer(e.buf); gl.deleteBuffer(e.cbuf);
     }
     for (const e of this.partCache.values()) { gl.deleteVertexArray(e.vao); gl.deleteBuffer(e.buf); }
-    for (const p of [this.pMesh, this.pFallback, this.pInst, this.pInstFull, this.pDepth, this.pInstDepth, this.pPart, this.pSky, this.pLines, this.pBright, this.pBlur, this.pSSAO, this.pSSAOBlur, this.pSSR, this.pComposite, this.pFXAA]) {
+    for (const p of [this.pMesh, this.pFallback, this.pFast, this.pInst, this.pInstFull, this.pDepth, this.pInstDepth, this.pPart, this.pSky, this.pLines, this.pBright, this.pBlur, this.pSSAO, this.pSSAOBlur, this.pSSR, this.pComposite, this.pFXAA]) {
       if (p) gl.deleteProgram(p);
     }
     if (this._targets) for (const k of Object.keys(this._targets)) this._freeTarget(this._targets[k]);
@@ -1659,7 +2256,14 @@ export class Renderer {
     if (this._lineVAO) gl.deleteVertexArray(this._lineVAO);
     if (this._lineBuf) gl.deleteBuffer(this._lineBuf);
     this.vaoCache.clear(); this.texCache.clear(); this.batchCache.clear(); this.partCache.clear();
-    this._lost = true;
+    this._targets = null; this._targetKey = null;
+    this.shadowTex = null; this.shadowFbo = null;
+    this._postVAO = null; this._corners = null;
+    this._lineVAO = null; this._lineBuf = null; this._lineCap = 0;
+    this.pMesh = this.pFallback = this.pFast = this.pInst = this.pInstFull = null;
+    this.pDepth = this.pInstDepth = this.pPart = this.pSky = this.pLines = null;
+    this.pBright = this.pBlur = this.pSSAO = this.pSSAOBlur = null;
+    this.pSSR = this.pComposite = this.pFXAA = null;
   }
 }
 

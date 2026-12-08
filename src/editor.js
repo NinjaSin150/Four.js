@@ -136,8 +136,13 @@ const fmt = (n, d = 3) => {
   return String(Math.round(v * 10 ** d) / 10 ** d);
 };
 // Hostile scene data (strings where arrays belong, NaN, huge values) must
-// never throw or leak non-finite numbers into exported code.
-const arr = (v, d = 4) => `[${(Array.isArray(v) ? v : []).map((x) => fmt(x, d)).join(', ')}]`;
+// never throw or leak non-finite numbers into exported code. arrN always
+// emits exactly n components (defaults fill gaps), so exported position /
+// rotation / scale / color literals are well-formed even for raw entities
+// that bypassed scene sanitization.
+const arrN = (v, defaults, d = 4) => `[${defaults.map((def, i) =>
+  fmt(num(Array.isArray(v) ? v[i] : undefined, def), d)).join(', ')}]`;
+const safeName = (v) => JSON.stringify(String(v ?? 'Entity') || 'Entity');
 const setText = (node, text) => { if (node && node.textContent !== text) node.textContent = text; };
 const setDisplay = (node, display) => { if (node && node.style.display !== display) node.style.display = display; };
 const rgbToHex = (c) => '#' + [0, 1, 2].map((i) =>
@@ -178,6 +183,12 @@ export class SceneEditor {
     this._lastSync = 0;
     this._raf = 0;
     this._vp = new Float32Array(16);
+    // Scratch reused by the per-frame ring projection and pick(): the hot
+    // path must not allocate fresh vectors/objects every frame.
+    this._scratchPos = [0, 0, 0];
+    this._scratchProj = { x: 0, y: 0, nx: 0, ny: 0 };
+    this._scratchCtx = { m: this._vp, rect: null };
+    this._selectedInScene = false;
     if (typeof document === 'undefined') return; // headless: API stays safe
     this._build();
     this._bind();
@@ -215,6 +226,9 @@ export class SceneEditor {
       : typeof entityOrId === 'object' ? (list.includes(entityOrId) ? entityOrId : entityOrId)
       : list.find((x) => x.id === entityOrId || x.name === entityOrId) || null;
     this.selected = e || null;
+    // A host may select an entity before adding it to the scene; only a
+    // selection that WAS in the scene gets cleared when it leaves it.
+    this._selectedInScene = !!e && list.includes(e);
     this._listSig = '';
     this.refresh(true);
     try { this.opts.onSelect?.(this.selected, this); } catch { /* host callback */ }
@@ -222,7 +236,10 @@ export class SceneEditor {
   }
   refresh(force = false) {
     if (!this.el || this._disposed) return this;
-    if (this.selected && !this._entities().includes(this.selected)) this.selected = null;
+    if (this.selected && this._selectedInScene && !this._entities().includes(this.selected)) {
+      this.selected = null;
+      this._selectedInScene = false;
+    }
     this._syncList(force);
     this._syncInspector(force);
     this._syncLighting();
@@ -249,27 +266,38 @@ export class SceneEditor {
     } catch { return []; }
   }
   _worldPos(e, evaluate = false) {
+    return this._worldPosInto(e, [0, 0, 0], evaluate);
+  }
+  _worldPosInto(e, out, evaluate = false) {
     // Evaluating the whole scene per entity made pick() O(n^2); callers
     // that need fresh matrices evaluate once, then read cached worlds.
     if (evaluate) { try { this.engine?.scene?.evaluate?.(); } catch { /* stale matrices ok */ } }
     const w = e?.world;
     if (w && Number.isFinite(w[12]) && Number.isFinite(w[13]) && Number.isFinite(w[14])) {
-      return [w[12], w[13], w[14]];
+      out[0] = w[12]; out[1] = w[13]; out[2] = w[14];
+      return out;
     }
-    const p = Array.isArray(e?.position) ? e.position : [0, 0, 0];
-    return [num(p[0]), num(p[1]), num(p[2])];
+    const p = Array.isArray(e?.position) ? e.position : null;
+    out[0] = num(p?.[0]); out[1] = num(p?.[1]); out[2] = num(p?.[2]);
+    return out;
   }
   /** One projection context (VP matrix + canvas rect) reused for a batch. */
-  _projectCtx() {
+  _projectCtx(out = null) {
     const cam = this.engine?.camera;
     const canvas = this.engine?.canvas;
     if (!cam?.view || !cam?.proj || !canvas?.getBoundingClientRect) return null;
     try { this.engine.updateCamera?.(); } catch { /* use last matrices */ }
     m4.mul(this._vp, cam.proj, cam.view);
-    return { m: this._vp, rect: canvas.getBoundingClientRect() };
+    const ctx = out || { m: this._vp, rect: null };
+    ctx.m = this._vp;
+    ctx.rect = canvas.getBoundingClientRect();
+    return ctx;
   }
   _project(pos, ctx = this._projectCtx()) {
-    if (!ctx || !Array.isArray(pos)) return null;
+    return this._projectInto(pos, ctx, { x: 0, y: 0, nx: 0, ny: 0 });
+  }
+  _projectInto(pos, ctx, out) {
+    if (!ctx?.rect || !Array.isArray(pos)) return null;
     const { m, rect: r } = ctx, [x, y, z] = pos;
     if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return null;
     const w = m[3] * x + m[7] * y + m[11] * z + m[15];
@@ -277,7 +305,10 @@ export class SceneEditor {
     const nx = (m[0] * x + m[4] * y + m[8] * z + m[12]) / w;
     const ny = (m[1] * x + m[5] * y + m[9] * z + m[13]) / w;
     if (!Number.isFinite(nx) || !Number.isFinite(ny)) return null;
-    return { x: r.left + ((nx + 1) / 2) * r.width, y: r.top + ((1 - ny) / 2) * r.height, nx, ny };
+    out.x = r.left + ((nx + 1) / 2) * r.width;
+    out.y = r.top + ((1 - ny) / 2) * r.height;
+    out.nx = nx; out.ny = ny;
+    return out;
   }
   /** Nearest entity to a client-space point, by projected screen distance. */
   pick(clientX, clientY, maxPx = 90) {
@@ -288,7 +319,7 @@ export class SceneEditor {
     let best = null, bestD = num(maxPx, 90, 0, 1e6);
     for (const e of this._entities()) {
       if (e.visible === false) continue;
-      const p = this._project(this._worldPos(e), ctx);
+      const p = this._projectInto(this._worldPosInto(e, this._scratchPos), ctx, this._scratchProj);
       if (!p) continue;
       const d = Math.hypot(p.x - clientX, p.y - clientY);
       if (d < bestD) { bestD = d; best = e; }
@@ -298,9 +329,12 @@ export class SceneEditor {
 
   // ---------- scene building / fx ----------
   _spawnPos() {
-    const t = this.engine?.camera?.target || [0, 1, 0];
+    const t = this.engine?.camera?.target;
+    const tx = num(Array.isArray(t) ? t[0] : t?.x);
+    const ty = num(Array.isArray(t) ? t[1] : t?.y, 1);
+    const tz = num(Array.isArray(t) ? t[2] : t?.z);
     const n = this._entities().length;
-    return [t[0] + ((n % 5) - 2) * 0.6, Math.max(0.6, t[1]), t[2] + ((n % 3) - 1) * 0.6];
+    return [tx + ((n % 5) - 2) * 0.6, Math.max(0.6, ty), tz + ((n % 3) - 1) * 0.6];
   }
   /** Add a primitive at the camera target and select it. Returns the entity. */
   addPrimitive(geoName = 'Cube') {
@@ -311,13 +345,16 @@ export class SceneEditor {
     }
     const palette = [[0.2, 0.75, 0.95], [0.95, 0.45, 0.2], [0.45, 0.9, 0.4], [0.8, 0.4, 0.95], [0.95, 0.8, 0.25]];
     const color = palette[this._entities().length % palette.length];
-    const e = this.engine.spawn({
-      geoName,
-      position: this._spawnPos(),
-      scale: geoName === 'Plane' ? [6, 1, 6] : [1.4, 1.4, 1.4],
-      material: { color, metallic: 0.15, roughness: 0.35 },
-      userData: { geoName },
-    });
+    let e = null;
+    try {
+      e = this.engine.spawn({
+        geoName,
+        position: this._spawnPos(),
+        scale: geoName === 'Plane' ? [6, 1, 6] : [1.4, 1.4, 1.4],
+        material: { color, metallic: 0.15, roughness: 0.35 },
+        userData: { geoName },
+      });
+    } catch (err) { this._setStatus?.(`Add failed: ${err?.message || err}`, true); return null; }
     if (e) { e.userData = { ...e.userData, geoName }; this.select(e); this._setStatus?.(`Added ${e.name}.`); }
     return e || null;
   }
@@ -328,57 +365,70 @@ export class SceneEditor {
       this._setStatus?.('engine.addLight unavailable.', true);
       return null;
     }
-    const e = this.engine.addLight(type, {
-      position: this._spawnPos().map((v, i) => (i === 1 ? v + 2.5 : v)),
-      color: [1, 0.9, 0.75],
-      intensity: type === 'sun' ? 2.4 : type === 'ambient' || type === 'hemisphere' ? 0.4 : 24,
-      range: 20,
-    });
+    let e = null;
+    try {
+      e = this.engine.addLight(type, {
+        position: this._spawnPos().map((v, i) => (i === 1 ? v + 2.5 : v)),
+        color: [1, 0.9, 0.75],
+        intensity: type === 'sun' ? 2.4 : type === 'ambient' || type === 'hemisphere' ? 0.4 : 24,
+        range: 20,
+      });
+    } catch (err) { this._setStatus?.(`Add failed: ${err?.message || err}`, true); return null; }
     if (e) { this.select(e); this._setStatus?.(`Added ${e.name}.`); }
     return e || null;
   }
   duplicateSelected() {
     const e = this.selected;
     if (!e || !this.engine) return null;
-    const pos = Array.isArray(e.position) ? e.position.map((v) => num(v)) : [0, 0, 0];
+    const vec = (v, defaults) => defaults.map((def, i) => num(Array.isArray(v) ? v[i] : undefined, def));
+    const pos = vec(e.position, [0, 0, 0]);
     pos[0] += 1.2;
     let copy = null;
-    if (e.light && typeof this.engine.addLight === 'function') {
-      copy = this.engine.addLight(e.light.type, {
-        color: Array.isArray(e.light.color) ? [...e.light.color] : [1, 1, 1],
-        intensity: num(e.light.intensity, 1),
-        range: num(e.light.range, 20),
-        direction: Array.isArray(e.light.direction) ? [...e.light.direction] : [0, 1, 0],
-        position: pos,
-      });
-    } else if (e.mesh && typeof this.engine.spawn === 'function') {
-      const m = e.mesh.material || {};
-      copy = this.engine.spawn({
-        geo: e.mesh.geo,
-        position: pos,
-        rotation: Array.isArray(e.rotation) ? [...e.rotation] : [0, 0, 0, 1],
-        scale: Array.isArray(e.scale) ? [...e.scale] : [1, 1, 1],
-        material: {
-          color: Array.isArray(m.color) ? [...m.color] : [0.8, 0.8, 0.8],
-          metallic: num(m.metallic, 0, 0, 1),
-          roughness: num(m.roughness, 0.55, 0, 1),
-          emissive: Array.isArray(m.emissive) ? [...m.emissive] : [0, 0, 0],
-          emissiveIntensity: m.emissiveIntensity ?? 1, opacity: m.opacity ?? 1,
-        },
-        userData: { geoName: e.userData?.geoName },
-      });
-    }
+    try {
+      if (e.light && typeof this.engine.addLight === 'function') {
+        const type = ['point', 'spot', 'sun', 'ambient', 'hemisphere'].includes(e.light.type)
+          ? e.light.type : 'point';
+        copy = this.engine.addLight(type, {
+          color: vec(e.light.color, [1, 1, 1]),
+          intensity: num(e.light.intensity, 1),
+          range: num(e.light.range, 20),
+          direction: vec(e.light.direction, [0, 1, 0]),
+          position: pos,
+        });
+      } else if (e.mesh && typeof this.engine.spawn === 'function') {
+        const m = e.mesh.material || {};
+        copy = this.engine.spawn({
+          geo: e.mesh.geo,
+          position: pos,
+          rotation: vec(e.rotation, [0, 0, 0, 1]),
+          scale: vec(e.scale, [1, 1, 1]),
+          material: {
+            color: vec(m.color, [0.8, 0.8, 0.8]),
+            metallic: num(m.metallic, 0, 0, 1),
+            roughness: num(m.roughness, 0.55, 0, 1),
+            emissive: vec(m.emissive, [0, 0, 0]),
+            emissiveIntensity: num(m.emissiveIntensity, 1, 0, 1e6),
+            opacity: num(m.opacity, 1, 0, 1),
+          },
+          userData: { geoName: e.userData?.geoName },
+        });
+      }
+    } catch (err) { this._setStatus?.(`Duplicate failed: ${err?.message || err}`, true); return null; }
     if (copy) { this.select(copy); this._setStatus?.(`Duplicated as ${copy.name}.`); }
     return copy;
   }
   deleteSelected() {
     const e = this.selected;
     if (!e) return false;
-    const ok = typeof this.engine?.remove === 'function'
-      ? this.engine.remove(e)
-      : this.engine?.scene?.remove?.(e);
+    let ok;
+    try {
+      ok = typeof this.engine?.remove === 'function'
+        ? this.engine.remove(e)
+        : this.engine?.scene?.remove?.(e);
+    } catch (err) { this._setStatus?.(`Delete failed: ${err?.message || err}`, true); return false; }
     if (ok !== false) {
       this.selected = null;
+      this._selectedInScene = false;
       this._setStatus?.(`Deleted ${e.name || 'entity'}.`);
       this.refresh(true);
     }
@@ -386,10 +436,16 @@ export class SceneEditor {
   }
   /** Particle burst at the selected entity (or camera target). */
   burst(opts = {}) {
+    if (!opts || typeof opts !== 'object' || Array.isArray(opts)) opts = {};
+    const t = this.engine?.camera?.target;
     const pos = this.selected ? this._worldPos(this.selected, true)
-      : (this.engine?.camera?.target || [0, 1, 0]);
+      : [num(Array.isArray(t) ? t[0] : t?.x), num(Array.isArray(t) ? t[1] : t?.y, 1),
+         num(Array.isArray(t) ? t[2] : t?.z)];
     const m = this.selected?.mesh?.material;
-    const base = (m?.emissive?.some((c) => c > 0.05) ? m.emissive : m?.color) || [0.2, 0.9, 1];
+    const emissive = Array.isArray(m?.emissive) ? m.emissive : null;
+    const raw = emissive?.some((c) => num(c) > 0.05) ? emissive
+      : Array.isArray(m?.color) ? m.color : [0.2, 0.9, 1];
+    const base = [num(raw[0], 0.2), num(raw[1], 0.9), num(raw[2], 1)];
     try {
       if (typeof this.engine?.burst === 'function') {
         this.engine.burst(pos, { count: 90, speed: 5, color: [...base, 1], ...opts });
@@ -614,7 +670,12 @@ export class SceneEditor {
       const wrap = el('label', 'four-editor-toggle');
       const box = el('input');
       box.type = 'checkbox';
-      box.addEventListener('change', () => { if (this.engine) this.engine[key] = box.checked; });
+      box.addEventListener('change', () => {
+        // setPost records an explicit override; a bare engine[key] write is
+        // silently undone by adaptive-resolution pass cut-offs.
+        if (typeof this.engine?.setPost === 'function') this.engine.setPost({ [key]: box.checked });
+        else if (this.engine) this.engine[key] = box.checked;
+      });
       wrap.append(box, el('span', null, label));
       toggles.appendChild(wrap);
       this._postToggles[key] = box;
@@ -745,7 +806,8 @@ export class SceneEditor {
     const collections = this._collections();
     setText(this._count, `${list.length} ${list.length === 1 ? 'entity' : 'entities'}`);
     const sig = list.map((e) =>
-      `${e.id}:${e.name}:${e.visible === false ? 0 : 1}:${e.collection || ''}`).join('|') +
+      `${e.id}:${e.name}:${e.visible === false ? 0 : 1}:${e.collection || ''}:` +
+      `${e.light ? e.light.type : e.mesh ? 'mesh' : 'empty'}`).join('|') +
       `#${this.selected?.id ?? ''}` +
       collections.map((c) =>
         `@${c.name}:${c.visible ? 1 : 0}:${this._collapsedCollections.has(c.name) ? 1 : 0}`).join('');
@@ -1077,18 +1139,29 @@ export class SceneEditor {
     window.addEventListener('keydown', this._onKey);
 
     this._onDown = (e) => {
-      if (!this.visible || e.button !== 0) return;
+      if (!this.visible || e.button !== 0 || this._drag) return;
       this._downAt = { x: e.clientX, y: e.clientY, t: performance.now() };
       // Grab the gizmo when the press lands on/near an entity: select + drag
       // in one motion, and keep the engine's orbit drag out of it.
       const hit = this.pick(e.clientX, e.clientY, 56);
       if (hit) {
         if (hit !== this.selected) this.select(hit);
+        // World-units-per-pixel at the ENTITY's depth, not the orbit
+        // target's: off-target entities otherwise lag or race the cursor.
+        const cam = this.engine?.camera;
+        const wp = this._worldPosInto(hit, this._scratchPos);
+        const cp = Array.isArray(cam?.pos) ? cam.pos : null;
+        const dist = cp
+          ? Math.hypot(wp[0] - num(cp[0]), wp[1] - num(cp[1]), wp[2] - num(cp[2]))
+          : num(cam?.dist, 13, 0.2, 500);
+        const rectH = Math.max(1, canvas?.getBoundingClientRect?.().height || 600);
+        const vec = (v, defaults) => defaults.map((def, i) => num(Array.isArray(v) ? v[i] : undefined, def));
         this._drag = {
           id: e.pointerId, x: e.clientX, y: e.clientY,
-          pos: [...(hit.position || [0, 0, 0])],
-          rot: [...(hit.rotation || [0, 0, 0, 1])],
-          scale: [...(hit.scale || [1, 1, 1])],
+          pos: vec(hit.position, [0, 0, 0]),
+          rot: vec(hit.rotation, [0, 0, 0, 1]),
+          scale: vec(hit.scale, [1, 1, 1]),
+          perPx: (2 * clamp(dist, 0.2, 500) * Math.tan((num(cam?.fov, 52, 10, 140) * Math.PI) / 360)) / rectH,
         };
         e.preventDefault();
         e.stopPropagation();
@@ -1103,33 +1176,36 @@ export class SceneEditor {
       const fine = e.shiftKey ? 0.25 : 1;
       const ent = this.selected;
       if (this.mode === 'move') {
-        const cam = this.engine?.camera;
-        const view = cam?.view;
-        const right = view ? [view[0], view[4], view[8]] : [1, 0, 0];
-        const up = view ? [view[1], view[5], view[9]] : [0, 1, 0];
-        const fwd = view ? [-view[2], -view[6], -view[10]] : [0, 0, -1];
-        const rect = canvas?.getBoundingClientRect?.();
-        const dist = num(cam?.dist, 13, 0.2, 500);
-        const perPx = (2 * dist * Math.tan(((cam?.fov || 52) * Math.PI) / 360)) /
-          Math.max(1, rect?.height || 600) * fine;
-        const along = e.altKey ? fwd : up;
-        const amt = e.altKey ? -dy : -dy;
-        ent.position = [0, 1, 2].map((i) =>
-          clamp(num(d.pos[i]) + (right[i] * dx + along[i] * amt) * perPx, -1e6, 1e6));
+        const view = this.engine?.camera?.view;
+        // Camera basis straight from the view matrix rows; Alt drags along
+        // view-forward (depth) instead of view-up. No per-move arrays:
+        // mutate position in place (other systems may hold the reference).
+        const rx = view ? num(view[0], 1) : 1, ry = view ? num(view[4]) : 0, rz = view ? num(view[8]) : 0;
+        const ax = view ? num(e.altKey ? -view[2] : view[1]) : 0;
+        const ay = view ? num(e.altKey ? -view[6] : view[5], e.altKey ? 0 : 1) : (e.altKey ? 0 : 1);
+        const az = view ? num(e.altKey ? -view[10] : view[9], e.altKey ? -1 : 0) : (e.altKey ? -1 : 0);
+        const k = d.perPx * fine;
+        if (!Array.isArray(ent.position) || ent.position.length < 3) ent.position = [...d.pos];
+        ent.position[0] = clamp(d.pos[0] + (rx * dx - ax * dy) * k, -1e6, 1e6);
+        ent.position[1] = clamp(d.pos[1] + (ry * dx - ay * dy) * k, -1e6, 1e6);
+        ent.position[2] = clamp(d.pos[2] + (rz * dx - az * dy) * k, -1e6, 1e6);
       } else if (this.mode === 'rotate') {
         const view = this.engine?.camera?.view;
-        const right = view ? [view[0], view[4], view[8]] : [1, 0, 0];
+        const right = view ? [num(view[0], 1), num(view[4]), num(view[8])] : [1, 0, 0];
         const yaw = quat.fromAxisAngle([0, 1, 0], dx * 0.01 * fine);
         const pitch = quat.fromAxisAngle(right, dy * 0.01 * fine);
         ent.rotation = quat.mul(pitch, quat.mul(yaw, d.rot));
       } else {
         const f = Math.exp((dx - dy) * 0.005 * fine);
-        ent.scale = d.scale.map((v) => clamp(v * f, 0.0001, 1e6));
+        if (!Array.isArray(ent.scale) || ent.scale.length < 3) ent.scale = [...d.scale];
+        for (let i = 0; i < 3; i++) ent.scale[i] = clamp(d.scale[i] * f, 0.0001, 1e6);
       }
       this.engine?.scene?.touch?.(ent);
       this._syncInspector();
     };
     this._onUp = (e) => {
+      // A second pointer lifting must not end the first pointer's drag.
+      if (this._drag && e.pointerId !== undefined && e.pointerId !== this._drag.id) return;
       const wasDrag = !!this._drag;
       this._drag = null;
       if (!this.visible || wasDrag || !this._downAt) { this._downAt = null; return; }
@@ -1141,7 +1217,10 @@ export class SceneEditor {
         if (hit) this.select(hit);
       }
     };
-    this._onCancel = () => { this._drag = null; this._downAt = null; };
+    this._onCancel = (e) => {
+      if (this._drag && e?.pointerId !== undefined && e.pointerId !== this._drag.id) return;
+      this._drag = null; this._downAt = null;
+    };
     canvas?.addEventListener?.('pointerdown', this._onDown, true);
     window.addEventListener('pointermove', this._onMove, true);
     window.addEventListener('pointerup', this._onUp, true);
@@ -1171,7 +1250,9 @@ export class SceneEditor {
       if (this.selected._dirty) {
         try { this.engine?.scene?.evaluate?.(); } catch { /* stale ok */ }
       }
-      const p = this._project(this._worldPos(this.selected));
+      const ctx = this._projectCtx(this._scratchCtx);
+      const p = ctx && this._projectInto(
+        this._worldPosInto(this.selected, this._scratchPos), ctx, this._scratchProj);
       if (p) {
         setDisplay(this._ring, '');
         this._ring.style.transform = `translate(${p.x}px, ${p.y}px)`;
@@ -1187,8 +1268,15 @@ export class SceneEditor {
   // ---------- export ----------
   _geoName(e) {
     const known = e.userData?.geoName || e.userData?.geometryName || e.mesh?.geo?.name;
-    if (known && GEO_NAMES.includes(known)) return { name: known, known: true };
-    const hit = GEO_NAMES.find((g) => new RegExp(g, 'i').test(e.name || ''));
+    if (typeof known === 'string') {
+      const exact = GEO_NAMES.find((g) => g.toLowerCase() === known.toLowerCase());
+      if (exact) return { name: exact, known: true };
+    }
+    // Name fallback needs a word boundary: "Sphere2" is a sphere, but
+    // "Boxwood" / "Planeswalker" must not export as Box / Plane.
+    const label = typeof e.name === 'string' ? e.name : '';
+    const hit = GEO_NAMES.find((g) =>
+      new RegExp(`(?:^|[^A-Za-z])${g}(?=$|[^A-Za-z])`, 'i').test(label));
     return { name: hit || 'Cube', known: false };
   }
   /** Copy-pasteable Four.js code that rebuilds the current scene. */
@@ -1210,22 +1298,39 @@ export class SceneEditor {
     }
     const preset = this.engine?.preset;
     if (preset) {
-      lines.push(`app.preset.bloomStrength = ${fmt(preset.bloomStrength ?? 1)};` +
-        ` app.preset.vignette = ${fmt(preset.vignette ?? 0.26)};` +
-        ` app.preset.grain = ${fmt(preset.grain ?? 0.004, 4)};`);
-      lines.push(`app.bloom = ${this.engine.bloom !== false}; app.shadows = ${this.engine.shadows !== false};` +
-        ` app.fxaa = ${this.engine.fxaa !== false}; app.volumetric = ${this.engine.volumetric !== false};`);
+      lines.push(`app.preset.bloomStrength = ${fmt(num(preset.bloomStrength, 1))};` +
+        ` app.preset.vignette = ${fmt(num(preset.vignette, 0.26))};` +
+        ` app.preset.grain = ${fmt(num(preset.grain, 0.004), 4)};`);
+      // setPost, not bare flag writes: only setPost records the explicit
+      // override that adaptive-resolution cut-offs must respect.
+      lines.push(`app.setPost({ bloom: ${this.engine.bloom !== false}, shadows: ${this.engine.shadows !== false}, ` +
+        `fxaa: ${this.engine.fxaa !== false}, volumetric: ${this.engine.volumetric !== false} });`);
+    }
+    for (const c of this._collections()) {
+      lines.push(`app.scene.createCollection(${safeName(c.name)})` +
+        `${c.visible ? '' : '.setVisible(false)'};`);
     }
     lines.push('');
     let approximated = false;
+    // Wrap a spawn/addLight call so collection membership (and, for
+    // lights, hidden state — addLight has no visible opt) survives export.
+    const wrap = (call, e) => {
+      let expr = call;
+      if (typeof e.collection === 'string' && e.collection) {
+        expr = `app.scene.createCollection(${safeName(e.collection)}).add(${expr})`;
+      }
+      if (e.light && e.visible === false) expr = `(() => { const l = ${expr}; l.visible = false; return l; })()`;
+      return `${expr};`;
+    };
     for (const e of this._entities()) {
-      const name = JSON.stringify(e.name || 'Entity');
+      const name = safeName(e.name);
       if (e.light) {
         const l = e.light;
-        lines.push(`app.addLight(${JSON.stringify(l.type)}, { name: ${name}, ` +
-          `color: ${arr(l.color)}, intensity: ${fmt(l.intensity)}, ` +
-          `range: ${fmt(l.range)}, direction: ${arr(l.direction)}, ` +
-          `position: ${arr(e.position)} });`);
+        const type = ['point', 'spot', 'sun', 'ambient', 'hemisphere'].includes(l.type) ? l.type : 'point';
+        lines.push(wrap(`app.addLight(${JSON.stringify(type)}, { name: ${name}, ` +
+          `color: ${arrN(l.color, [1, 1, 1])}, intensity: ${fmt(num(l.intensity, 1))}, ` +
+          `range: ${fmt(num(l.range, 20))}, direction: ${arrN(l.direction, [0, 1, 0])}, ` +
+          `position: ${arrN(e.position, [0, 0, 0])} })`, e));
         continue;
       }
       if (!e.mesh) {
@@ -1240,28 +1345,33 @@ export class SceneEditor {
         // the exported blockout keeps roughly the right size.
         const aabb = e.mesh.geo?.aabb;
         if (Array.isArray(aabb?.[0]) && Array.isArray(aabb?.[1])) {
-          scale = scale.map((v, i) => num(v, 1) * Math.max(0.001, num(aabb[1][i] - aabb[0][i], 1) || 1));
+          scale = scale.map((v, i) => {
+            const s = num(v, 1) * Math.max(0.001, num(aabb[1][i] - aabb[0][i], 1) || 1);
+            return s === 0 ? 0.001 : clamp(s, -1e6, 1e6);
+          });
         }
       }
       const m = e.mesh.material || {};
       const mat = [
-        `color: ${arr(m.color)}`,
-        `metallic: ${fmt(m.metallic ?? 0)}`,
-        `roughness: ${fmt(m.roughness ?? 0.55)}`,
+        `color: ${arrN(m.color, [0.8, 0.8, 0.8])}`,
+        `metallic: ${fmt(num(m.metallic, 0))}`,
+        `roughness: ${fmt(num(m.roughness, 0.55))}`,
       ];
       const emissive = Array.isArray(m.emissive) ? m.emissive : [0, 0, 0];
-      if (emissive.some((c) => c > 0.001) && (m.emissiveIntensity ?? 1) > 0) {
-        mat.push(`emissive: ${arr(emissive)}`, `emissiveIntensity: ${fmt(m.emissiveIntensity ?? 1)}`);
+      if (emissive.some((c) => num(c) > 0.001) && num(m.emissiveIntensity, 1) > 0) {
+        mat.push(`emissive: ${arrN(emissive, [0, 0, 0])}`,
+          `emissiveIntensity: ${fmt(num(m.emissiveIntensity, 1))}`);
       }
-      if ((m.opacity ?? 1) < 0.999) mat.push(`opacity: ${fmt(m.opacity)}`);
-      lines.push(
+      if (num(m.opacity, 1) < 0.999) mat.push(`opacity: ${fmt(num(m.opacity, 1))}`);
+      lines.push(wrap(
         `app.spawn({ name: ${name}, geoName: ${JSON.stringify(geo.name)}, ` +
-        `position: ${arr(e.position)}, rotation: ${arr(e.rotation)}, scale: ${arr(scale)}, ` +
-        `material: { ${mat.join(', ')} } });`);
+        `position: ${arrN(e.position, [0, 0, 0])}, rotation: ${arrN(e.rotation, [0, 0, 0, 1])}, ` +
+        `scale: ${arrN(scale, [1, 1, 1])}${e.visible === false ? ', visible: false' : ''}, ` +
+        `material: { ${mat.join(', ')} } })`, e));
     }
     if (approximated) {
-      lines.push('', '// Note: entities without a known geoName were approximated as ' +
-        'unit Cubes sized from their bounds — swap geoName for the real geometry.');
+      lines.push('', '// Note: entities without a known geoName were approximated ' +
+        '(name-guessed or unit Cube, sized from their bounds) — swap geoName for the real geometry.');
     }
     if (!this._entities().length) lines.push('// (scene was empty)');
     return lines.join('\n') + '\n';

@@ -113,6 +113,11 @@ export function normalizeProcedural(spec, baseColor = [0.8, 0.8, 0.82]) {
     detail: num(o.detail, 3, 1, 5),
     seed: num(o.seed, 0, -1000, 1000),
     contrast: num(o.contrast, 1, 0.1, 4),
+    // Extra shader controls (uProcFlat/uProcWave/uProcHorizon): flat
+    // shading, animated water normals, ground-plane horizon haze.
+    flat: num(o.flat, 0, 0, 1),
+    wave: num(o.wave, 0, 0, 2),
+    horizon: num(o.horizon, 0, 0, 1),
     colorA,
     colorB,
     colors: [colorA, colorB],
@@ -436,8 +441,8 @@ export const MAT = {
   }),
   rock: (o = {}) => principled({
     color: [0.32, 0.33, 0.36], roughness: 0.85,
-    procedural: { type: 'voronoi', scale: 2.2, strength: 0.45, detail: 3,
-      colors: [[0.18, 0.19, 0.22], [0.45, 0.46, 0.5]] },
+    procedural: { type: 'voronoi', scale: 2.2, strength: 0.5, detail: 3, flat: 1,
+      colors: [[0.15, 0.16, 0.19], [0.47, 0.48, 0.52]] },
     ...presetOpts(o),
   }),
 
@@ -514,8 +519,11 @@ export const MAT = {
   }),
   copper: (arg) => principled({ color: [0.95, 0.45, 0.28], metallic: 1, roughness: 0.28, anisotropy: 0.25, ...presetOpts(arg) }),
   water: (arg) => principled({
-    color: [0.01, 0.13, 0.22], metallic: 0.1, roughness: 0.05, opacity: 0.82,
-    transmission: 0.5, ior: 1.33, clearcoat: 0.6, clearcoatRoughness: 0.04, ...presetOpts(arg),
+    color: [0.008, 0.11, 0.19], metallic: 0.05, roughness: 0.06, opacity: 0.86,
+    transmission: 0.45, ior: 1.33, clearcoat: 0.7, clearcoatRoughness: 0.05,
+    procedural: { type: 'noise', scale: 0.4, strength: 0.45, detail: 3, wave: 0.7, horizon: 0.55,
+      colors: [[0.003, 0.05, 0.11], [0.02, 0.19, 0.25]] },
+    ...presetOpts(arg),
   }),
   /** Foliage: subsurface backlight so leaves glow against the sun + sheen. */
   foliage: (arg) => principled({

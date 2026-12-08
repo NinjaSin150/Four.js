@@ -42,6 +42,15 @@ const segEnds = (pos, hh) => [
   [pos[0], pos[1] - hh, pos[2]],
   [pos[0], pos[1] + hh, pos[2]],
 ];
+// AABB half-extents into a caller scratch (broadphase/sleep scans run per
+// body per step; the aabb getter's fresh arrays were pure GC churn there).
+function extentsInto(b, out) {
+  if (b.shape === 'box') { out[0] = b.half[0]; out[1] = b.half[1]; out[2] = b.half[2]; }
+  else if (b.shape === 'capsule') { out[0] = b.radius; out[1] = b.halfHeight + b.radius; out[2] = b.radius; }
+  else { out[0] = b.radius; out[1] = b.radius; out[2] = b.radius; }
+  return out;
+}
+const _ext = [0, 0, 0];
 function closestOnSegment(p, a, b) {
   const ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
   const t = clamp(dot([p[0] - a[0], p[1] - a[1], p[2] - a[2]], ab) / (dot(ab, ab) || 1), 0, 1);
@@ -171,11 +180,11 @@ export class Body {
     if (this.vel[0] || this.vel[1] || this.vel[2]) this.wake();
   }
   get aabb() {
-    const r = this.shape === 'sphere'
-      ? [this.radius, this.radius, this.radius]
+    const r = this.shape === 'box'
+      ? this.half
       : this.shape === 'capsule'
         ? [this.radius, this.halfHeight + this.radius, this.radius]
-        : this.half;
+        : [this.radius, this.radius, this.radius];
     return [
       [this.pos[0] - r[0], this.pos[1] - r[1], this.pos[2] - r[2]],
       [this.pos[0] + r[0], this.pos[1] + r[1], this.pos[2] + r[2]],
@@ -183,9 +192,10 @@ export class Body {
   }
   applyImpulse(imp) {
     if (!this.dynamic || !imp) return;
-    this.vel[0] = clampMag(this.vel[0] + clampMag(finite(imp[0], 0)) * this.invMass);
-    this.vel[1] = clampMag(this.vel[1] + clampMag(finite(imp[1], 0)) * this.invMass);
-    this.vel[2] = clampMag(this.vel[2] + clampMag(finite(imp[2], 0)) * this.invMass);
+    const v = vec3(imp); // accepts [x,y,z] and {x,y,z}, sanitized + clamped
+    this.vel[0] = clampMag(this.vel[0] + v[0] * this.invMass);
+    this.vel[1] = clampMag(this.vel[1] + v[1] * this.invMass);
+    this.vel[2] = clampMag(this.vel[2] + v[2] * this.invMass);
     this.sleeping = false; // note: sleepTimer kept — resting-contact impulses
     // fire every step and must not stop a settled body from sleeping.
   }
@@ -193,7 +203,8 @@ export class Body {
   // Force applied over dt seconds (default: one 60 Hz tick).
   applyForce(force, dt = 1 / 60) {
     if (!force || !Number.isFinite(dt) || dt <= 0) return;
-    this.applyImpulse([finite(force[0], 0) * dt, finite(force[1], 0) * dt, finite(force[2], 0) * dt]);
+    const f = vec3(force);
+    this.applyImpulse([clampMag(f[0] * dt), clampMag(f[1] * dt), clampMag(f[2] * dt)]);
   }
   contains(p) {
     if (!p) return false;
@@ -240,6 +251,12 @@ export class Body {
     this.angularDamping = clamp(finite(this.angularDamping, 0.12), 0, 1);
     this.layer = layerBits(this.layer, 1);
     this.mask = layerBits(this.mask, ALL_LAYERS);
+    // A mutated shape would fall through _penetration as a capsule while
+    // aabb treated it as a box; a mutated sleep threshold would disable
+    // sleeping (NaN comparisons) instead of falling back to the world's.
+    if (this.shape !== 'box' && this.shape !== 'capsule' && this.shape !== 'sphere') this.shape = 'sphere';
+    this.sleepSpeed = Number.isFinite(this.sleepSpeed) && this.sleepSpeed >= 0 ? this.sleepSpeed : null;
+    this.sleepTime = Number.isFinite(this.sleepTime) && this.sleepTime >= 0 ? this.sleepTime : null;
     if (!this.dynamic) this.sleeping = false;
   }
 }
@@ -297,6 +314,9 @@ export class PhysicsWorld {
     if (dt <= 0) return;
     this.iterations = Math.round(clamp(finite(this.iterations, 4), 1, 12));
     this.cellSize = Math.min(1e6, Math.max(0.5, finite(this.cellSize, 5)));
+    this.sleepSpeed = Math.max(0, finite(this.sleepSpeed, 0.03));
+    this.sleepTime = Math.max(0, finite(this.sleepTime, 0.6));
+    this.sleepWakeSpeed = Math.max(0, finite(this.sleepWakeSpeed, 0.3));
     if (!Array.isArray(this.bodies)) this.bodies = [];
     if (!Array.isArray(this.events)) this.events = [];
     const g = vec3(this.gravity, [0, GRAV, 0]);
@@ -310,13 +330,17 @@ export class PhysicsWorld {
         // or above the body does not count as support. With non-downward
         // gravity there is no resting support to lose, so stay asleep.
         if (g[1] > -0.01) continue;
-        const [lo, hi] = b.aabb;
+        extentsInto(b, _ext);
+        const loX = b.pos[0] - _ext[0], hiX = b.pos[0] + _ext[0];
+        const loY = b.pos[1] - _ext[1];
+        const loZ = b.pos[2] - _ext[2], hiZ = b.pos[2] + _ext[2];
         const supported = this.bodies.some((o) => {
           if (o === b || o.isTrigger || !canCollide(b, o)) return false;
-          const [olo, ohi] = o.aabb;
-          return ohi[1] >= lo[1] - 0.1 && ohi[1] <= lo[1] + 0.05
-            && olo[0] <= hi[0] - 0.01 && ohi[0] >= lo[0] + 0.01
-            && olo[2] <= hi[2] - 0.01 && ohi[2] >= lo[2] + 0.01;
+          extentsInto(o, _ext);
+          const oTop = o.pos[1] + _ext[1];
+          return oTop >= loY - 0.1 && oTop <= loY + 0.05
+            && o.pos[0] - _ext[0] <= hiX - 0.01 && o.pos[0] + _ext[0] >= loX + 0.01
+            && o.pos[2] - _ext[2] <= hiZ - 0.01 && o.pos[2] + _ext[2] >= loZ + 0.01;
         });
         if (supported) continue;
         b.wake();
@@ -392,10 +416,10 @@ export class PhysicsWorld {
       this._pairs.push([p, q]);
     };
     for (const b of this.bodies) {
-      const [lo, hi] = b.aabb;
-      const x0 = Math.floor(lo[0] / cs), x1 = Math.floor(hi[0] / cs);
-      const y0 = Math.floor(lo[1] / cs), y1 = Math.floor(hi[1] / cs);
-      const z0 = Math.floor(lo[2] / cs), z1 = Math.floor(hi[2] / cs);
+      extentsInto(b, _ext);
+      const x0 = Math.floor((b.pos[0] - _ext[0]) / cs), x1 = Math.floor((b.pos[0] + _ext[0]) / cs);
+      const y0 = Math.floor((b.pos[1] - _ext[1]) / cs), y1 = Math.floor((b.pos[1] + _ext[1]) / cs);
+      const z0 = Math.floor((b.pos[2] - _ext[2]) / cs), z1 = Math.floor((b.pos[2] + _ext[2]) / cs);
       // A floor/wall AABB can span millions of cells; never iterate those.
       // Cell coords past ~2^31 are unsafe too: at huge magnitudes x++ stops
       // changing x, which would loop forever.
@@ -414,7 +438,9 @@ export class PhysicsWorld {
   }
   // Returns {n, pen} with n pointing a -> b, or null when separated.
   _penetration(a, b) {
-    const sa = a.shape, sb = b.shape;
+    // Invalid (mutated) shapes read as spheres everywhere, matching aabb.
+    const sa = a.shape === 'box' || a.shape === 'capsule' ? a.shape : 'sphere';
+    const sb = b.shape === 'box' || b.shape === 'capsule' ? b.shape : 'sphere';
     if (sa === 'sphere' && sb === 'sphere') {
       const d = [b.pos[0] - a.pos[0], b.pos[1] - a.pos[1], b.pos[2] - a.pos[2]];
       const dist = len3(d), r = a.radius + b.radius;
@@ -584,8 +610,8 @@ export class PhysicsWorld {
       if (nearestOnly) { if (!hits.length || t < hits[0].distance) hits[0] = hit; }
       else if (!byBody.has(body) || t < byBody.get(body).distance) byBody.set(body, hit);
     };
-    for (const b of this.bodies) {
-      if (!b.pos?.every(Number.isFinite) || !Number.isFinite(b.radius) || !b.half?.every(Number.isFinite)) continue;
+    for (const b of Array.isArray(this.bodies) ? this.bodies : []) {
+      if (!b || !b.pos?.every(Number.isFinite) || !Number.isFinite(b.radius) || !b.half?.every(Number.isFinite)) continue;
       if (((b.layer ?? 1) & mask) === 0) continue;
       if (opts?.includeTriggers === false && b.isTrigger) continue;
       if (typeof opts?.filter === 'function' && !safeFilter(opts.filter, b)) continue;
@@ -838,7 +864,9 @@ export class CharacterController {
     const blend = 1 - Math.exp(-k * h);
     this.velocity[0] += (desired[0] - this.velocity[0]) * blend;
     this.velocity[2] += (desired[2] - this.velocity[2]) * blend;
-    this.velocity[1] = Math.max(this.velocity[1] + this.gravity * h, -50);
+    // Terminal velocity both ways: upward gravity otherwise accelerates
+    // without bound (the downward cap alone assumed gravity points down).
+    this.velocity[1] = clamp(this.velocity[1] + this.gravity * h, -50, Math.max(50, this.jumpSpeed));
     this.position[0] += this.velocity[0] * h;
     this.position[1] += this.velocity[1] * h;
     this.position[2] += this.velocity[2] * h;

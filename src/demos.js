@@ -9,7 +9,7 @@
 // read from the default camera. Nothing is lit flat from behind the camera.
 
 import { material, MAT } from './materials.js';
-import { GENERATORS, icosphere, uvSphere, cube, plane, cylinder, cone, torus, torusKnot, capsule } from './geometry.js';
+import { GENERATORS, icosphere, uvSphere, cube, roundedBox, plane, cylinder, cone, torus, torusKnot, capsule, lathe } from './geometry.js';
 
 export const DEMOS = ['island', 'arena', 'neon', 'asteroids', 'atelier', 'fight'];
 
@@ -92,101 +92,211 @@ function principled(mat, extra) {
 function island(engine) {
   const s = engine.scene;
   const rand = rng(1234);
-  // Golden hour: warm key raking in from back-left (long shadows toward
-  // camera, sun disc in frame), cool sky fill so shadow sides stay blue,
-  // peach horizon that the fog and sea both agree with.
-  s.sky = { top: [0.0, 0.025, 0.2], bottom: [0.65, 0.25, 0.08], sun: [1, 0.72, 0.45], sunIntensity: 3.2, stars: 0 };
-  s.fog = { density: 0.0035, color: [0.36, 0.23, 0.2] };
-  s.background = [0.3, 0.36, 0.5];
-  engine.addLight('sun', { color: [1, 0.78, 0.52], intensity: 3.1, direction: [-0.58, 0.55, -0.38] });
-  engine.addLight('hemisphere', { color: [0.45, 0.62, 1], intensity: 0.55 });
-  engine.addLight('point', { color: [1, 0.62, 0.25], intensity: 3.5, range: 8, position: [-4.2, 1.6, 3.6] }); // hut lantern
-  const sand = principled(MAT.sand({ color: [0.76, 0.58, 0.36] }),
-    { sheen: 0.35, procedural: { type: 'noise', scale: 5, strength: 0.45, detail: 3, colors: [[0.6, 0.43, 0.25], [0.86, 0.7, 0.46]] } });
-  const grass = principled(MAT.foliage({ color: [0.05, 0.28, 0.11], roughness: 0.95 }), { sheen: 0.5, subsurface: 0.25, procedural: { type: 'noise', scale: 2.2, strength: 0.32, detail: 3, colors: [[0.025, 0.16, 0.06], [0.06, 0.32, 0.11]] } });
-  const rock = principled(MAT.rock({ color: [0.3, 0.31, 0.36], roughness: 0.8 }), { clearcoat: 0.15 });
-  const trunk = material(MAT.wood({ color: [0.34, 0.2, 0.1] }));
-  const leaf = principled(MAT.foliage({ color: [0.035, 0.26, 0.11] }), { sheen: 0.6, subsurface: 0.35, procedural: { type: 'noise', scale: 3, strength: 0.3, detail: 3, colors: [[0.025, 0.18, 0.07], [0.07, 0.38, 0.15]] } });
-  const leaf2 = principled(MAT.foliage({ color: [0.06, 0.36, 0.14] }), { sheen: 0.6, subsurface: 0.35 });
-  const water = principled(MAT.water({ color: [0.002, 0.06, 0.13], roughness: 0.1, metallic: 0, opacity: 0.94 }),
-    { clearcoat: 1, clearcoatRoughness: 0.08, transmission: 0.1, ior: 1.33, specular: 0.3, procedural: { type: 'noise', scale: 0.35, strength: 0.4, detail: 3, colors: [[0.001, 0.04, 0.09], [0.01, 0.13, 0.2]] } });
-  const cloudMat = material({ color: [0.98, 0.85, 0.75], roughness: 1, emissive: [0.5, 0.28, 0.2], emissiveIntensity: 0.3 });
-  // Round island, not a sand square: beach disc, grass heart, foam collar.
-  spawn(engine, cylinder(16, 0.55, 64), sand, [0, -0.27, 0]);
-  spawn(engine, cylinder(11.6, 0.16, 56), grass, [0, 0.02, 0]);
-  const sea = spawn(engine, plane(130, 130, 1), water, [0, -0.35, 0]);
-  const foamMat = material({ color: [0.9, 0.92, 0.94], roughness: 0.35, opacity: 0.55, emissive: [0.4, 0.3, 0.24], emissiveIntensity: 0.25 });
-  const foam = spawn(engine, torus(15.9, 0.34, 72, 8), foamMat, [0, -0.3, 0], { scale: [1, 0.32, 1] });
-  spawn(engine, torus(17.6, 0.2, 72, 8), foamMat, [0, -0.33, 0], { scale: [1, 0.28, 1] }); // second breaker line
-  // distant fogged peaks on the horizon
-  for (let i = 0; i < 6; i++) {
-    const a = (i / 6) * Math.PI * 2 + 0.4;
-    const h = 5 + rand() * 5;
-    spawn(engine, cone(7 + rand() * 5, h, 9), material({ color: [0.13, 0.18, 0.36], roughness: 0.95 }),
-      [Math.cos(a) * 48, h / 2 - 0.6, Math.sin(a) * 48]);
+  // Vivid golden hour: deep indigo zenith falling to a hot orange horizon,
+  // warm key raking from back-left (long shadows toward camera), cool sky
+  // fill so shadow sides stay blue. Fog agrees with the horizon color.
+  s.sky = { top: [0.004, 0.018, 0.15], bottom: [0.95, 0.3, 0.09], sun: [1, 0.62, 0.32], sunIntensity: 4.6, stars: 0 };
+  s.fog = { density: 0.0021, color: [0.36, 0.2, 0.19] };
+  s.background = [0.3, 0.3, 0.48];
+  engine.addLight('sun', { color: [1, 0.74, 0.47], intensity: 3.4, direction: [-0.55, 0.72, -0.36] });
+  engine.addLight('hemisphere', { color: [0.42, 0.6, 1], intensity: 0.68 });
+  engine.addLight('point', { color: [1, 0.6, 0.24], intensity: 4, range: 9, position: [-4.4, 3.1, 4.2] }); // hut lantern
+
+  const sand = principled(MAT.sand({ color: [0.8, 0.6, 0.37] }),
+    { sheen: 0.35, procedural: { type: 'noise', scale: 5, strength: 0.45, detail: 3, colors: [[0.62, 0.45, 0.27], [0.9, 0.73, 0.49]] } });
+  const grass = principled(MAT.foliage({ color: [0.035, 0.22, 0.08], roughness: 0.95 }), { sheen: 0.45, subsurface: 0.2, procedural: { type: 'noise', scale: 3.2, strength: 0.5, detail: 4, colors: [[0.015, 0.11, 0.04], [0.06, 0.3, 0.1]] } });
+  const rock = principled(MAT.rock({ color: [0.32, 0.33, 0.38], roughness: 0.85, flat: true }), { clearcoat: 0.12 });
+  const cliff = principled(MAT.rock({ color: [0.38, 0.3, 0.26], roughness: 0.95, flat: true }),
+    { procedural: { type: 'voronoi', scale: 1.1, strength: 0.55, detail: 3, flat: 1, colors: [[0.24, 0.18, 0.15], [0.5, 0.4, 0.33]] } });
+  const trunk = material(MAT.wood({ color: [0.32, 0.19, 0.1] }));
+  // Faceted canopies: flat shading + low-detail icospheres read as carved
+  // low-poly foliage, not smooth green balloons.
+  const leaf = principled(MAT.foliage({ color: [0.03, 0.24, 0.085], flat: true }), { sheen: 0.5, subsurface: 0.3, procedural: { type: 'noise', scale: 3.4, strength: 0.42, detail: 3, flat: 1, colors: [[0.015, 0.14, 0.045], [0.06, 0.34, 0.12]] } });
+  const leaf2 = principled(MAT.foliage({ color: [0.05, 0.32, 0.11], flat: true }), { sheen: 0.5, subsurface: 0.3, procedural: { type: 'noise', scale: 3, strength: 0.36, detail: 3, flat: 1, colors: [[0.03, 0.2, 0.07], [0.09, 0.42, 0.15]] } });
+  const pine = principled(MAT.foliage({ color: [0.015, 0.16, 0.09], flat: true }), { sheen: 0.4, subsurface: 0.2, procedural: { type: 'noise', scale: 4, strength: 0.4, detail: 3, flat: 1, colors: [[0.01, 0.1, 0.05], [0.03, 0.24, 0.12]] } });
+  const water = principled(MAT.water({ color: [0.004, 0.09, 0.16], roughness: 0.13, metallic: 0, opacity: 0.96 }),
+    { clearcoat: 0.4, clearcoatRoughness: 0.07, transmission: 0.05, ior: 1.33, specular: 0.35, procedural: { type: 'noise', scale: 0.45, strength: 0.65, detail: 3, wave: 0.85, horizon: 0.2, colors: [[0.001, 0.035, 0.09], [0.01, 0.16, 0.24]] } });
+  const cloudMat = material({ color: [0.99, 0.82, 0.72], roughness: 1, flat: true, emissive: [0.55, 0.26, 0.18], emissiveIntensity: 0.38 });
+
+  // Shared unit geometries scaled per-entity: one instanced draw per
+  // geo+material pair instead of a fresh mesh per prop.
+  const canopyGeo = icosphere(1, 1);
+  const rockGeo = icosphere(1, 1);
+  const tuftGeo = cone(0.11, 0.42, 5);
+  const flowerGeo = icosphere(0.07, 0);
+  const pineGeo = cone(1, 1, 8);
+
+  // Terrain: a real domed island — grass hill falling to a sand beach and
+  // a faceted cliff skirt — not flat discs stacked on the sea.
+  const heightAt = (x, z) => {
+    const r = Math.hypot(x, z);
+    return Math.max(0.04, 1.72 - (r / 13) ** 2 * 1.68);
+  };
+  spawn(engine, lathe([[16.9, -1.0], [16.3, -0.4], [15.3, 0.02], [14.2, 0.22]], 64), cliff, [0, 0, 0]);
+  spawn(engine, lathe([[15.6, -0.25], [14.6, 0.1], [13.4, 0.3], [12.4, 0.42]], 64), sand, [0, 0, 0]);
+  spawn(engine, lathe([[13.2, 0.02], [11.5, 0.45], [9, 0.95], [6, 1.36], [3, 1.63], [0.01, 1.72]], 72), grass, [0, 0, 0]);
+  const sea = spawn(engine, plane(240, 240, 1), water, [0, -0.38, 0]);
+  const foamMat = material({ color: [0.92, 0.94, 0.96], roughness: 0.35, opacity: 0.6, emissive: [0.45, 0.3, 0.22], emissiveIntensity: 0.3 });
+  const foam = spawn(engine, torus(16.1, 0.36, 72, 8), foamMat, [0, -0.32, 0], { scale: [1, 0.3, 1] });
+  spawn(engine, torus(17.9, 0.2, 72, 8), foamMat, [0, -0.35, 0], { scale: [1, 0.26, 1] }); // second breaker line
+
+  // Snow-capped faceted peaks across the background arc (camera looks
+  // toward -x/-z), layered so the horizon has depth, not pyramids on water.
+  const peakMat = principled(material({ color: [0.16, 0.2, 0.36], roughness: 0.95, flat: true }),
+    { procedural: { type: 'noise', scale: 0.3, strength: 0.4, flat: 1, colors: [[0.1, 0.13, 0.28], [0.24, 0.29, 0.48]] } });
+  const snowMat = material({ color: [0.95, 0.93, 0.97], roughness: 0.6, flat: true, emissive: [0.5, 0.32, 0.26], emissiveIntensity: 0.22 });
+  for (let i = 0; i < 7; i++) {
+    const a = -2.95 + i * 0.34 + rand() * 0.1;
+    const dist = 46 + (i % 3) * 9 + rand() * 5;
+    const h = 7 + rand() * 6.5;
+    const r = 8 + rand() * 5;
+    const px = Math.cos(a) * dist, pz = Math.sin(a) * dist;
+    spawn(engine, cone(r, h, 6), peakMat, [px, h / 2 - 0.8, pz], { rotation: yawQuat(rand() * 3) });
+    spawn(engine, cone(r * 0.34, h * 0.34, 6), snowMat, [px, h - h * 0.17 - 0.8, pz], { rotation: yawQuat(rand() * 3) });
   }
   const clouds = [];
   for (let i = 0; i < 7; i++) {
-    const a = rand() * Math.PI * 2, r = 20 + rand() * 20;
-    const c = spawn(engine, icosphere(1.6 + rand() * 1.6, 2), cloudMat,
-      [Math.cos(a) * r, 12 + rand() * 5, Math.sin(a) * r], { scale: [1.9, 0.5, 1] });
-    const puff = spawn(engine, icosphere(1.1 + rand(), 2), cloudMat,
-      [c.position[0] + 1.6, c.position[1] + 0.35, c.position[2] + 0.4], { scale: [1.5, 0.55, 1] });
+    const a = rand() * Math.PI * 2, r = 22 + rand() * 22;
+    const cx = Math.cos(a) * r, cy = 13 + rand() * 5, cz = Math.sin(a) * r;
     const speed = 0.12 + rand() * 0.2;
-    clouds.push({ e: c, x: c.position[0], speed }, { e: puff, x: puff.position[0], speed });
+    for (let p = 0; p < 3; p++) {
+      const puff = spawn(engine, canopyGeo, cloudMat,
+        [cx + (p - 1) * 1.9, cy + (p === 1 ? 0.45 : 0), cz + (p - 1) * 0.5],
+        { scale: [2.6 - Math.abs(p - 1) * 0.7, 0.75, 1.5], rotation: yawQuat(rand() * 3) });
+      clouds.push({ e: puff, x: puff.position[0], speed });
+    }
   }
-  for (let i = 0; i < 7; i++) {
-    const a = (i / 7) * Math.PI * 2;
-    const r = 6 + (i % 3) * 3.5;
+
+  // Broadleaf trees: tapered trunk, two branch stubs, 3-4 faceted canopy
+  // clusters in two greens — silhouette first, detail second.
+  const treeSpots = [[-1.5, -4.5, 1.15], [3.8, -3.2, 1.0], [6.4, 1.8, 0.9], [-7.6, -1.2, 1.05],
+    [0.4, 6.4, 0.62], [-3.4, 7.4, 0.66], [8.6, -4.6, 0.95], [-9.2, 4.6, 0.8], [5.6, 8.6, 0.52]];
+  for (const [x, z, k] of treeSpots) {
+    const gy = heightAt(x, z);
+    const h = 2.5 * k;
+    spawn(engine, cylinder(0.15 * k, h, 8), trunk, [x, gy + h / 2 - 0.1, z], { rotation: [0.05, 0, 0.07, 0.995] });
+    spawn(engine, cylinder(0.07 * k, 1.1 * k, 6), trunk, [x + 0.42 * k, gy + h - 0.25, z + 0.15], { rotation: [0, 0, -0.7, 0.88] });
+    spawn(engine, cylinder(0.06 * k, 0.95 * k, 6), trunk, [x - 0.38 * k, gy + h - 0.1, z - 0.2], { rotation: [0.35, 0, 0.65, 0.9] });
+    const blobs = [[0, 0.55, 0, 1.35], [0.85, 0.95, 0.3, 0.95], [-0.8, 1.05, -0.35, 0.85], [0.15, 1.45, -0.1, 0.8]];
+    blobs.forEach(([dx, dy, dz, r], bi) => {
+      spawn(engine, canopyGeo, (bi + Math.round(x)) % 2 ? leaf : leaf2,
+        [x + dx * k, gy + h + dy * k, z + dz * k],
+        { scale: [r * k * 1.15, r * k * 0.88, r * k * 1.15], rotation: yawQuat(rand() * 3) });
+    });
+  }
+  // Pines on the back slope: three stacked faceted tiers.
+  for (const [x, z, k] of [[-5.8, -6.4, 1.1], [-2.2, -8.2, 1.25], [2.6, -7.6, 1.0], [6.8, -6.2, 0.9], [-8.8, -4.2, 0.95]]) {
+    const gy = heightAt(x, z);
+    spawn(engine, cylinder(0.13 * k, 1.1 * k, 7), trunk, [x, gy + 0.45 * k, z]);
+    for (let tier = 0; tier < 3; tier++) {
+      const r = (1.25 - tier * 0.34) * k, th = 1.5 * k;
+      spawn(engine, pineGeo, pine, [x, gy + 0.8 * k + tier * 0.85 * k + th / 2, z],
+        { scale: [r, th, r], rotation: yawQuat(tier * 0.5) });
+    }
+  }
+  // Grass tufts + wildflowers: instanced scatter so the hill reads alive
+  // up close without costing draw calls.
+  for (let i = 0; i < 260; i++) {
+    const a = rand() * Math.PI * 2, r = 1.5 + Math.sqrt(rand()) * 11;
     const x = Math.cos(a) * r, z = Math.sin(a) * r;
-    const h = 2.4 + (i % 3) * 0.7;
-    spawn(engine, cylinder(0.16, h, 10), trunk, [x, h / 2, z], { rotation: [0.06, 0, 0.1, 0.99] });
-    spawn(engine, icosphere(1.15, 2), i % 2 ? leaf : leaf2, [x + 0.25, h + 0.45, z], { scale: [1.18, 0.88, 1.18] });
-    spawn(engine, icosphere(0.7, 2), leaf2, [x - 0.55, h + 0.85, z + 0.4], { scale: [1.05, 0.8, 1.05] });
-    spawn(engine, icosphere(0.55, 1), rock, [x + 1.6, 0.35, z + 0.9], { scale: [1, 0.7, 1] });
+    spawn(engine, tuftGeo, i % 2 ? leaf : leaf2, [x, heightAt(x, z) + 0.14, z],
+      { scale: [1, 0.8 + rand() * 0.9, 1], rotation: [rand() * 0.24 - 0.12, 0, rand() * 0.24 - 0.12, 1] });
   }
-  for (let i = 0; i < 12; i++) {
-    const a = rand() * Math.PI * 2, r = 4 + rand() * 14;
-    spawn(engine, icosphere(0.28 + rand() * 0.45, 1), rock, [Math.cos(a) * r, 0.25, Math.sin(a) * r], { scale: [1, 0.65, 1] });
+  const flowerMats = [0xffd166, 0xff7fab, 0xf5f0e6].map((c) => material({
+    color: [((c >> 16) & 255) / 255, ((c >> 8) & 255) / 255, (c & 255) / 255],
+    roughness: 0.6, emissive: [0.4, 0.25, 0.12], emissiveIntensity: 0.35,
+  }));
+  for (let i = 0; i < 90; i++) {
+    const a = rand() * Math.PI * 2, r = 2 + Math.sqrt(rand()) * 9.5;
+    const x = Math.cos(a) * r, z = Math.sin(a) * r;
+    spawn(engine, flowerGeo, flowerMats[i % 3], [x, heightAt(x, z) + 0.16, z]);
   }
-  // hut with lantern, crates and a plank dock — a place, not just props
-  const hut = material({ color: [0.86, 0.72, 0.5], roughness: 0.85 });
-  spawn(engine, cube(2.4, 1.6, 2), hut, [-5, 0.8, 3]);
-  spawn(engine, GENERATORS.Cone(), material({ color: [0.55, 0.2, 0.12], roughness: 0.9 }), [-5, 2.1, 3], { scale: [2.4, 1.1, 2.2] });
-  spawn(engine, cube(0.55, 0.75, 0.06), MAT.wood({ color: [0.3, 0.17, 0.08] }), [-5, 0.55, 4.03]);
-  spawn(engine, cube(0.16, 0.22, 0.16), MAT.neon([1, 0.62, 0.25]), [-4.2, 1.25, 4.05]);
-  spawn(engine, cube(0.62, 0.62, 0.62), MAT.wood(), [-3.4, 0.31, 3.9], { rotation: yawQuat(0.4) });
-  spawn(engine, cube(0.48, 0.48, 0.48), MAT.wood({ color: [0.5, 0.33, 0.17] }), [-3.35, 0.86, 3.85], { rotation: yawQuat(-0.25) });
-  for (let i = 0; i < 6; i++) {
-    spawn(engine, cube(1.5, 0.09, 0.62), MAT.wood(), [7.5 + i * 0.66, 0.22, 6.5], { rotation: yawQuat(0.7) });
+  for (let i = 0; i < 16; i++) {
+    const a = rand() * Math.PI * 2, r = 5 + rand() * 10.5;
+    const x = Math.cos(a) * r, z = Math.sin(a) * r;
+    const sc = 0.3 + rand() * 0.55;
+    spawn(engine, rockGeo, rock, [x, Math.max(heightAt(x, z), -0.1) + sc * 0.3, z],
+      { scale: [sc * 1.2, sc * 0.75, sc], rotation: yawQuat(rand() * 3) });
   }
-  for (const [dx, dz] of [[7.2, 5.9], [10.4, 8.4]]) {
-    spawn(engine, cylinder(0.09, 1.1, 8), trunk, [dx, 0.1, dz]);
+
+  // Hut on the slope: stone base, warm windows, chimney, porch, fence.
+  const hutX = -5, hutZ = 3, hutY = heightAt(hutX, hutZ);
+  const hut = material({ color: [0.88, 0.73, 0.52], roughness: 0.85 });
+  const roofMat = material({ color: [0.58, 0.22, 0.13], roughness: 0.9, flat: true });
+  const glowMat = MAT.neon({ emissive: [1, 0.66, 0.3], emissiveIntensity: 1.7 });
+  spawn(engine, cylinder(1.95, 0.5, 10), rock, [hutX, hutY + 0.1, hutZ]);
+  spawn(engine, roundedBox(2.4, 1.6, 2, 0.08, 3), hut, [hutX, hutY + 1.05, hutZ]);
+  spawn(engine, cone(2.05, 1.25, 4), roofMat, [hutX, hutY + 2.45, hutZ], { rotation: yawQuat(Math.PI / 4), scale: [1.12, 1, 0.98] });
+  spawn(engine, cube(0.34, 0.85, 0.34), rock, [hutX + 0.72, hutY + 2.75, hutZ - 0.4]);
+  spawn(engine, cube(0.55, 0.85, 0.07), MAT.wood({ color: [0.3, 0.17, 0.08] }), [hutX - 0.45, hutY + 0.72, hutZ + 1.02]);
+  spawn(engine, cube(0.42, 0.42, 0.06), glowMat, [hutX + 0.55, hutY + 1.2, hutZ + 1.02]);
+  spawn(engine, cube(0.06, 0.42, 0.42), glowMat, [hutX + 1.22, hutY + 1.2, hutZ]);
+  spawn(engine, cube(0.16, 0.22, 0.16), glowMat, [hutX + 0.35, hutY + 1.55, hutZ + 1.25]); // porch lantern
+  spawn(engine, cube(1.9, 0.09, 0.85), MAT.wood(), [hutX, hutY + 0.32, hutZ + 1.35]); // porch deck
+  for (const px of [-0.85, 0.85]) spawn(engine, cylinder(0.06, 1.15, 7), trunk, [hutX + px, hutY + 0.9, hutZ + 1.68]);
+  spawn(engine, cube(2.0, 0.07, 0.95), roofMat, [hutX, hutY + 1.52, hutZ + 1.42], { rotation: [0.16, 0, 0, 0.987] });
+  spawn(engine, cube(0.62, 0.62, 0.62), MAT.wood(), [hutX + 1.75, hutY + 0.31, hutZ + 0.9], { rotation: yawQuat(0.4) });
+  spawn(engine, cube(0.48, 0.48, 0.48), MAT.wood({ color: [0.5, 0.33, 0.17] }), [hutX + 1.8, hutY + 0.86, hutZ + 0.85], { rotation: yawQuat(-0.25) });
+  spawn(engine, cylinder(0.3, 0.72, 12), MAT.wood({ color: [0.42, 0.27, 0.14] }), [hutX - 1.7, hutY + 0.36, hutZ + 0.7]); // barrel
+  for (let i = 0; i < 5; i++) { // split-rail fence curving away from the hut
+    const fx = hutX - 2.2 - i * 1.05, fz = hutZ + 1.9 + Math.sin(i * 0.9) * 0.35;
+    const fy = heightAt(fx, fz);
+    spawn(engine, cube(0.11, 0.85, 0.11), trunk, [fx, fy + 0.42, fz]);
+    if (i < 4) spawn(engine, cube(1.1, 0.09, 0.07), trunk, [fx - 0.52, fy + 0.62, fz + 0.12], { rotation: yawQuat(0.22) });
   }
-  // stepping-stone path, hut door to dock — leads the eye across the frame
-  for (let i = 0; i < 7; i++) {
-    const u = i / 6;
-    spawn(engine, cylinder(0.42 - u * 0.1, 0.09, 9), rock,
-      [-3.6 + u * 10.4, 0.12, 4.6 + u * 1.7 + Math.sin(u * 5.2) * 0.35], { rotation: yawQuat(u * 2.4) });
+
+  // Dock: planks marching from the beach into the water on paired posts,
+  // aligned to one heading so it reads as built, not scattered.
+  const dockDir = [0.72, 0.69];
+  const dockYaw = Math.atan2(dockDir[0], dockDir[1]);
+  for (let i = 0; i < 8; i++) {
+    const px = 7.1 + dockDir[0] * i * 0.92, pz = 6.1 + dockDir[1] * i * 0.92;
+    spawn(engine, cube(1.7, 0.09, 0.78), MAT.wood({ color: [0.48, 0.33, 0.19] }), [px, 0.34, pz], { rotation: yawQuat(dockYaw) });
+    if (i % 2 === 0) {
+      for (const side of [-0.72, 0.72]) {
+        spawn(engine, cylinder(0.085, 1.25, 8), trunk,
+          [px + Math.cos(dockYaw) * side, -0.1, pz - Math.sin(dockYaw) * side]);
+      }
+    }
+  }
+  // stepping-stone path, hut porch to dock head, following the slope
+  for (let i = 0; i < 9; i++) {
+    const u = i / 8;
+    const px = -4.2 + u * 12.2, pz = 5.1 + u * 2.1 + Math.sin(u * 5.2) * 0.4;
+    spawn(engine, cylinder(0.44 - u * 0.1, 0.1, 9), rock, [px, heightAt(px, pz) + 0.05, pz], { rotation: yawQuat(u * 2.4) });
   }
   // distant sailboat silhouette against the sunset — scale + story
   const boat = [];
   const hull = spawn(engine, cube(2.6, 0.5, 0.7), MAT.wood({ color: [0.16, 0.09, 0.05] }), [-21, -0.12, -15], { rotation: yawQuat(0.5) });
   const mast = spawn(engine, cylinder(0.045, 3.4, 6), trunk, [-21, 1.55, -15]);
-  const sail = spawn(engine, cone(1.05, 2.9, 4), material({ color: [0.96, 0.9, 0.8], roughness: 0.9, emissive: [0.5, 0.32, 0.2], emissiveIntensity: 0.35 }),
+  const sail = spawn(engine, cone(1.05, 2.9, 4), material({ color: [0.97, 0.9, 0.8], roughness: 0.9, emissive: [0.55, 0.33, 0.2], emissiveIntensity: 0.4 }),
     [-20.55, 1.6, -14.75], { rotation: yawQuat(0.5), scale: [1, 1, 0.16] });
   boat.push(hull, mast, sail);
   const boatBase = boat.map((e) => [...e.position]);
+  // drifting pollen motes catching the last light
+  const moteMat = material({ color: [1, 0.85, 0.55], roughness: 1, emissive: [1, 0.7, 0.35], emissiveIntensity: 0.9 });
+  const motes = [];
+  for (let i = 0; i < 36; i++) {
+    const a = rand() * Math.PI * 2, r = 2 + rand() * 10;
+    const x = Math.cos(a) * r, z = Math.sin(a) * r;
+    const e = spawn(engine, flowerGeo, moteMat, [x, heightAt(x, z) + 0.7 + rand() * 1.6, z], { scale: [0.55, 0.55, 0.55] });
+    motes.push({ e, base: [...e.position], phase: rand() * 6.28 });
+  }
   onDemoFrame(engine, (dt, t) => {
-    sea.position = [0, -0.35 + Math.sin(t * 0.55) * 0.045, 0];
+    sea.position = [0, -0.38 + Math.sin(t * 0.55) * 0.045, 0];
     const breathe = 1 + Math.sin(t * 0.55) * 0.012; // foam collar inhales with the swell
-    foam.scale = [breathe, 0.32, breathe];
+    foam.scale = [breathe, 0.3, breathe];
     boat.forEach((e, i) => {
       e.position = [boatBase[i][0] + Math.sin(t * 0.07) * 1.6, boatBase[i][1] + Math.sin(t * 0.8 + i) * 0.07, boatBase[i][2]];
     });
     for (const c of clouds) {
-      const x = ((c.x + t * c.speed + 45) % 90) - 45;
+      const x = ((c.x + t * c.speed + 48) % 96) - 48;
       c.e.position = [x, c.e.position[1], c.e.position[2]];
+    }
+    for (const m of motes) {
+      m.e.position = [m.base[0] + Math.sin(t * 0.4 + m.phase) * 0.5,
+        m.base[1] + Math.sin(t * 0.7 + m.phase * 2) * 0.22,
+        m.base[2] + Math.cos(t * 0.33 + m.phase) * 0.5];
     }
   });
   engine.setCamera({ target: [0, 1.0, 0], dist: 18.5, yaw: 0.8, pitch: 0.23, fov: 50 });
@@ -198,22 +308,22 @@ function arena(engine) {
   // Deep indigo void with a violet horizon glow — the neon reads as light
   // sources in a place, not stickers on black. Cool moon-key from upper
   // left; cyan/magenta points do the color work.
-  s.sky = { top: [0.004, 0.006, 0.02], bottom: [0.05, 0.016, 0.09], sun: [0.4, 0.75, 1], sunIntensity: 0.5, stars: 0.22 };
-  s.fog = { density: 0.006, color: [0.03, 0.012, 0.06] };
+  s.sky = { top: [0.01, 0.02, 0.09], bottom: [0.28, 0.05, 0.34], sun: [0.4, 0.75, 1], sunIntensity: 0.9, stars: 0.55 };
+  s.fog = { density: 0.0045, color: [0.1, 0.03, 0.16] };
   s.background = [0.004, 0.003, 0.012];
   engine.addLight('sun', { color: [0.6, 0.82, 1], intensity: 1.5, direction: [-0.45, 0.85, -0.25] });
   engine.addLight('ambient', { color: [0.25, 0.35, 0.9], intensity: 0.4 });
   const floor = principled(MAT.obsidian({ color: [0.028, 0.034, 0.05], roughness: 0.18 }),
     { clearcoat: 0.8, clearcoatRoughness: 0.12, procedural: { type: 'checker', scale: 24, strength: 0.22, colors: [[0.022, 0.026, 0.04], [0.04, 0.046, 0.066]] } });
   const steel = principled(MAT.armor(), { anisotropy: 0.5 });
-  const cyan = MAT.neon({ emissive: [0.1, 0.95, 1], emissiveIntensity: 2.3 });
-  const magenta = MAT.neon({ emissive: [1, 0.15, 0.75], emissiveIntensity: 2.3 });
+  const cyan = MAT.neon({ emissive: [0.1, 0.95, 1], emissiveIntensity: 1.65 });
+  const magenta = MAT.neon({ emissive: [1, 0.15, 0.75], emissiveIntensity: 1.65 });
   const gold = principled(MAT.gold(), { anisotropy: 0.65 });
   spawn(engine, plane(38, 38, 4), floor, [0, 0, 0]);
   spawn(engine, plane(17, 17, 1), MAT.obsidian({ roughness: 0.06 }), [0, 0.01, 0]); // glossy inlay
   for (let i = -3; i <= 3; i++) {
-    spawn(engine, cube(0.12, 0.03, 15), i % 2 ? cyan : magenta, [i * 2.1, 0.03, 0]);
-    spawn(engine, cube(15, 0.03, 0.12), i % 2 ? magenta : cyan, [0, 0.03, i * 2.1]);
+    spawn(engine, cube(0.065, 0.02, 15), i % 2 ? cyan : magenta, [i * 2.1, 0.025, 0]);
+    spawn(engine, cube(15, 0.02, 0.065), i % 2 ? magenta : cyan, [0, 0.025, i * 2.1]);
   }
   spawn(engine, torus(5.4, 0.05, 72, 8), gold, [0, 0.04, 0]);
   for (let i = 0; i < 8; i++) {
@@ -232,10 +342,41 @@ function arena(engine) {
   spawn(engine, cylinder(2.1, 0.5, 8), steel, [0, 0.25, 0]);
   spawn(engine, torus(1.7, 0.045, 64, 8), gold, [0, 0.52, 0]);
   const halo = spawn(engine, torus(1.9, 0.08, 56, 12), cyan, [0, 2.5, 0], { rotation: tiltX(Math.PI / 2.25) });
-  const knot = spawn(engine, torusKnot(0.8, 0.21, 160, 12), material({ color: [0.9, 0.5, 0.15], metallic: 1, roughness: 0.25, emissive: [1, 0.15, 0.75], emissiveIntensity: 0.35 }), [0, 4.5, 0]);
+  const knot = spawn(engine, torusKnot(1.15, 0.3, 160, 12), material({ color: [0.9, 0.5, 0.15], metallic: 1, roughness: 0.22, emissive: [1, 0.15, 0.75], emissiveIntensity: 0.55 }), [0, 4.5, 0]);
+  // Marathon recovery visual leap: energy beam through the knot, holo
+  // panels between pillars, backdrop monoliths, floating shards — the
+  // arena reads as a powered place, not an empty platform in a void.
+  const beamMat = material({ color: [0.1, 0.7, 1], emissive: [0.1, 0.8, 1], emissiveIntensity: 1.2, opacity: 0.07, roughness: 0.1 });
+  spawn(engine, cylinder(0.55, 11, 20), beamMat, [0, 5.5, 0]);
+  spawn(engine, cylinder(1.5, 0.5, 24), beamMat, [0, 0.55, 0]);
+  const panelCyan = material({ color: [0.02, 0.2, 0.3], emissive: [0.1, 0.85, 1], emissiveIntensity: 0.85, opacity: 0.16, roughness: 0.15 });
+  const panelMagenta = material({ color: [0.3, 0.02, 0.2], emissive: [1, 0.15, 0.75], emissiveIntensity: 0.7, opacity: 0.16, roughness: 0.15 });
+  for (let i = 0; i < 8; i++) {
+    const a = ((i + 0.5) / 8) * Math.PI * 2;
+    if (Math.cos(a) > 0.1 && Math.sin(a) > 0.1) continue; // never block the default camera
+    spawn(engine, cube(3.8, 2.0, 0.08), i % 2 ? panelCyan : panelMagenta,
+      [Math.cos(a) * 15.8, 4.4, Math.sin(a) * 15.8], { rotation: yawQuat(-a + Math.PI / 2) });
+    spawn(engine, cube(3.8, 0.09, 0.1), i % 2 ? magenta : cyan,
+      [Math.cos(a) * 15.8, 5.45, Math.sin(a) * 15.8], { rotation: yawQuat(-a + Math.PI / 2) });
+  }
+  for (let i = 0; i < 12; i++) {
+    const a = (i / 12) * Math.PI * 2 + 0.26;
+    const h = 9 + (i % 4) * 3.2;
+    spawn(engine, cube(2.2, h, 2.2), MAT.carbon({ color: [0.03, 0.025, 0.07], roughness: 0.5 }),
+      [Math.cos(a) * 27, h / 2 - 0.4, Math.sin(a) * 27], { rotation: yawQuat(-a + 0.3) });
+    spawn(engine, cube(0.12, h * 0.7, 0.08), i % 2 ? cyan : magenta,
+      [Math.cos(a) * 25.8, h / 2, Math.sin(a) * 25.8], { rotation: yawQuat(-a + Math.PI / 2) });
+  }
+  const arenaRand = rng(909);
+  for (let i = 0; i < 26; i++) {
+    const a = arenaRand() * Math.PI * 2, r = 6.5 + arenaRand() * 7;
+    spawn(engine, cone(0.13 + arenaRand() * 0.16, 0.7 + arenaRand() * 0.8, 6),
+      i % 3 === 0 ? gold : i % 2 ? cyan : magenta,
+      [Math.cos(a) * r, 1.2 + arenaRand() * 5.2, Math.sin(a) * r], { rotation: [Math.PI, 0, 0, 0] });
+  }
   // backdrop gate: one huge violet ring on the horizon axis gives the
   // colonnade something to frame; thin gold echo keeps it architectural.
-  spawn(engine, torus(11, 0.13, 96, 10), MAT.neon({ emissive: [0.45, 0.3, 1], emissiveIntensity: 1.7 }), [0, 6.4, -17], { rotation: tiltX(Math.PI / 2) });
+  spawn(engine, torus(11, 0.13, 96, 10), MAT.neon({ emissive: [0.45, 0.3, 1], emissiveIntensity: 1.3 }), [0, 6.4, -17], { rotation: tiltX(Math.PI / 2) });
   spawn(engine, torus(9.7, 0.05, 96, 8), gold, [0, 6.4, -17.15], { rotation: tiltX(Math.PI / 2) });
   const orbiters = [];
   for (let i = 0; i < 3; i++) {
@@ -261,8 +402,8 @@ function neon(engine) {
   const s = engine.scene;
   // Rainy midnight: magenta city-glow on the horizon, blue-violet moon
   // key, fog thin enough to read the whole street to its vanishing gate.
-  s.sky = { top: [0.001, 0.001, 0.006], bottom: [0.045, 0.008, 0.055], sun: [0.8, 0.4, 1], sunIntensity: 0.45, stars: 0.4 };
-  s.fog = { density: 0.0032, color: [0.02, 0.006, 0.032] };
+  s.sky = { top: [0.004, 0.004, 0.03], bottom: [0.22, 0.03, 0.26], sun: [0.8, 0.4, 1], sunIntensity: 0.8, stars: 0.5 };
+  s.fog = { density: 0.0028, color: [0.07, 0.015, 0.1] };
   s.background = [0.003, 0.001, 0.008];
   engine.addLight('sun', { color: [0.5, 0.48, 1], intensity: 0.95, direction: [-0.35, 0.8, -0.3] });
   engine.addLight('ambient', { color: [0.55, 0.3, 0.9], intensity: 0.42 });
@@ -270,10 +411,10 @@ function neon(engine) {
     { clearcoat: 1, clearcoatRoughness: 0.06 }); // wet asphalt mirror
   const building = MAT.carbon({ color: [0.055, 0.045, 0.09], roughness: 0.5 });
   const building2 = MAT.obsidian({ color: [0.045, 0.03, 0.07], roughness: 0.38 });
-  const winCyan = MAT.neon({ emissive: [0.1, 0.9, 1], emissiveIntensity: 2.2 });
-  const winPink = MAT.neon({ emissive: [1, 0.1, 0.6], emissiveIntensity: 2.2 });
-  const signGreen = MAT.neon({ emissive: [0.2, 1, 0.45], emissiveIntensity: 2.6 });
-  const signGold = MAT.neon({ emissive: [1, 0.72, 0.2], emissiveIntensity: 2.4 });
+  const winCyan = MAT.neon({ emissive: [0.1, 0.9, 1], emissiveIntensity: 1.5 });
+  const winPink = MAT.neon({ emissive: [1, 0.1, 0.6], emissiveIntensity: 1.5 });
+  const signGreen = MAT.neon({ emissive: [0.2, 1, 0.45], emissiveIntensity: 1.9 });
+  const signGold = MAT.neon({ emissive: [1, 0.72, 0.2], emissiveIntensity: 1.8 });
   spawn(engine, plane(18, 76, 2), road, [0, 0, 0]);
   spawn(engine, plane(3.4, 9, 1), MAT.obsidian({ roughness: 0.03 }), [1.8, 0.012, -6]); // puddle sheen
   spawn(engine, plane(2.6, 7, 1), MAT.obsidian({ roughness: 0.03 }), [-2.2, 0.012, 4]);
@@ -283,7 +424,7 @@ function neon(engine) {
       const z = -30 + i * 7;
       const h = 5 + ((i * 37) % 9);
       spawn(engine, cube(4.5, h, 5.5), (i + (side > 0 ? 1 : 0)) % 2 ? building : building2, [side * 8.5, h / 2, z]);
-      spawn(engine, cube(4.7, 0.18, 5.7), i % 2 ? winCyan : winPink, [side * 8.5, h + 0.09, z]); // roofline trim
+      spawn(engine, cube(4.7, 0.1, 5.7), i % 2 ? winCyan : winPink, [side * 8.5, h + 0.05, z]); // roofline trim
       for (let w = 0; w < 3; w++) {
         for (let v = 0; v < Math.floor(h / 1.8); v++) {
           if ((w + v + i) % 3 === 0) continue;
@@ -301,8 +442,8 @@ function neon(engine) {
       spawn(engine, cube(0.08, 0.08, 2.6), MAT.carbon(), [side * 5.9, 5.6 + i * 0.4, z]); // sign strut
     }
   }
-  spawn(engine, cube(0.25, 0.22, 64), winCyan, [2.6, 0.18, 0]);
-  spawn(engine, cube(0.25, 0.22, 64), winPink, [-2.6, 0.18, 0]);
+  spawn(engine, cube(0.15, 0.14, 64), winCyan, [2.6, 0.12, 0]);
+  spawn(engine, cube(0.15, 0.14, 64), winPink, [-2.6, 0.12, 0]);
   for (let i = 0; i < 11; i++) { // gold lane dashes racing to the vanishing point
     spawn(engine, cube(0.16, 0.03, 1.5), signGold, [0, 0.025, -28 + i * 5.4]);
   }
@@ -321,6 +462,41 @@ function neon(engine) {
   spawn(engine, torus(4.6, 0.1, 72, 10), MAT.neon({ emissive: [0.5, 0.3, 1], emissiveIntensity: 2.0 }), [0, 4.4, -35], { rotation: tiltX(Math.PI / 2) });
   spawn(engine, torus(3.7, 0.045, 72, 8), winCyan, [0, 4.4, -35.2], { rotation: tiltX(Math.PI / 2) });
   const holo = spawn(engine, torusKnot(0.7, 0.13, 140, 10), MAT.neon([0.35, 0.9, 1]), [0, 5.6, -14]);
+  // Marathon recovery visual leap: sky bridges, giant sign slabs, hover
+  // traffic with light trails, moon + skyline — a lived-in district.
+  const bridgeMat = MAT.carbon({ color: [0.04, 0.035, 0.08], roughness: 0.45 });
+  for (const z of [-26, -10, 6]) {
+    spawn(engine, cube(13.4, 0.5, 1.6), bridgeMat, [0, 7.6, z]);
+    spawn(engine, cube(13.4, 0.09, 0.12), z === -10 ? winPink : winCyan, [0, 7.28, z + 0.82]);
+    spawn(engine, cube(13.4, 0.09, 0.12), z === -10 ? winCyan : winPink, [0, 7.28, z - 0.82]);
+    for (let i = 0; i < 7; i++) spawn(engine, icosphere(0.09, 0), bulbMats[i % 4], [-5.4 + i * 1.8, 7.05, z]);
+  }
+  for (let side = -1; side <= 1; side += 2) {
+    for (let i = 0; i < 4; i++) {
+      const z = -27 + i * 15;
+      const slabMat = [winPink, signGold, winCyan, signGreen][(i + (side > 0 ? 2 : 0)) % 4];
+      spawn(engine, cube(0.14, 3.6, 1.15), slabMat, [side * 6.05, 5.4, z]);
+      spawn(engine, cube(0.18, 3.85, 0.14), bridgeMat, [side * 6.05, 5.4, z - 0.65]);
+      spawn(engine, cube(0.18, 3.85, 0.14), bridgeMat, [side * 6.05, 5.4, z + 0.65]);
+    }
+  }
+  const hoverBody = principled(MAT.chrome(), { anisotropy: 0.5 });
+  const hovers = [];
+  for (let i = 0; i < 5; i++) {
+    const lane = i % 2 ? 1.7 : -1.7;
+    const y = 1.15 + (i % 3) * 0.55;
+    const z = -24 + i * 11;
+    const body = spawn(engine, capsule(0.42, 1.5, 14, 6), hoverBody, [lane, y, z], { rotation: tiltX(Math.PI / 2) });
+    const glow = spawn(engine, cube(0.7, 0.07, 2.1), i % 2 ? winCyan : winPink, [lane, y - 0.42, z]);
+    const trail = spawn(engine, cube(0.16, 0.05, 4.6), i % 2 ? winPink : winCyan, [lane, y - 0.18, z + (i % 2 ? 3.4 : -3.4)]);
+    hovers.push({ parts: [body, glow, trail], lane, y, z, dir: i % 2 ? -1 : 1, speed: 2.2 + i * 0.35 });
+  }
+  spawn(engine, uvSphere(3.4, 32, 22), material({ color: [0.75, 0.8, 0.95], emissive: [0.55, 0.62, 0.9], emissiveIntensity: 0.85, roughness: 0.9 }), [-13, 15, -52]);
+  for (let i = 0; i < 10; i++) {
+    const h = 10 + (i % 4) * 4.5;
+    spawn(engine, cube(4.2, h, 4.2), bridgeMat, [-24 + i * 5.4, h / 2, -50 - (i % 3) * 4]);
+    spawn(engine, cube(4.3, 0.12, 4.3), i % 2 ? winCyan : winPink, [-24 + i * 5.4, h + 0.06, -50 - (i % 3) * 4]);
+  }
   for (let i = 0; i < 5; i++) {
     engine.addLight('point', { color: i % 2 ? [0.1, 0.9, 1] : [1, 0.15, 0.7], intensity: 24, range: 19, position: [(i % 2 ? 3 : -3), 3.5, -20 + i * 10] });
   }
@@ -328,7 +504,15 @@ function neon(engine) {
   onDemoFrame(engine, (dt, t) => {
     holo.rotation = [0, Math.sin(t * 0.6) * 0.8, 0, Math.cos(t * 0.6)];
     holo.position = [0, 5.6 + Math.sin(t * 1.1) * 0.18, -14];
-    for (const m of flicker) m.emissiveIntensity = (Math.sin(t * 23) > 0.86 ? 0.6 : 2.6); // one faulty sign
+    for (const m of flicker) m.emissiveIntensity = (Math.sin(t * 23) > 0.86 ? 0.45 : 1.9); // one faulty sign
+    for (const hv of hovers) {
+      const span = 58;
+      const zz = ((hv.z + hv.dir * t * hv.speed + span / 2) % span + span) % span - span / 2;
+      const bob = Math.sin(t * 2.1 + hv.z) * 0.07;
+      hv.parts[0].position = [hv.lane, hv.y + bob, zz];
+      hv.parts[1].position = [hv.lane, hv.y - 0.42 + bob, zz];
+      hv.parts[2].position = [hv.lane, hv.y - 0.18 + bob, zz - hv.dir * 3.4];
+    }
   });
   engine.setCamera({ target: [0, 2.4, -10], dist: 19, yaw: 0.13, pitch: 0.12, fov: 58 });
 }
@@ -339,8 +523,8 @@ function asteroids(engine) {
   const rand = rng(777);
   // Hard vacuum key from upper left, violet nebula glow low in frame,
   // magenta rim from behind-right and a whisper of cyan fill opposite.
-  s.sky = { top: [0.001, 0.002, 0.01], bottom: [0.018, 0.006, 0.038], sun: [1, 0.9, 0.75], sunIntensity: 2.2, stars: 1 };
-  s.fog = { density: 0.0007, color: [0.03, 0.02, 0.06] };
+  s.sky = { top: [0.004, 0.006, 0.035], bottom: [0.14, 0.03, 0.22], sun: [1, 0.9, 0.75], sunIntensity: 2.6, stars: 1 };
+  s.fog = { density: 0.0006, color: [0.07, 0.03, 0.13] };
   s.background = [0.002, 0.002, 0.01];
   engine.addLight('sun', { color: [1, 0.9, 0.75], intensity: 3.4, direction: [-0.68, 0.48, 0.18] });
   engine.addLight('ambient', { color: [0.2, 0.3, 0.8], intensity: 0.16 });
@@ -348,22 +532,27 @@ function asteroids(engine) {
   engine.addLight('point', { color: [0.15, 0.7, 1], intensity: 14, range: 26, position: [-13, -3, 6] }); // cyan bounce
   // flat-shaded facets: asteroids must read as broken rock, not potatoes
   const rock = principled(MAT.rock({ color: [0.36, 0.33, 0.34], roughness: 0.85, metallic: 0.08, flat: true }),
-    { procedural: { type: 'voronoi', scale: 2.2, strength: 0.38, colors: [[0.24, 0.23, 0.27], [0.44, 0.42, 0.46]] } });
-  const rock2 = material(MAT.rock({ color: [0.17, 0.16, 0.22], roughness: 0.95, flat: true }));
-  const crystal = principled(MAT.neon({ emissive: [0.1, 0.8, 1], emissiveIntensity: 2.6 }), { transmission: 0.4, clearcoat: 0.8, ior: 1.6 });
-  const crystalGold = principled(MAT.neon({ emissive: [1, 0.72, 0.2], emissiveIntensity: 2.6 }), { clearcoat: 0.8, ior: 1.6 });
-  const planet = principled(material({ color: [0.42, 0.19, 0.1], roughness: 0.72, metallic: 0.05 }), { sheen: 0.3 });
-  spawn(engine, uvSphere(6, 48, 32), planet, [-16, 4, -26]);
+    { procedural: { type: 'voronoi', scale: 1.7, strength: 0.6, detail: 3, flat: 1, colors: [[0.13, 0.12, 0.16], [0.52, 0.49, 0.52]] } });
+  const rock2 = principled(MAT.rock({ color: [0.2, 0.19, 0.26], roughness: 0.95, flat: true }),
+    { procedural: { type: 'voronoi', scale: 1.4, strength: 0.6, detail: 3, flat: 1, colors: [[0.09, 0.09, 0.14], [0.34, 0.33, 0.42]] } });
+  const crystal = principled(MAT.neon({ emissive: [0.1, 0.8, 1], emissiveIntensity: 1.85 }), { transmission: 0.35, clearcoat: 0.8, ior: 1.6, procedural: { type: 'noise', scale: 2, strength: 0.25, flat: 1, colors: [[0.01, 0.1, 0.16], [0.05, 0.3, 0.42]] } });
+  const crystalGold = principled(MAT.neon({ emissive: [1, 0.72, 0.2], emissiveIntensity: 1.85 }), { clearcoat: 0.8, ior: 1.6, procedural: { type: 'noise', scale: 2, strength: 0.25, flat: 1, colors: [[0.16, 0.09, 0.02], [0.42, 0.28, 0.06]] } });
+  const planet = principled(material({ color: [0.55, 0.26, 0.13], roughness: 0.68, metallic: 0.05, emissive: [0.3, 0.11, 0.04], emissiveIntensity: 1.1 }), { sheen: 0.3, procedural: { type: 'ramp', scale: 0.32, strength: 0.55, detail: 4, contrast: 1.35, colors: [[0.38, 0.16, 0.09], [0.78, 0.47, 0.27]] } });
+  spawn(engine, uvSphere(7.2, 48, 32), planet, [-15, 4.5, -25]);
   // cloud bands hugging the sphere + a thin atmosphere shell for the rim
-  spawn(engine, torus(5.88, 0.34, 64, 10), material({ color: [0.85, 0.62, 0.42], roughness: 0.85 }), [-16, 5.2, -26], { scale: [1, 0.42, 1] });
-  spawn(engine, torus(5.78, 0.28, 64, 10), material({ color: [0.42, 0.2, 0.13], roughness: 0.85 }), [-16, 2.4, -26], { scale: [1, 0.42, 1] });
-  spawn(engine, uvSphere(6.35, 40, 26), principled(MAT.glass({ color: [0.35, 0.55, 1], opacity: 0.13, roughness: 0.04 }),
-    { transmission: 0.6, ior: 1.2 }), [-16, 4, -26]);
-  spawn(engine, uvSphere(1.5, 32, 22), material({ color: [0.55, 0.56, 0.6], roughness: 0.95 }), [19, 8.5, -22]); // pale moon, counterweight
-  spawn(engine, torus(9, 0.45, 72, 8), MAT.gold({ color: [0.72, 0.56, 0.36], roughness: 0.6 }), [-16, 4, -26],
+  spawn(engine, torus(7.05, 0.4, 64, 10), material({ color: [0.92, 0.68, 0.46], roughness: 0.85 }), [-15, 5.9, -25], { scale: [1, 0.42, 1] });
+  spawn(engine, torus(6.9, 0.32, 64, 10), material({ color: [0.5, 0.24, 0.15], roughness: 0.85 }), [-15, 2.6, -25], { scale: [1, 0.42, 1] });
+  spawn(engine, torus(7.45, 0.07, 72, 8), MAT.neon({ emissive: [0.35, 0.6, 1], emissiveIntensity: 1.1 }), [-15, 4.5, -25], { rotation: tiltX(Math.PI / 2.3) }); // atmosphere rim
+  spawn(engine, uvSphere(1.9, 32, 22), material({ color: [0.68, 0.7, 0.76], emissive: [0.2, 0.22, 0.3], emissiveIntensity: 0.5, roughness: 0.95 }), [19, 9, -22]); // pale moon, counterweight
+  spawn(engine, torus(10.8, 0.55, 72, 8), MAT.gold({ color: [0.85, 0.66, 0.42], roughness: 0.55, emissive: [0.3, 0.18, 0.05], emissiveIntensity: 0.45 }), [-15, 4.5, -25],
     { rotation: [0.35, 0.2, 0, 0.91], scale: [1, 1, 0.35] });
-  spawn(engine, torus(10.6, 0.16, 72, 6), material({ color: [0.8, 0.68, 0.5], roughness: 0.85 }), [-16, 4, -26],
+  spawn(engine, torus(12.7, 0.2, 72, 6), material({ color: [0.92, 0.78, 0.58], emissive: [0.35, 0.24, 0.1], emissiveIntensity: 0.5, roughness: 0.85 }), [-15, 4.5, -25],
     { rotation: [0.35, 0.2, 0, 0.91], scale: [1, 1, 0.35] });
+  // Marathon recovery visual leap: nebula washes, a comet, sun glow.
+  // (nebula washes tried and cut: transparent shells darkened the planet)
+  spawn(engine, uvSphere(2.6, 24, 16), material({ color: [1, 0.9, 0.7], emissive: [1, 0.85, 0.55], emissiveIntensity: 2.2, roughness: 1 }), [-30, 16, -40]);
+  const cometHead = spawn(engine, icosphere(0.55, 1), material({ color: [0.8, 0.95, 1], emissive: [0.5, 0.9, 1], emissiveIntensity: 2.4, roughness: 0.4 }), [13, 8.5, -18]);
+  const cometTail = spawn(engine, cone(0.85, 7.5, 14), material({ color: [0.2, 0.7, 1], emissive: [0.15, 0.65, 1], emissiveIntensity: 1.3, opacity: 0.34, roughness: 0.6 }), [16.6, 10.1, -18], { rotation: [0, 0, 0.72, 0.69] });
   const drifters = [];
   for (let i = 0; i < 70; i++) {
     const a = rand() * Math.PI * 2;
@@ -380,12 +569,15 @@ function asteroids(engine) {
     const a = (i / 9) * Math.PI * 2;
     const r = 5 + rand() * 9;
     const x = Math.cos(a) * r, z = Math.sin(a) * r, y = 0.5 + rand() * 2;
-    spawn(engine, icosphere(0.22, 1), i % 3 === 0 ? crystalGold : crystal, [x, y, z], { scale: [0.6, 2.2, 0.6] });
+    spawn(engine, cone(0.17, 0.95, 6), i % 3 === 0 ? crystalGold : crystal, [x, y, z], { rotation: [0.25, 0, 0.2, 0.96] });
     if (i % 3 === 0) engine.addLight('point', { color: [0.1, 0.8, 1], intensity: 11, range: 8, position: [x, y, z] });
   }
   // hero foreground rock, low in frame — depth cue the belt alone lacks
   const hero = spawn(engine, icosphere(1.7, 1), rock2, [9.5, -1.6, 6.5], { scale: [1.25, 0.85, 1], rotation: [0.3, 0.5, 0.1, 0.85] });
-  spawn(engine, icosphere(0.3, 0), crystal, [8.7, -0.55, 6.9], { scale: [0.55, 1.9, 0.55], rotation: [0.2, 0, 0.35, 0.93] });
+  spawn(engine, cone(0.24, 1.15, 6), crystal, [8.7, -0.45, 6.9], { rotation: [0.2, 0, 0.35, 0.93] });
+  spawn(engine, cone(0.34, 1.9, 6), crystal, [10.4, -0.2, 6.1], { rotation: [0.15, 0, -0.3, 0.95] });
+  spawn(engine, cone(0.26, 1.45, 6), crystalGold, [9.9, -0.55, 7.4], { rotation: [0.3, 0, 0.42, 0.9] });
+  spawn(engine, cone(0.2, 1.1, 6), crystal, [8.2, -0.75, 5.9], { rotation: [-0.2, 0, 0.5, 0.86] });
   const dustMat = material({ color: [0.7, 0.75, 0.9], roughness: 1, emissive: [0.35, 0.4, 0.6], emissiveIntensity: 0.5 });
   for (let i = 0; i < 42; i++) { // suspended dust motes catching the key light
     const a = rand() * Math.PI * 2, r = 4 + rand() * 20;
@@ -400,6 +592,9 @@ function asteroids(engine) {
     const ha = t * 0.05;
     hero.rotation = [Math.sin(ha) * 0.4, Math.sin(ha * 0.7) * 0.6, 0.1, Math.cos(ha * 0.85)];
     hero.position = [9.5, -1.6 + Math.sin(t * 0.3) * 0.18, 6.5];
+    const cx = 13 - ((t * 0.55) % 9);
+    cometHead.position = [cx, 8.5 + (13 - cx) * 0.22, -18];
+    cometTail.position = [cx + 3.6, 10.1 + (13 - cx) * 0.22, -18];
   });
   engine.setCamera({ target: [0, 1, -2], dist: 24, yaw: 0.9, pitch: 0.13, fov: 56 });
 }
@@ -416,15 +611,17 @@ function atelier(engine) {
   const s = engine.scene;
   const token = engine._demoToken;
   const rand = rng(2026);
-  s.sky = { top: [0.004, 0.05, 0.3], bottom: [0.3, 0.26, 0.2], sun: [1, 0.84, 0.62], sunIntensity: 3.0, stars: 0 };
-  s.fog = { density: 0.0012, color: [0.3, 0.34, 0.42] };
-  s.background = [0.34, 0.46, 0.66];
-  engine.addLight('sun', { color: [1, 0.86, 0.66], intensity: 3.0, direction: [0.55, 0.8, -0.35] });
-  engine.addLight('hemisphere', { color: [0.5, 0.68, 1], intensity: 0.6 });
+  // Golden hour (marathon recovery): deep blue zenith, hot amber horizon,
+  // low warm key raking long shadows — the garden glows instead of washing.
+  s.sky = { top: [0.008, 0.05, 0.26], bottom: [0.92, 0.42, 0.16], sun: [1, 0.66, 0.34], sunIntensity: 4.4, stars: 0 };
+  s.fog = { density: 0.0032, color: [0.52, 0.34, 0.26] };
+  s.background = [0.42, 0.34, 0.42];
+  engine.addLight('sun', { color: [1, 0.68, 0.4], intensity: 3.6, direction: [0.55, 0.78, -0.35] });
+  engine.addLight('hemisphere', { color: [0.38, 0.52, 0.95], intensity: 0.5 });
   engine.addLight('point', { color: [1, 0.85, 0.65], intensity: 10, range: 22, position: [0, 2.6, 9.5] }); // warm bounce fill
 
-  const stone = principled(material({ color: [0.55, 0.52, 0.47], roughness: 0.38, metallic: 0.02 }),
-    { clearcoat: 0.35, procedural: { type: 'noise', scale: 1.4, strength: 0.26, colors: [[0.64, 0.61, 0.55], [0.8, 0.77, 0.71]] } });
+  const stone = principled(material({ color: [0.4, 0.36, 0.32], roughness: 0.42, metallic: 0.02 }),
+    { clearcoat: 0.35, procedural: { type: 'noise', scale: 1.4, strength: 0.34, colors: [[0.42, 0.38, 0.33], [0.66, 0.6, 0.52]] } });
   const marble = principled(MAT.marble(),
     { clearcoat: 0.6, clearcoatRoughness: 0.15, sheen: 0.25, procedural: { type: 'noise', scale: 2.4, strength: 0.42, detail: 4, colors: [[0.82, 0.84, 0.9], [0.97, 0.97, 0.98]] } });
   const ceramic = principled(MAT.ceramic({ color: [0.94, 0.92, 0.88] }), { clearcoat: 0.8 });
@@ -432,12 +629,13 @@ function atelier(engine) {
   const gold = principled(MAT.gold(), { anisotropy: 0.65 });
   const chrome = principled(MAT.chrome(), { anisotropy: 0.4 });
   const wood = MAT.wood({ color: [0.4, 0.25, 0.13] });
-  const hedge = principled(MAT.foliage({ color: [0.04, 0.2, 0.09], roughness: 0.95 }), { sheen: 0.5, subsurface: 0.2 });
-  const lawn = principled(MAT.foliage({ color: [0.02, 0.1, 0.04], roughness: 1 }), { sheen: 0.45, procedural: { type: 'noise', scale: 1.6, strength: 0.35, detail: 3, colors: [[0.014, 0.075, 0.03], [0.035, 0.15, 0.055]] } });
+  const hedge = principled(MAT.foliage({ color: [0.02, 0.14, 0.05], roughness: 0.95, flat: true }), { sheen: 0.5, subsurface: 0.22, procedural: { type: 'noise', scale: 2.6, strength: 0.5, detail: 3, flat: 0.8, colors: [[0.01, 0.08, 0.03], [0.045, 0.26, 0.09]] } });
+  const autumn = principled(MAT.foliage({ color: [0.55, 0.2, 0.05], roughness: 0.95, flat: true }), { sheen: 0.5, subsurface: 0.25, procedural: { type: 'noise', scale: 2.4, strength: 0.5, detail: 3, flat: 0.8, colors: [[0.42, 0.12, 0.03], [0.78, 0.34, 0.08]] } });
+  const lawn = principled(MAT.foliage({ color: [0.012, 0.075, 0.028], roughness: 1 }), { sheen: 0.4, subsurface: 0.12, procedural: { type: 'noise', scale: 2.8, strength: 0.55, detail: 4, horizon: 1, colors: [[0.008, 0.045, 0.018], [0.028, 0.14, 0.045]] } });
   const soil = material({ color: [0.16, 0.1, 0.06], roughness: 1 });
   const terracotta = principled(material({ color: [0.62, 0.3, 0.17], roughness: 0.8 }), { sheen: 0.3 });
   const poolWater = principled(MAT.water({ color: [0.02, 0.3, 0.42], roughness: 0.03, opacity: 0.9 }),
-    { clearcoat: 1, clearcoatRoughness: 0.05, transmission: 0.4, ior: 1.33 });
+    { clearcoat: 1, clearcoatRoughness: 0.05, transmission: 0.4, ior: 1.33, procedural: { type: 'noise', scale: 1.1, strength: 0.4, wave: 0.55, colors: [[0.01, 0.16, 0.26], [0.05, 0.4, 0.52]] } });
   poolWater.emissive = [0.02, 0.12, 0.16];
   poolWater.emissiveIntensity = 0.35;
 
@@ -451,7 +649,17 @@ function atelier(engine) {
   };
 
   // grounds: lawn, round stone terrace, gold inlay rings
-  spawn(engine, plane(96, 96, 1), lawn, [0, -0.36, 0]);
+  spawn(engine, plane(150, 150, 1), lawn, [0, -0.36, 0]);
+  // distant tree line: the lawn ends in a hazy wood, not a green slab edge
+  for (let i = 0; i < 30; i++) {
+    const a = (i / 30) * Math.PI * 2 + rand() * 0.14;
+    const r = 33 + rand() * 13;
+    const tx = Math.cos(a) * r, tz = Math.sin(a) * r;
+    const th = 3.2 + rand() * 2.6;
+    spawn(engine, cylinder(0.28, th, 7), wood, [tx, th / 2 - 0.3, tz]);
+    spawn(engine, icosphere(2 + rand() * 1.5, 1), i % 4 === 1 ? autumn : hedge, [tx, th + 1.1, tz], { scale: [1.15, 0.85, 1.15], rotation: yawQuat(rand() * 3) });
+    spawn(engine, icosphere(1.3 + rand(), 1), i % 5 === 2 ? autumn : hedge, [tx + 1.4, th + 0.4, tz + 0.6], { scale: [1, 0.8, 1], rotation: yawQuat(rand() * 3) });
+  }
   spawn(engine, cylinder(11, 0.36, 64), stone, [0, -0.18, 0]);
   spawn(engine, torus(7.9, 0.035, 96, 8), gold, [0, 0.012, 0]);
   spawn(engine, torus(10.55, 0.05, 96, 8), copper, [0, 0.012, 0]);
@@ -462,7 +670,8 @@ function atelier(engine) {
   }
   for (const tx of [-8.5, 0, 8.5]) {
     spawn(engine, cylinder(0.22, 3.4, 10), wood, [tx, 1.7, -10.6]);
-    spawn(engine, icosphere(2.1, 2), hedge, [tx, 4.9, -10.6], { scale: [1, 0.85, 1] });
+    spawn(engine, icosphere(2.1, 1), tx === 0 ? autumn : hedge, [tx, 4.9, -10.6], { scale: [1.1, 0.85, 1.1], rotation: yawQuat(tx) });
+    spawn(engine, icosphere(1.35, 1), hedge, [tx - 1.15, 4.25, -10.35], { scale: [1, 0.8, 1], rotation: yawQuat(tx * 2) });
     spawn(engine, icosphere(1.4, 1), lawn, [tx + 1.1, 4.1, -10.3], { scale: [1, 0.8, 1] });
   }
   // pergola frame over the back row — striped shadows, gallery architecture
@@ -532,10 +741,10 @@ function atelier(engine) {
   // Exhibit 4 — PROCEDURAL SCATTER: seeded rejection sampling (min-distance
   // Poisson-style) fills two blossom beds; same seed, same garden, always.
   const blossomMats = [
-    principled(material({ color: [0.88, 0.48, 0.58], roughness: 0.7 }), { sheen: 0.7, subsurface: 0.4 }),
-    principled(material({ color: [0.97, 0.93, 0.88], roughness: 0.7 }), { sheen: 0.7, subsurface: 0.4 }),
-    principled(material({ color: [0.9, 0.52, 0.26], roughness: 0.7 }), { sheen: 0.7, subsurface: 0.4 }),
-    principled(MAT.foliage({ color: [0.08, 0.34, 0.13] }), { sheen: 0.6, subsurface: 0.3 }),
+    principled(material({ color: [0.95, 0.28, 0.45], emissive: [0.35, 0.06, 0.14], emissiveIntensity: 0.45, roughness: 0.65 }), { sheen: 0.7, subsurface: 0.4 }),
+    principled(material({ color: [0.98, 0.9, 0.78], emissive: [0.3, 0.22, 0.12], emissiveIntensity: 0.4, roughness: 0.65 }), { sheen: 0.7, subsurface: 0.4 }),
+    principled(material({ color: [0.98, 0.45, 0.12], emissive: [0.4, 0.14, 0.02], emissiveIntensity: 0.45, roughness: 0.65 }), { sheen: 0.7, subsurface: 0.4 }),
+    principled(MAT.foliage({ color: [0.04, 0.3, 0.1] }), { sheen: 0.6, subsurface: 0.3 }),
   ];
   const beds = [[-5.6, 4.6], [5.6, 4.6]];
   for (const [bx, bz] of beds) {
@@ -710,8 +919,8 @@ function atelier(engine) {
 function fight(engine) {
   const s = engine.scene;
   const token = engine._demoToken;
-  s.sky = { top: [0.001, 0.001, 0.008], bottom: [0.025, 0.006, 0.055], sun: [0.55, 0.8, 1], sunIntensity: 0.55, stars: 0.6 };
-  s.fog = { density: 0.007, color: [0.016, 0.006, 0.038] };
+  s.sky = { top: [0.004, 0.004, 0.03], bottom: [0.2, 0.03, 0.24], sun: [0.55, 0.8, 1], sunIntensity: 0.85, stars: 0.75 };
+  s.fog = { density: 0.0055, color: [0.07, 0.015, 0.1] };
   s.background = [0.003, 0.001, 0.01];
   engine.addLight('sun', { color: [1, 0.92, 0.8], intensity: 2.5, direction: [-0.45, 0.9, 0.35] });
   engine.addLight('ambient', { color: [0.35, 0.25, 0.8], intensity: 0.26 });
@@ -734,8 +943,8 @@ function fight(engine) {
   spawn(engine, torus(6.1, 0.028, 96, 8), cyan, [0, 0.005, 0]);
   spawn(engine, cylinder(5.1, 0.36, 48), obsidian, [0, 0, 0]); // raised ring platform, top at y=0.18
   spawn(engine, cylinder(4.55, 0.04, 48), MAT.obsidian({ color: [0.01, 0.012, 0.02], roughness: 0.18 }), [0, 0.19, 0]); // mirror inlay
-  spawn(engine, torus(4.35, 0.045, 96, 8), cyan, [0, 0.22, 0]);
-  spawn(engine, torus(4.85, 0.03, 96, 8), magenta, [0, 0.2, 0]);
+  spawn(engine, torus(4.35, 0.028, 96, 8), cyan, [0, 0.22, 0]);
+  spawn(engine, torus(4.85, 0.02, 96, 8), magenta, [0, 0.2, 0]);
   spawn(engine, torus(1.15, 0.028, 64, 8), gold, [0, 0.22, 0]);
   for (let i = 0; i < 24; i++) { // ring tick marks, alternating colors
     const a = (i / 24) * Math.PI * 2;
@@ -761,6 +970,30 @@ function fight(engine) {
   const halo = spawn(engine, torus(4.6, 0.06, 96, 10), MAT.neon({ emissive: [0.45, 0.35, 1], emissiveIntensity: 2.0 }), [0, 3.6, -7.5], { rotation: tiltX(Math.PI / 2) });
   const halo2 = spawn(engine, torus(3.7, 0.035, 96, 8), gold, [0, 3.6, -7.6], { rotation: tiltX(Math.PI / 2) });
   spawn(engine, torus(5.45, 0.022, 96, 8), cyan, [0, 3.6, -7.65], { rotation: tiltX(Math.PI / 2) }); // outer echo ring
+  // Marathon recovery visual leap: arena screen, light beams, underglow,
+  // radial spokes, ember motes — a televised main event, not a dark disc.
+  const screenMat = material({ color: [0.05, 0.02, 0.14], emissive: [0.3, 0.08, 0.65], emissiveIntensity: 0.45, opacity: 0.26, roughness: 0.2 });
+  spawn(engine, cube(13.5, 5.6, 0.12), screenMat, [0, 4.1, -13.5]);
+  spawn(engine, cube(13.5, 0.14, 0.14), cyan, [0, 6.95, -13.4]);
+  spawn(engine, cube(13.5, 0.14, 0.14), magenta, [0, 1.25, -13.4]);
+  for (let i = 0; i < 9; i++) spawn(engine, cube(0.1, 5.6, 0.1), i % 2 ? cyan : magenta, [-6 + i * 1.5, 4.1, -13.38]);
+  const fightBeamCyan = material({ color: [0.1, 0.7, 1], emissive: [0.1, 0.8, 1], emissiveIntensity: 1.0, opacity: 0.05, roughness: 0.1 });
+  const fightBeamMagenta = material({ color: [1, 0.15, 0.7], emissive: [1, 0.16, 0.72], emissiveIntensity: 1.0, opacity: 0.05, roughness: 0.1 });
+  spawn(engine, cone(1.7, 8.5, 20), fightBeamCyan, [-4.6, 4.4, -4.6], { rotation: [0.32, 0, -0.32, 0.89] });
+  spawn(engine, cone(1.7, 8.5, 20), fightBeamMagenta, [4.6, 4.4, -4.6], { rotation: [0.32, 0, 0.32, 0.89] });
+  spawn(engine, torus(6.15, 0.09, 96, 8), magenta, [0, -0.02, 0]); // platform underglow
+  for (let i = 0; i < 12; i++) {
+    const a = (i / 12) * Math.PI * 2;
+    spawn(engine, cube(3.1, 0.025, 0.13), i % 2 ? cyan : magenta,
+      [Math.cos(a) * 2.7, 0.225, Math.sin(a) * 2.7], { rotation: yawQuat(-a) });
+  }
+  const emberMat = material({ color: [1, 0.6, 0.2], emissive: [1, 0.5, 0.12], emissiveIntensity: 1.8, roughness: 1 });
+  const emberRand = rng(31337);
+  for (let i = 0; i < 36; i++) {
+    const a = emberRand() * Math.PI * 2, r = 2.5 + emberRand() * 6.5;
+    spawn(engine, icosphere(0.03 + emberRand() * 0.045, 0), i % 3 ? emberMat : cyan,
+      [Math.cos(a) * r, 0.4 + emberRand() * 4.6, Math.sin(a) * r]);
+  }
   // corner braziers: warm practicals against the cold neon (2 of the 8
   // point-light slots; rim/key/fill/flash above keep priority by intensity)
   const flames = [];
@@ -774,10 +1007,18 @@ function fight(engine) {
   }
   const shards = [];
   const rand = rng(4242);
+  // Crystal shards, not black slabs: dark glass body, tinted emissive core
+  // glow, flat facets so each one catches a hard rim highlight.
+  const shardCyan = principled(MAT.neon({ emissive: [0.1, 0.85, 1], emissiveIntensity: 0.32 }),
+    { clearcoat: 0.8, transmission: 0.25, procedural: { type: 'noise', scale: 2.4, strength: 0.3, flat: 1, colors: [[0.008, 0.05, 0.09], [0.03, 0.22, 0.32]] } });
+  const shardMagenta = principled(MAT.neon({ emissive: [1, 0.16, 0.72], emissiveIntensity: 0.32 }),
+    { clearcoat: 0.8, transmission: 0.25, procedural: { type: 'noise', scale: 2.4, strength: 0.3, flat: 1, colors: [[0.07, 0.01, 0.05], [0.3, 0.04, 0.2]] } });
+  const shardGold = principled(MAT.gold(), { procedural: { type: 'noise', scale: 2.4, strength: 0.25, flat: 1, colors: [[0.45, 0.27, 0.08], [0.95, 0.62, 0.22]] } });
   for (let i = 0; i < 14; i++) {
-    const a = rand() * Math.PI * 2, r = 6.5 + rand() * 5;
-    const e = spawn(engine, icosphere(0.26 + rand() * 0.3, 0), i % 4 === 0 ? gold : steel,
-      [Math.cos(a) * r, 1.2 + rand() * 4.2, Math.sin(a) * r], { scale: [0.45, 1.5, 0.45] });
+    const a = rand() * Math.PI * 2, r = 7.6 + rand() * 4.6;
+    const e = spawn(engine, cone(0.17 + rand() * 0.13, 0.8 + rand() * 0.5, 6),
+      i % 4 === 0 ? shardGold : i % 2 ? shardCyan : shardMagenta,
+      [Math.cos(a) * r, 1.6 + rand() * 4.0, Math.sin(a) * r], { rotation: [Math.PI, 0, 0, 0] });
     shards.push({ e, y: e.position[1], phase: rand() * 6.28, spin: 0.25 + rand() * 0.5 });
   }
 

@@ -34,6 +34,10 @@ const PORT = server.address().port;
 const browser = await chromium.launch({
   args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--enable-webgl', '--ignore-gpu-blocklist'],
 });
+// Optional suffix: `node scripts/screenshots.mjs marathon5` writes
+// <name>-marathon5.png instead of overwriting the canonical shots, so
+// same-camera before/after proof sheets can be built across loops.
+const SUFFIX = (process.argv[2] || '').replace(/[^a-z0-9-]/gi, '');
 const pages = [
   ['island', 'examples/island.html', 2600],
   ['arena', 'examples/arena.html', 2600],
@@ -54,12 +58,12 @@ try {
     try {
       await page.goto(`http://127.0.0.1:${PORT}/${path}?q=high`);
       await page.waitForTimeout(wait);
-      await page.screenshot({ path: join(OUT, `${name}.png`), timeout: 90000 });
+      await page.screenshot({ path: join(OUT, SUFFIX ? `${name}-${SUFFIX}.png` : `${name}.png`), timeout: 90000 });
     } catch (e) {
       errors.push('screenshot failed: ' + e.message);
     }
     if (errors.length) failures++;
-    console.log(`${name}.png`, errors.length ? `ERRORS: ${errors.join(' | ')}` : 'ok');
+    console.log(SUFFIX ? `${name}-${SUFFIX}.png` : `${name}.png`, errors.length ? `ERRORS: ${errors.join(' | ')}` : 'ok');
     await page.close();
   }
 } finally {

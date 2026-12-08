@@ -1791,5 +1791,32 @@ function ccSettle(cc, world, maxSteps = 300) {
   }
 }
 
+
+// Marathon 5 reliability: finite-but-huge inputs must not overflow
+// Float32 attributes / world matrices to Infinity.
+{
+  const huge = geo.cube(1e308, 1, 1);
+  const finiteGeo = [...huge.positions].every(Number.isFinite)
+    && huge.aabb.flat().every(Number.isFinite);
+  const s5 = createScene();
+  const e5 = s5.add({ position: [1e308, -1e308, 0], scale: [1e308, 1, 1] });
+  s5.evaluate();
+  const finiteWorld = [...e5.world].every(Number.isFinite);
+  check('huge finite inputs stay finite (geo + world)', finiteGeo && finiteWorld,
+    `geo=${finiteGeo} world=${finiteWorld}`);
+}
+
+// Marathon 5: fast body must not tunnel through a thin floor.
+{
+  const w5 = new PhysicsWorld({ gravity: [0, 0, 0] });
+  w5.add({ shape: 'box', half: [10, 0.05, 10], pos: [0, 0, 0], dynamic: false });
+  const fast = w5.add({ shape: 'sphere', radius: 0.5, pos: [0, 3, 0], vel: [0, -100, 0], dynamic: true, restitution: 0.5 });
+  w5.step(1 / 20);
+  check('physics fast body no tunneling', fast.pos[1] > 0, `y=${fast.pos[1].toFixed(3)}`);
+  const skin = FOUR.normalizeSkinWeights([0, 1, 0, 0], [1e308, 1e308, 0, 0], 2);
+  const wsum = skin.weights.reduce((a, b) => a + b, 0);
+  check('skin weights huge values normalize', Math.abs(wsum - 1) < 1e-9, `sum=${wsum}`);
+}
+
 console.log(`\n${pass}/${pass + fail} unit checks passed${skipped ? ` (${skipped} skipped)` : ''}`);
 if (fail) process.exit(1);

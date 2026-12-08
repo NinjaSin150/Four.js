@@ -71,11 +71,11 @@ export class ParticleSystem {
     d[i * 8] = clampMag(pos[0], 1e7); d[i * 8 + 1] = clampMag(pos[1], 1e7); d[i * 8 + 2] = clampMag(pos[2], 1e7);
     const c = (Array.isArray(p.color) || ArrayBuffer.isView(p.color)) ? p.color : [1, 0.6, 0.2, 1];
     const cEnd = (Array.isArray(p.colorEnd) || ArrayBuffer.isView(p.colorEnd)) ? p.colorEnd : c;
-    this._colA[i * 3] = n(c[0], 1); this._colA[i * 3 + 1] = n(c[1], 0.6); this._colA[i * 3 + 2] = n(c[2], 0.2);
-    this._colB[i * 3] = n(cEnd[0], this._colA[i * 3]);
-    this._colB[i * 3 + 1] = n(cEnd[1], this._colA[i * 3 + 1]);
-    this._colB[i * 3 + 2] = n(cEnd[2], this._colA[i * 3 + 2]);
-    this._alpha[i] = Math.max(0, n(c[3], 1));
+    this._colA[i * 3] = clampMag(n(c[0], 1), 1e4); this._colA[i * 3 + 1] = clampMag(n(c[1], 0.6), 1e4); this._colA[i * 3 + 2] = clampMag(n(c[2], 0.2), 1e4);
+    this._colB[i * 3] = clampMag(n(cEnd[0], this._colA[i * 3]), 1e4);
+    this._colB[i * 3 + 1] = clampMag(n(cEnd[1], this._colA[i * 3 + 1]), 1e4);
+    this._colB[i * 3 + 2] = clampMag(n(cEnd[2], this._colA[i * 3 + 2]), 1e4);
+    this._alpha[i] = Math.min(1e4, Math.max(0, n(c[3], 1)));
     d[i * 8 + 3] = this._colA[i * 3]; d[i * 8 + 4] = this._colA[i * 3 + 1]; d[i * 8 + 5] = this._colA[i * 3 + 2];
     d[i * 8 + 6] = this._alpha[i];
     d[i * 8 + 7] = Math.min(1e4, Math.max(0.001, n(p.size, 0.2)));
@@ -92,7 +92,7 @@ export class ParticleSystem {
     this._turb[i] = Math.min(1e4, Math.max(0, n(p.turbulence, 0)));
     this._seed[i] = Math.random() * 100;
     const center = p.center ? vec(p.center) : pos;
-    this._center[i * 3] = center[0]; this._center[i * 3 + 1] = center[1]; this._center[i * 3 + 2] = center[2];
+    this._center[i * 3] = clampMag(center[0], 1e7); this._center[i * 3 + 1] = clampMag(center[1], 1e7); this._center[i * 3 + 2] = clampMag(center[2], 1e7);
     const trail = p.trail === true ? {} : (p.trail || null);
     this._trailLife[i] = trail ? Math.max(0.02, n(trail.life, 0.3)) : 0;
     this._trailSize[i] = trail ? Math.max(0.05, n(trail.size, 0.75)) : 0;
@@ -147,11 +147,11 @@ export class ParticleSystem {
         pos: p, vel,
         color: opts.color || [1, 0.55, 0.15, 1],
         colorEnd: opts.colorEnd,
-        size: (opts.size ?? 0.22) * (0.6 + Math.random() * 0.8),
+        size: n(opts.size, 0.22) * (0.6 + Math.random() * 0.8),
         sizeEnd: opts.sizeEnd ?? 0.02,
         sizeCurve: opts.sizeCurve,
         fadeIn: opts.fadeIn,
-        life: (opts.life ?? 0.7) * (0.6 + Math.random() * 0.7),
+        life: n(opts.life, 0.7) * (0.6 + Math.random() * 0.7),
         gravity: opts.gravity ?? -6,
         drag: opts.drag ?? 0.96,
         swirl: opts.swirl, turbulence: opts.turbulence,
@@ -242,10 +242,11 @@ export class ParticleSystem {
         vy += Math.sin(d[i * 8 + 2] * 1.9 + t * 1.3 + s * 1.7) * a * 0.6;
         vz += Math.cos(d[i * 8] * 1.5 + t * 0.8 + s * 2.3) * a;
       }
+      vx = clampMag(vx, 1e6); vy = clampMag(vy, 1e6); vz = clampMag(vz, 1e6);
       v[i * 3] = vx; v[i * 3 + 1] = vy; v[i * 3 + 2] = vz;
-      d[i * 8] += vx * dt;
-      d[i * 8 + 1] += vy * dt;
-      d[i * 8 + 2] += vz * dt;
+      d[i * 8] = clampMag(d[i * 8] + vx * dt, 1e7);
+      d[i * 8 + 1] = clampMag(d[i * 8 + 1] + vy * dt, 1e7);
+      d[i * 8 + 2] = clampMag(d[i * 8 + 2] + vz * dt, 1e7);
       const t = 1 - this.life[i] / this.maxLife[i];
       const ct = curve(this._curve[i], t);
       d[i * 8 + 7] = Math.max(0, this.size0[i] + (this.size1[i] - this.size0[i]) * ct);
@@ -306,7 +307,7 @@ export class ParticleSystem {
   dispose() { this.clear(); }
 }
 
-function n(v, d = 0) { const x = typeof v === 'number' ? v : parseFloat(v); return Number.isFinite(x) ? x : d; }
+function n(v, d = 0) { const x = typeof v === 'number' ? v : typeof v === 'string' ? parseFloat(v) : NaN; return Number.isFinite(x) ? x : d; }
 function clampMag(x, m) { return x < -m ? -m : x > m ? m : x; }
 function norm(v, fallback) {
   const l = Math.hypot(v[0], v[1], v[2]);

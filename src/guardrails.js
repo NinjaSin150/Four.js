@@ -94,7 +94,7 @@ export function guardNamespace(ns) {
       // __proto__, toString…) are not Four.js API and must not leak through.
       if (key === '__proto__' || key === 'constructor' || key === 'prototype') return undefined;
       if (own(target, key)) {
-        if (TIPS[key]) tip(TIPS[key]);
+        if (own(TIPS, key)) tip(TIPS[key]);
         return target[key];
       }
       if (SILENT.has(key)) return undefined;
@@ -105,11 +105,11 @@ export function guardNamespace(ns) {
       }
       if (own(ALIASES, key) && own(target, ALIASES[key])) {
         const mapped = ALIASES[key];
-        tip(TIPS[key] || TIPS[mapped] ||
+        tip((own(TIPS, key) ? TIPS[key] : null) || (own(TIPS, mapped) ? TIPS[mapped] : null) ||
           `\`${key}\` is a Three.js name — Four.js maps it to \`${mapped}\` automatically.`);
         return target[mapped];
       }
-      if (TIPS[key]) { // known concept, not exported in this build
+      if (own(TIPS, key)) { // known concept, not exported in this build
         tip(`${TIPS[key]} (Not present in this build's namespace — check the version.)`);
         return undefined;
       }
@@ -123,6 +123,12 @@ export function guardNamespace(ns) {
       return undefined;
     },
     has(target, key) { return own(target, key) || own(ALIASES, key); },
+    // Namespace is read-only: writes/deletes never reach the target, so
+    // __proto__ assignment cannot swap its prototype and exports cannot
+    // be overwritten or deleted through the guard.
+    set() { return true; },
+    deleteProperty() { return true; },
+    defineProperty() { return true; },
   });
 }
 

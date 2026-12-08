@@ -10,7 +10,8 @@ export const RAD2DEG = 180 / Math.PI;
 /** Clamp v into [a,b] (bounds may be given in either order). NaN -> lower bound. */
 export const clamp = (v, a, b) => {
   const lo = a < b ? a : b, hi = a < b ? b : a;
-  return !(v >= lo) ? lo : v > hi ? hi : v;
+  const x = typeof v === 'number' ? v : NaN; // Symbol/BigInt/object -> NaN -> lo
+  return !(x >= lo) ? lo : x > hi ? hi : x;
 };
 export const clamp01 = (v) => clamp(v, 0, 1);
 export const fract = (v) => (Number.isFinite(v) ? v - Math.floor(v) : 0);
@@ -21,13 +22,14 @@ export function num(v, def = 0, min = -Infinity, max = Infinity) {
   const lo = Number.isNaN(min) ? -Infinity : min;
   const hi = Number.isNaN(max) ? Infinity : max;
   const d = Number.isFinite(def) ? def : 0;
-  const n = typeof v === 'number' ? v : parseFloat(v);
+  const n = typeof v === 'number' ? v : typeof v === 'string' ? parseFloat(v) : NaN;
   return clamp(Number.isFinite(n) ? n : d, lo, hi);
 }
 
 export const lerp = (a, b, t) => {
-  const x = num(a), y = num(b);
-  return x + (y - x) * clamp01(t);
+  const x = num(a), y = num(b), tt = clamp01(t);
+  const r = x * (1 - tt) + y * tt; // overflow-safe for huge endpoints
+  return Number.isFinite(r) ? r : x;
 };
 export const invLerp = (a, b, v) => {
   const d = num(b) - num(a);
@@ -71,7 +73,10 @@ export function vec3(v, def = [0, 0, 0], min = -Infinity, max = Infinity) {
   if (v && typeof v === 'object') {
     if ('x' in v || 'y' in v || 'z' in v) src = [v.x, v.y, v.z];
     else if (typeof v.length === 'number') src = v;
-    else if (typeof v[Symbol.iterator] === 'function') src = [...v];
+    else if (typeof v[Symbol.iterator] === 'function') {
+      src = []; const it = v[Symbol.iterator]();
+      for (let i = 0; i < 3; i++) { const n = it.next(); if (n.done) break; src.push(n.value); }
+    }
   }
   if (!src) return d;
   return [num(src[0], d[0], min, max), num(src[1], d[1], min, max), num(src[2], d[2], min, max)];
@@ -87,18 +92,23 @@ function quatParts(q, def) {
 export function quatNorm(q, def = [0, 0, 0, 1]) {
   const d = quatParts(def, [0, 0, 0, 1]);
   const dv = [num(d[0]), num(d[1]), num(d[2]), num(d[3], 1)];
-  const dl = Math.hypot(dv[0], dv[1], dv[2], dv[3]);
-  const fallback = dl >= EPS ? dv.map((c) => c / dl) : [0, 0, 0, 1];
+  const fallback = normScaled(dv) || [0, 0, 0, 1];
   const p = quatParts(q, null);
   if (!p) return fallback;
   const x = num(p[0], fallback[0]), y = num(p[1], fallback[1]);
   const z = num(p[2], fallback[2]), w = num(p[3], fallback[3]);
-  const l = Math.hypot(x, y, z, w);
-  if (l < EPS) return fallback;
-  return [x / l, y / l, z / l, w / l];
+  return normScaled([x, y, z, w]) || fallback;
 }
 
 const fin3 = (a) => [num(a?.[0]), num(a?.[1]), num(a?.[2])];
+/** Overflow-safe normalize (scale by max component before hypot). */
+const normScaled = (c) => {
+  const m = Math.max(...c.map((v) => Math.abs(v)));
+  if (!(m >= EPS)) return null;
+  const sc = c.map((v) => v / m);
+  const l = Math.hypot(...sc);
+  return sc.map((v) => v / l);
+};
 
 export const v3 = {
   add: (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]],
@@ -109,17 +119,13 @@ export const v3 = {
   cross: (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]],
   len: (a) => Math.hypot(a[0], a[1], a[2]),
   lenSq: (a) => a[0] * a[0] + a[1] * a[1] + a[2] * a[2],
-  norm: (a) => {
-    const x = num(a?.[0]), y = num(a?.[1]), z = num(a?.[2]);
-    const l = Math.hypot(x, y, z);
-    return l < EPS ? [0, 0, 0] : [x / l, y / l, z / l];
-  },
+  norm: (a) => normScaled(fin3(a)) || [0, 0, 0],
   lerp: (a, b, t) => [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)],
   dist: (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]),
   angle: (a, b) => {
-    const la = Math.hypot(a[0], a[1], a[2]), lb = Math.hypot(b[0], b[1], b[2]);
-    if (la < EPS || lb < EPS) return 0;
-    return Math.acos(clamp((a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) / (la * lb), -1, 1));
+    const na = normScaled(fin3(a)), nb = normScaled(fin3(b));
+    if (!na || !nb) return 0;
+    return Math.acos(clamp(na[0] * nb[0] + na[1] * nb[1] + na[2] * nb[2], -1, 1));
   },
   reflect: (a, n) => {
     const d = 2 * (a[0] * n[0] + a[1] * n[1] + a[2] * n[2]);
@@ -134,8 +140,13 @@ export const v3 = {
   min: (a, b) => [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.min(a[2], b[2])],
   max: (a, b) => [Math.max(a[0], b[0]), Math.max(a[1], b[1]), Math.max(a[2], b[2])],
   clampLength: (a, max) => {
-    const l = Math.hypot(a[0], a[1], a[2]), m = Math.max(0, num(max));
-    return l > m && l >= EPS ? [a[0] / l * m, a[1] / l * m, a[2] / l * m] : fin3(a);
+    const v = fin3(a), m = Math.max(0, num(max));
+    const mx = Math.max(Math.abs(v[0]), Math.abs(v[1]), Math.abs(v[2]));
+    if (!(mx >= EPS)) return v;
+    const l = mx * Math.hypot(v[0] / mx, v[1] / mx, v[2] / mx);
+    if (!(l > m)) return v;
+    const n = normScaled(v);
+    return n ? n.map((c) => c * m) : v;
   },
 };
 
@@ -160,11 +171,10 @@ export const m4 = {
     return o;
   },
   fromTRS(o, t, r, s) {
-    const tv = fin3(t);
-    const sv = [num(s?.[0], 1), num(s?.[1], 1), num(s?.[2], 1)];
-    let x = num(r?.[0]), y = num(r?.[1]), z = num(r?.[2]), w = num(r?.[3], 1);
-    const ql = Math.hypot(x, y, z, w);
-    if (ql < EPS) { x = y = z = 0; w = 1; } else { x /= ql; y /= ql; z /= ql; w /= ql; }
+    const tv = fin3(t).map((v) => clamp(v, -1e7, 1e7));
+    const sv = [num(s?.[0], 1, -1e6, 1e6), num(s?.[1], 1, -1e6, 1e6), num(s?.[2], 1, -1e6, 1e6)];
+    const qn = normScaled([num(r?.[0]), num(r?.[1]), num(r?.[2]), num(r?.[3], 1)]) || [0, 0, 0, 1];
+    let [x, y, z, w] = qn;
     const x2 = x + x, y2 = y + y, z2 = z + z;
     const xx = x * x2, xy = x * y2, xz = x * z2, yy = y * y2, yz = y * z2, zz = z * z2;
     const wx = w * x2, wy = w * y2, wz = w * z2;
@@ -182,14 +192,16 @@ export const m4 = {
    * Zero-scale axes fall back to an orthonormal completion, never NaN.
    */
   decompose(m) {
-    const position = [num(m?.[12]), num(m?.[13]), num(m?.[14])];
+    const position = [num(m?.[12], 0, -1e7, 1e7), num(m?.[13], 0, -1e7, 1e7), num(m?.[14], 0, -1e7, 1e7)];
     let c0 = [num(m?.[0]), num(m?.[1]), num(m?.[2])];
     let c1 = [num(m?.[4]), num(m?.[5]), num(m?.[6])];
     let c2 = [num(m?.[8]), num(m?.[9]), num(m?.[10])];
-    let sx = Math.hypot(...c0), sy = Math.hypot(...c1), sz = Math.hypot(...c2);
-    const det = v3.dot(c0, v3.cross(c1, c2));
-    if (det < 0) sx = -sx;
-    const basis = (c, s, fallback) => (Math.abs(s) >= EPS ? v3.scale(c, 1 / s) : fallback);
+    const colLen = (c) => { const m = Math.max(Math.abs(c[0]), Math.abs(c[1]), Math.abs(c[2]));
+      return m > 0 ? Math.min(1e6, m * Math.hypot(c[0] / m, c[1] / m, c[2] / m)) : 0; };
+    let sx = colLen(c0); const sy = colLen(c1), sz = colLen(c2);
+    const n0 = normScaled(c0), n1 = normScaled(c1), n2 = normScaled(c2);
+    if (n0 && n1 && n2 && v3.dot(n0, v3.cross(n1, n2)) < 0) sx = -sx;
+    const basis = (c, s, fallback) => (Math.abs(s) >= EPS ? normScaled(c) : fallback);
     let b0 = basis(c0, sx, null), b1 = basis(c1, sy, null), b2 = basis(c2, sz, null);
     // Complete any degenerate axis from the surviving ones (right-handed).
     if (!b0 && !b1 && !b2) { b0 = [1, 0, 0]; b1 = [0, 1, 0]; b2 = [0, 0, 1]; }
@@ -216,8 +228,8 @@ export const m4 = {
   perspective(o, fovY, aspect, near, far) {
     // Guard: aspect 0 / NaN and near >= far are the classic black-screen traps.
     const a = Number.isFinite(aspect) && aspect > 0.001 ? Math.min(aspect, 100) : 1;
-    const n = Number.isFinite(near) && near > 0 ? near : 0.1;
-    const f = Number.isFinite(far) && far > n + EPS ? far : n + 1000;
+    const n = clamp(Number.isFinite(near) && near > 0 ? near : 0.1, 1e-4, 1e6);
+    const f = clamp(Number.isFinite(far) && far > n + EPS ? far : n + 1000, n + EPS, 1e7);
     const fovy = Number.isFinite(fovY) ? clamp(fovY, 0.05, Math.PI - 0.05) : Math.PI / 3;
     const t = 1 / Math.tan(fovy / 2);
     o.fill(0);
@@ -225,8 +237,9 @@ export const m4 = {
     return o;
   },
   ortho(o, l, r, b, t, n, f) {
-    let left = num(l, -1), right = num(r, 1), bottom = num(b, -1), top = num(t, 1);
-    let near = num(n, 0.1), far = num(f, 1000);
+    let left = num(l, -1, -1e7, 1e7), right = num(r, 1, -1e7, 1e7);
+    let bottom = num(b, -1, -1e7, 1e7), top = num(t, 1, -1e7, 1e7);
+    let near = num(n, 0.1, -1e7, 1e7), far = num(f, 1000, -1e7, 1e7);
     if (Math.abs(right - left) < EPS) { left -= 0.5; right += 0.5; }
     if (Math.abs(top - bottom) < EPS) { bottom -= 0.5; top += 0.5; }
     if (Math.abs(far - near) < EPS) far = near + 1;
@@ -237,12 +250,10 @@ export const m4 = {
     return o;
   },
   lookAt(o, eye, center, up) {
-    const e = vec3(eye), c = vec3(center);
-    let zx = e[0] - c[0], zy = e[1] - c[1], zz = e[2] - c[2];
-    let zl = Math.hypot(zx, zy, zz);
-    if (zl < EPS) { zx = 0; zy = 0; zz = 1; zl = 1; }
-    zx /= zl; zy /= zl; zz /= zl;
-    let u = vec3(up, [0, 1, 0]);
+    const e = vec3(eye, [0, 0, 0], -1e7, 1e7), c = vec3(center, [0, 0, 0], -1e7, 1e7);
+    const zn = normScaled([e[0] - c[0], e[1] - c[1], e[2] - c[2]]) || [0, 0, 1];
+    let [zx, zy, zz] = zn;
+    let u = normScaled(vec3(up, [0, 1, 0])) || [0, 1, 0];
     let xx = u[1] * zz - u[2] * zy, xy = u[2] * zx - u[0] * zz, xz = u[0] * zy - u[1] * zx;
     let xl = Math.hypot(xx, xy, xz);
     if (xl < EPS) { // up parallel to view dir: pick the least-aligned world axis
@@ -263,10 +274,12 @@ export const m4 = {
   },
   /** Inverse; singular / non-finite input yields identity (never NaN). Alias-safe. */
   invert(o, a) {
-    const a00 = a[0], a01 = a[1], a02 = a[2], a03 = a[3];
-    const a10 = a[4], a11 = a[5], a12 = a[6], a13 = a[7];
-    const a20 = a[8], a21 = a[9], a22 = a[10], a23 = a[11];
-    const a30 = a[12], a31 = a[13], a32 = a[14], a33 = a[15];
+    if (!a || typeof a.length !== 'number' || a.length < 16) { m4.identity(o); return o; }
+    const A = Array.from({ length: 16 }, (_, i) => num(a[i]));
+    const a00 = A[0], a01 = A[1], a02 = A[2], a03 = A[3];
+    const a10 = A[4], a11 = A[5], a12 = A[6], a13 = A[7];
+    const a20 = A[8], a21 = A[9], a22 = A[10], a23 = A[11];
+    const a30 = A[12], a31 = A[13], a32 = A[14], a33 = A[15];
     const b00 = a00 * a11 - a01 * a10, b01 = a00 * a12 - a02 * a10;
     const b02 = a00 * a13 - a03 * a10, b03 = a01 * a12 - a02 * a11;
     const b04 = a01 * a13 - a03 * a11, b05 = a02 * a13 - a03 * a12;
@@ -296,7 +309,8 @@ export const m4 = {
   },
   /** Transpose; alias-safe (o may be a). */
   transpose(o, a) {
-    if (o !== a) o.set(a);
+    if (!a || typeof a.length !== 'number' || a.length < 16) { m4.identity(o); return o; }
+    if (o !== a) for (let i = 0; i < 16; i++) o[i] = num(a[i]);
     for (let i = 0; i < 4; i++) for (let j = i + 1; j < 4; j++) {
       const tmp = o[i * 4 + j]; o[i * 4 + j] = o[j * 4 + i]; o[j * 4 + i] = tmp;
     }
@@ -417,7 +431,7 @@ export const quat = {
 
 /* ---------------- curves ---------------- */
 
-const cleanPoints = (points) => (Array.isArray(points) ? points.map((p) => vec3(p)) : []);
+const cleanPoints = (points) => (Array.isArray(points) ? points.slice(0, 4096).map((p) => vec3(p, [0, 0, 0], -1e7, 1e7)) : []);
 
 /** One Catmull-Rom segment: point between p1 and p2, guided by p0/p3.
  *  tension 0.5 is the classic curve; 0 is straight lines, 1 is loose. */
@@ -469,7 +483,7 @@ export function sampleCatmullRom(points, segments = 32, opts = {}) {
 
 /** Bezier point for any number of control points (de Casteljau). */
 export function bezierPoint(points, t) {
-  let pts = cleanPoints(points);
+  let pts = cleanPoints(points).slice(0, 1024);
   if (!pts.length) return [0, 0, 0];
   const tt = clamp01(t);
   while (pts.length > 1) {
@@ -557,7 +571,7 @@ export const easing = Easing;
 /** Normalized Gribb-Hartmann frustum planes from a column-major view-projection.
  *  Non-finite input yields pass-through planes (culling off, scene still draws). */
 export function frustumPlanes(vp) {
-  if (!vp || vp.length < 16 || ![...vp].every(Number.isFinite)) {
+  if (!vp || typeof vp.length !== 'number' || vp.length < 16 || !Array.from({ length: 16 }, (_, i) => vp[i]).every(Number.isFinite)) {
     return Array.from({ length: 6 }, () => [0, 0, 0, 1]);
   }
   const p = [];
@@ -578,6 +592,7 @@ export function aabbInFrustum(planes, lo, hi) {
   const a = vec3(lo), b = vec3(hi);
   const mn = v3.min(a, b), mx = v3.max(a, b);
   for (const pl of planes) {
+    if (!pl || typeof pl.length !== 'number' || pl.length < 4) continue;
     const x = pl[0] > 0 ? mx[0] : mn[0];
     const y = pl[1] > 0 ? mx[1] : mn[1];
     const z = pl[2] > 0 ? mx[2] : mn[2];
@@ -726,7 +741,7 @@ export function colorToRGB(c, def = [0.8, 0.8, 0.8]) {
     if (/^[0-9a-f]{6}$/.test(hex)) {
       return [parseInt(hex.slice(0, 2), 16) / 255, parseInt(hex.slice(2, 4), 16) / 255, parseInt(hex.slice(4, 6), 16) / 255];
     }
-    if (NAMED_COLORS[s]) return [...NAMED_COLORS[s]];
+    if (Object.hasOwn(NAMED_COLORS, s)) return [...NAMED_COLORS[s]];
   }
   return fallback;
 }

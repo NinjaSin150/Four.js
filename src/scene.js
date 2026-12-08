@@ -41,15 +41,16 @@ function scaleVec(v) {
 const posVec = (v) => vec3(v, [0, 0, 0], -1e6, 1e6);
 
 export class Entity {
-  constructor(props = {}) {
+  constructor(propsIn = {}) {
+    const props = propsIn && typeof propsIn === 'object' ? propsIn : {};
     this.id = NEXT_ID++;
-    this.name = props.name || 'Entity';
+    this.name = typeof props.name === 'string' && props.name ? props.name.slice(0, 200) : 'Entity';
     this.parent = props.parent ?? null;
     this.position = posVec(props.position);
     this.rotation = quatNorm(props.rotation, [0, 0, 0, 1]);
     this.scale = scaleVec(props.scale);
     this.visible = props.visible !== false;
-    this.collection = props.collection ? String(props.collection) : null;
+    this.collection = typeof props.collection === 'string' && props.collection ? props.collection.slice(0, 200) : null;
     this.mesh = props.mesh || null;       // { geo, material }
     this.light = props.light ? normalizeLight(props.light) : null;
     this.physics = props.physics || null;
@@ -207,7 +208,7 @@ export class Scene {
     this.time = 0;
     this.sky = { top: [0.18, 0.28, 0.42], bottom: [0.72, 0.78, 0.82], sun: [1, 0.96, 0.88], sunIntensity: 2.2, stars: 0 };
     this.fog = { density: 0.006, color: [0.65, 0.72, 0.78], height: 0.15 };
-    this.nameCounters = {};
+    this.nameCounters = Object.create(null);
     this._kids = null;
     this._gi = { probes: [], version: 0 };
     this.background = [0.06, 0.07, 0.09];
@@ -251,7 +252,7 @@ export class Scene {
     return e;
   }
   remove(idOrEntity) {
-    const id = typeof idOrEntity === 'object' ? idOrEntity.id : idOrEntity;
+    const id = idOrEntity && typeof idOrEntity === 'object' ? idOrEntity.id : idOrEntity;
     const e = this.entities.get(id);
     if (!e) return false;
     // detach children to root, preserving them
@@ -491,40 +492,69 @@ export class Scene {
   }
   _evaluateHierarchy() {
     const byParent = this._byParent();
-    const walk = (e, parentWorld, parentDirty) => {
-      const dirty = parentDirty || e._dirty;
-      if (dirty) {
-        m4.fromTRS(e.local, e.position, e.rotation, e.scale);
-        if (parentWorld) m4.mul(e.world, parentWorld, e.local);
-        else e.world.set(e.local);
-        e._dirty = false;
+    // Iterative walk: deep hierarchies and parent cycles must never
+    // stack-overflow the frame loop. `path` tracks the current ancestry
+    // chain so a cycle is cut, while shared descendants still evaluate.
+    const visited = new Set();
+    const walk = (root) => {
+      const path = new Set();
+      const stack = [{ e: root, parentWorld: null, parentDirty: false, exit: false }];
+      while (stack.length) {
+        const frame = stack.pop();
+        const { e } = frame;
+        if (frame.exit) { path.delete(e.id); continue; }
+        if (path.has(e.id) || visited.has(e.id)) continue; // cycle / done
+        path.add(e.id);
+        visited.add(e.id);
+        const dirty = frame.parentDirty || e._dirty;
+        if (dirty) {
+          m4.fromTRS(e.local, e.position, e.rotation, e.scale);
+          if (frame.parentWorld) m4.mul(e.world, frame.parentWorld, e.local);
+          else e.world.set(e.local);
+          e._dirty = false;
+        }
+        stack.push({ e, exit: true });
+        const kids = byParent.get(e.id);
+        if (kids) for (let i = kids.length - 1; i >= 0; i--) {
+          stack.push({ e: kids[i], parentWorld: e.world, parentDirty: dirty, exit: false });
+        }
       }
-      const kids = byParent.get(e.id);
-      if (kids) for (const c of kids) walk(c, e.world, dirty);
     };
+    // Only true roots start a walk (parentless, or parent missing from
+    // the scene). Walking every added entity as a root made hierarchy
+    // evaluation O(n^2) on chains.
     for (const id of this.roots) {
       const e = this.entities.get(id);
-      if (e) walk(e, null, false);
+      if (e && (e.parent == null || !this.entities.has(e.parent))) walk(e);
     }
-    // Entities whose parent id is not a root-reachable entity (parent
-    // set by hand before adding, or parent removed) still get matrices.
+    // Anything still unvisited sits in a parent cycle (no root reaches
+    // it); walk it once so it still gets a finite matrix.
     for (const e of this.entities.values()) {
-      if (e.parent != null && !this.entities.has(e.parent)) walk(e, null, false);
+      if (!visited.has(e.id)) walk(e);
     }
   }
   /** Force-refresh world matrices for an entity and its descendants. */
   _recomputeSubtree(entity) {
     const byParent = this._byParent();
     const parent = entity.parent != null ? this.entities.get(entity.parent) : null;
-    const walk = (e, parentWorld) => {
+    const path = new Set();
+    const stack = [{ e: entity, parentWorld: parent ? parent.world : null, exit: false }];
+    while (stack.length) {
+      const frame = stack.pop();
+      const { e } = frame;
+      if (frame.exit) { path.delete(e.id); continue; }
+      if (path.has(e.id)) continue; // parent cycle guard
+      path.add(e.id);
       m4.fromTRS(e.local, e.position, e.rotation, e.scale);
-      if (parentWorld) m4.mul(e.world, parentWorld, e.local);
+      if (frame.parentWorld) m4.mul(e.world, frame.parentWorld, e.local);
       else e.world.set(e.local);
       e._dirty = false;
+      stack.push({ e, exit: true });
       const kids = byParent.get(e.id);
-      if (kids) for (const c of kids) walk(c, e.world);
-    };
-    walk(entity, parent ? parent.world : null);
+      if (kids) for (let i = kids.length - 1; i >= 0; i--) {
+        stack.push({ e: kids[i], parentWorld: e.world, exit: false });
+      }
+    }
   }
   /** World-space AABB from geometry bounds + world matrix. */
   worldAABB(e) {
@@ -533,7 +563,9 @@ export class Scene {
     // Animated rigs: use dynamic skinned bounds so fighters are never
     // falsely frustum-culled mid-jump or mid-combo.
     const rb = e.rig?.bounds;
-    const [lo, hi] = rb && rb.min && rb.max ? [rb.min, rb.max] : g.aabb;
+    const raw = rb && rb.min && rb.max ? [rb.min, rb.max] : g.aabb;
+    if (!Array.isArray(raw) || !Array.isArray(raw[0]) || !Array.isArray(raw[1])) return null;
+    const lo = vec3(raw[0], [0, 0, 0], -1e7, 1e7), hi = vec3(raw[1], [0, 0, 0], -1e7, 1e7);
     const out = [[Infinity, Infinity, Infinity], [-Infinity, -Infinity, -Infinity]];
     for (let i = 0; i < 8; i++) {
       const p = m4.transformPoint(e.world, [
@@ -551,17 +583,18 @@ export class Scene {
     const probes = [];
     const add = (pos, color, radius) => {
       if (probes.length >= 8) return;
-      probes.push({ pos: vec3(pos), color: color.map((c) => Math.min(8, Math.max(0, c))), radius: num(radius, 6, 0.5, 80) });
+      probes.push({ pos: vec3(pos), color: vec3(color).map((c) => Math.min(8, Math.max(0, c))), radius: num(radius, 6, 0.5, 80) });
     };
     for (const e of this.entities.values()) {
       if (!e.visible) continue;
       if (e.light && (e.light.type === 'point' || e.light.type === 'spot')) {
-        add(m4.transformPoint(e.world, [0, 0, 0]), e.light.color.map((c) => c * e.light.intensity * 0.06), e.light.range || 12);
+        add(m4.transformPoint(e.world, [0, 0, 0]), vec3(e.light.color, [1, 1, 1]).map((c) => c * num(e.light.intensity, 1, 0, 1e5) * 0.06), e.light.range || 12);
       }
       const m = e.mesh?.material;
-      if (m && m.emissiveIntensity > 0.2) {
-        const lum = m.emissive[0] + m.emissive[1] + m.emissive[2];
-        if (lum > 0.05) add(m4.transformPoint(e.world, [0, 0, 0]), m.emissive.map((c) => c * m.emissiveIntensity * 0.5), 7);
+      if (m && num(m.emissiveIntensity) > 0.2) {
+        const em = vec3(m.emissive);
+        const lum = em[0] + em[1] + em[2];
+        if (lum > 0.05) add(m4.transformPoint(e.world, [0, 0, 0]), em.map((c) => c * num(m.emissiveIntensity, 0, 0, 1024) * 0.5), 7);
       }
     }
     this._gi.probes = probes;

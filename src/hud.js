@@ -40,7 +40,7 @@ export class HUD {
         letter-spacing:.16em;font-size:11px;">
         <span style="color:${accent};font-weight:700">FOUR.JS</span>
         <span style="opacity:.55">//</span>
-        <span data-title style="opacity:.85">${esc(this.opts.title || 'REALTIME ENGINE')}</span>
+        <span data-title style="opacity:.85">${esc(String(this.opts.title || 'REALTIME ENGINE').slice(0, 200))}</span>
       </div>
       <div data-stats style="position:absolute;left:16px;bottom:14px;padding:9px 12px;${glass}
         font-size:11px;line-height:1.65;min-width:150px;">
@@ -75,7 +75,8 @@ export class HUD {
   }
   _helpHtml() {
     const h = this.opts.help;
-    const lines = Array.isArray(h) ? h : String(h || 'drag orbit · wheel zoom\nACES · GI · LOD · DRS').split('\n');
+    const lines = Array.isArray(h) ? h
+      : String(h || 'drag orbit · wheel zoom\nACES · GI · LOD · DRS').slice(0, 4096).split('\n');
     // Cap hostile/huge help text so it cannot blow up the DOM.
     return lines.slice(0, 12).map((l) => esc(String(l ?? '').slice(0, 200))).join('<br>');
   }
@@ -84,7 +85,7 @@ export class HUD {
   update(stats, quality, resScale) {
     stats = stats && typeof stats === 'object' ? stats : {};
     // Sample every call so the graph stays smooth; DOM writes are throttled.
-    const fps = Number.isFinite(stats.fps) ? stats.fps : 0;
+    const fps = Number.isFinite(stats.fps) ? Math.min(1000, Math.max(0, stats.fps)) : 0;
     if (fps > 0) {
       if (this._histN < this._history.length) this._history[this._histN++] = fps;
       else { this._history.copyWithin(0, 1); this._history[this._history.length - 1] = fps; }
@@ -97,7 +98,7 @@ export class HUD {
     q.fps.textContent = String(Math.round(fps));
     q.fps.style.color = fps >= 50 ? '#7dffb0' : fps >= 30 ? '#ffd166' : '#ff6e6e';
     q.ms.textContent = fps > 0 ? `${(1000 / fps).toFixed(1)} ms` : '— ms';
-    q.res.textContent = `${(Number.isFinite(resScale) ? resScale : 1).toFixed(2)}x`;
+    q.res.textContent = `${(Number.isFinite(resScale) ? Math.min(8, Math.max(0, resScale)) : 1).toFixed(2)}x`;
     q.dc.textContent = formatNum(stats.drawCalls || 0);
     q.tris.textContent = formatNum(stats.tris || 0);
     q.inst.textContent = formatNum(stats.instances || 0);
@@ -108,7 +109,7 @@ export class HUD {
     }
     const label = String(quality || 'HIGH').toUpperCase().slice(0, 16);
     q.quality.textContent = label;
-    q.quality.style.color = QUALITY_COLORS[label] || '#ffd166';
+    q.quality.style.color = Object.hasOwn(QUALITY_COLORS, label) ? QUALITY_COLORS[label] : '#ffd166';
     this._drawGraph();
   }
   _drawGraph() {

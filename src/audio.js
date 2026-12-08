@@ -3,11 +3,11 @@
 // Headless-safe: with no window/AudioContext every method is a quiet no-op.
 
 const clamp01 = (v, d = 0) => {
-  const x = typeof v === 'number' ? v : parseFloat(v);
+  const x = typeof v === 'number' ? v : typeof v === 'string' ? parseFloat(v) : NaN;
   return Number.isFinite(x) ? Math.min(1, Math.max(0, x)) : d;
 };
 const midi = (m) => 440 * Math.pow(2, (m - 69) / 12);
-const fin = (v, d) => { const x = typeof v === 'number' ? v : parseFloat(v); return Number.isFinite(x) ? x : d; };
+const fin = (v, d) => { const x = typeof v === 'number' ? v : typeof v === 'string' ? parseFloat(v) : NaN; return Number.isFinite(x) ? x : d; };
 const clampN = (v, d, lo, hi) => Math.min(hi, Math.max(lo, fin(v, d)));
 const OSC_TYPES = new Set(['sine', 'square', 'sawtooth', 'triangle']);
 const FILTER_TYPES = new Set(['lowpass', 'highpass', 'bandpass', 'notch', 'peaking', 'lowshelf', 'highshelf', 'allpass']);
@@ -112,9 +112,9 @@ export class AudioEngine {
   }
   toggleMute() { return this.setMuted(!this.muted); }
   _vol(key, d) { if (!this.volumes || typeof this.volumes !== 'object') this.volumes = { master: 0.65, sfx: 0.9, music: 0.45 }; return clamp01(this.volumes[key], d); }
-  setVolume(v) { this.volumes.master = clamp01(v, this._vol('master', 0.65)); if (!this.muted && this.master) try { this.master.gain.value = this.volumes.master; } catch { /* closing */ } }
-  setSfxVolume(v) { this.volumes.sfx = clamp01(v, this._vol('sfx', 0.9)); if (this.sfxBus) try { this.sfxBus.gain.value = this.volumes.sfx; } catch { /* closing */ } }
-  setMusicVolume(v) { this.volumes.music = clamp01(v, this._vol('music', 0.45)); if (this.musicBus) try { this.musicBus.gain.value = this.volumes.music; } catch { /* closing */ } }
+  setVolume(v) { const cur = this._vol('master', 0.65); this.volumes.master = clamp01(v, cur); if (!this.muted && this.master) try { this.master.gain.value = this.volumes.master; } catch { /* closing */ } }
+  setSfxVolume(v) { const cur = this._vol('sfx', 0.9); this.volumes.sfx = clamp01(v, cur); if (this.sfxBus) try { this.sfxBus.gain.value = this.volumes.sfx; } catch { /* closing */ } }
+  setMusicVolume(v) { const cur = this._vol('music', 0.45); this.volumes.music = clamp01(v, cur); if (this.musicBus) try { this.musicBus.gain.value = this.volumes.music; } catch { /* closing */ } }
   /** Live music layer control: 0 sparse, 1 full. Safe before music starts. */
   setIntensity(v) { this.intensity = clamp01(v, clamp01(this.intensity, 0.7)); }
   _noiseBuf(dur = 1) {
@@ -165,7 +165,7 @@ export class AudioEngine {
     const delay = clampN(o.delay, 0, 0, 10);
     const { bus, pan = 0, send = 0, echo = 0 } = o;
     const detune = clampN(o.detune, 0, -4800, 4800);
-    const lowpass = o.lowpass > 0 ? clampN(o.lowpass, 0, 20, maxF) : 0;
+    const lowpass = fin(o.lowpass, 0) > 0 ? clampN(o.lowpass, 0, 20, maxF) : 0;
     try {
     const t0 = this.ctx.currentTime + delay;
     const osc = this.ctx.createOscillator();

@@ -92,7 +92,8 @@ const RENDER_MODES = {
 /** Normalize a render-mode name/alias; returns null for anything unrecognized. */
 export function normalizeRenderMode(mode) {
   if (typeof mode !== 'string') return null;
-  return RENDER_MODES[mode.trim().toLowerCase()] || null;
+  const key = mode.trim().toLowerCase();
+  return Object.hasOwn(RENDER_MODES, key) ? RENDER_MODES[key] : null;
 }
 
 export function detectGPU(gl) {
@@ -153,7 +154,7 @@ export class Engine {
     }
     this.adaptive = opts.adaptive !== false;
     this.quality = typeof opts.quality === 'string' ? opts.quality.trim().toLowerCase() : opts.quality || this.gpu.tier;
-    if (!PRESETS[this.quality]) this.quality = 'high';
+    if (!Object.hasOwn(PRESETS, this.quality)) this.quality = 'high';
     this.preset = { ...PRESETS[this.quality] };
     this._baseScale = this.preset.resolutionScale;
     this._scale = this._baseScale;
@@ -328,7 +329,7 @@ export class Engine {
    */
   setQuality(q) {
     const name = typeof q === 'string' ? q.trim().toLowerCase() : q;
-    if (!PRESETS[name]) { this.log(`Unknown quality "${q}" — use low, medium, high, ultra, performance or cinematic.`, 'warn'); return this; }
+    if (!Object.hasOwn(PRESETS, name)) { this.log(`Unknown quality "${q}" — use low, medium, high, ultra, performance or cinematic.`, 'warn'); return this; }
     this.quality = name;
     this.preset = { ...PRESETS[name] };
     this._qualityLocked = true;

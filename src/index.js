@@ -60,14 +60,16 @@ export function createScene() {
 }
 
 // ---------- Three.js-shaped compatibility classes ----------
+const V3_MAX = 1e15; // finite guarantee: huge math clamps, never Infinity
+const v3num = (v) => num(v, 0, -V3_MAX, V3_MAX);
 export class Vector3 {
-  constructor(x = 0, y = 0, z = 0) { this.x = num(x); this.y = num(y); this.z = num(z); }
-  set(x, y, z) { this.x = num(x); this.y = num(y); this.z = num(z); return this; }
-  copy(v) { this.x = num(v?.x); this.y = num(v?.y); this.z = num(v?.z); return this; }
+  constructor(x = 0, y = 0, z = 0) { this.x = v3num(x); this.y = v3num(y); this.z = v3num(z); }
+  set(x, y, z) { this.x = v3num(x); this.y = v3num(y); this.z = v3num(z); return this; }
+  copy(v) { this.x = v3num(v?.x); this.y = v3num(v?.y); this.z = v3num(v?.z); return this; }
   clone() { return new Vector3(this.x, this.y, this.z); }
-  add(v) { this.x += num(v?.x); this.y += num(v?.y); this.z += num(v?.z); return this; }
-  sub(v) { this.x -= num(v?.x); this.y -= num(v?.y); this.z -= num(v?.z); return this; }
-  multiplyScalar(s) { const k = num(s, 1); this.x *= k; this.y *= k; this.z *= k; return this; }
+  add(v) { this.x = v3num(this.x + v3num(v?.x)); this.y = v3num(this.y + v3num(v?.y)); this.z = v3num(this.z + v3num(v?.z)); return this; }
+  sub(v) { this.x = v3num(this.x - v3num(v?.x)); this.y = v3num(this.y - v3num(v?.y)); this.z = v3num(this.z - v3num(v?.z)); return this; }
+  multiplyScalar(s) { const k = num(s, 1, -V3_MAX, V3_MAX); this.x = v3num(this.x * k); this.y = v3num(this.y * k); this.z = v3num(this.z * k); return this; }
   length() { return Math.hypot(this.x, this.y, this.z); }
   normalize() { const l = this.length() || 1; return this.multiplyScalar(1 / l); }
   toArray() { return [this.x, this.y, this.z]; }

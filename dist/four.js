@@ -919,7 +919,7 @@ function geo(positions, normals, uvs, indices, skin = null) {
   let x0 = Infinity, y0 = Infinity, z0 = Infinity, x1 = -Infinity, y1 = -Infinity, z1 = -Infinity;
   for (let i = 0; i < vCount; i++) {
     const o = i * 3;
-    const x = num(positions[o]), y = num(positions[o + 1]), z = num(positions[o + 2]);
+    const x = coord(positions[o]), y = coord(positions[o + 1]), z = coord(positions[o + 2]);
     pos[o] = x;
     pos[o + 1] = y;
     pos[o + 2] = z;
@@ -943,8 +943,8 @@ function geo(positions, normals, uvs, indices, skin = null) {
     nor[o] = nx;
     nor[o + 1] = ny;
     nor[o + 2] = nz;
-    uv[i * 2] = num(uvs?.[i * 2]);
-    uv[i * 2 + 1] = num(uvs?.[i * 2 + 1]);
+    uv[i * 2] = num(uvs?.[i * 2], 0, -1e6, 1e6);
+    uv[i * 2 + 1] = num(uvs?.[i * 2 + 1], 0, -1e6, 1e6);
   }
   const cleanIdx = [];
   const srcIdx = indices || [];
@@ -1797,12 +1797,13 @@ function edgesFromIndices(indices) {
   }
   return new Uint32Array(out);
 }
-var MAX_SKIN_BONES, dim, segInt, sub3, cross3, dot3, tubeGeometry, GENERATORS;
+var MAX_SKIN_BONES, dim, coord, segInt, sub3, cross3, dot3, tubeGeometry, GENERATORS;
 var init_geometry = __esm({
   "src/geometry.js"() {
     init_math();
     MAX_SKIN_BONES = 64;
-    dim = (v, def) => Math.abs(num(v, def));
+    dim = (v, def) => Math.min(Math.abs(num(v, def)), 1e6);
+    coord = (v) => num(v, 0, -1e30, 1e30);
     segInt = (v, def, min, max) => clamp(Math.round(num(v, def)), min, max);
     sub3 = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
     cross3 = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
@@ -2483,6 +2484,18 @@ function matMul(a, b) {
 function identityInto(o) {
   return m4.identity(o);
 }
+function putBoxPoint(m, off, out) {
+  if (!finite2(off[0]) || !finite2(off[1]) || !finite2(off[2])) return;
+  const w = m[3] * off[0] + m[7] * off[1] + m[11] * off[2] + m[15] || 1;
+  const x = (m[0] * off[0] + m[4] * off[1] + m[8] * off[2] + m[12]) / w;
+  const y = (m[1] * off[0] + m[5] * off[1] + m[9] * off[2] + m[13]) / w;
+  const z = (m[2] * off[0] + m[6] * off[1] + m[10] * off[2] + m[14]) / w;
+  if (finite2(x) && finite2(y) && finite2(z)) {
+    out[0] = x;
+    out[1] = y;
+    out[2] = z;
+  }
+}
 function rawXYZ(v) {
   if (v === void 0 || v === null) return null;
   if (isObj(v) && "x" in v) return [v.x, v.y, v.z];
@@ -2623,8 +2636,9 @@ function normalizeSkinWeights(skinIndices, skinWeights, boneCount) {
       note(`vertex ${v}: no bones to skin to`);
       continue;
     }
-    const merged = [];
+    const slots = [];
     let firstValid = -1;
+    let maxW = 0;
     for (let s = 0; s < 4; s++) {
       const rawI = idxIn[v * 4 + s];
       const rawW = wIn[v * 4 + s];
@@ -2649,17 +2663,23 @@ function normalizeSkinWeights(skinIndices, skinWeights, boneCount) {
       }
       if (idx >= 0 && firstValid < 0) firstValid = idx;
       if (idx < 0 || w <= 0) continue;
-      const hit = merged.find((m) => m[0] === idx);
-      if (hit) hit[1] += w;
-      else merged.push([idx, w]);
+      slots.push([idx, w]);
+      if (w > maxW) maxW = w;
     }
-    let sum = 0;
-    for (const m of merged) sum += m[1];
-    if (sum <= EPS) {
+    if (!slots.length || !(maxW > 0)) {
       note(`vertex ${v}: zero-sum weights, pinned to bone ${firstValid >= 0 ? firstValid : 0}`);
       indices[v * 4] = firstValid >= 0 ? firstValid : 0;
       weights[v * 4] = 1;
       continue;
+    }
+    const merged = [];
+    let sum = 0;
+    for (const [idx, w] of slots) {
+      const sw = w / maxW;
+      const hit = merged.find((m) => m[0] === idx);
+      if (hit) hit[1] += sw;
+      else merged.push([idx, sw]);
+      sum += sw;
     }
     for (let s = 0; s < Math.min(4, merged.length); s++) {
       indices[v * 4 + s] = merged[s][0];
@@ -2732,6 +2752,14 @@ var init_rig = __esm({
         return this.worldMatrix;
       }
       resetPose() {
+        const quiet = () => {
+        };
+        if (!Array.isArray(this.bindPosition) || this.bindPosition.length < 3) this.bindPosition = sanitizePosition(this.bindPosition, this.name, quiet);
+        if (!Array.isArray(this.bindRotation) || this.bindRotation.length < 4) this.bindRotation = sanitizeRotation(this.bindRotation, this.name, quiet);
+        if (!Array.isArray(this.bindScale) || this.bindScale.length < 3) this.bindScale = sanitizeScale(this.bindScale, this.name, quiet);
+        if (!Array.isArray(this.position)) this.position = [0, 0, 0];
+        if (!Array.isArray(this.rotation)) this.rotation = [0, 0, 0, 1];
+        if (!Array.isArray(this.scale)) this.scale = [1, 1, 1];
         for (let i = 0; i < 3; i++) {
           this.position[i] = this.bindPosition[i];
           this.scale[i] = this.bindScale[i];
@@ -2744,6 +2772,9 @@ var init_rig = __esm({
         if (!isObj(pose)) return this;
         const quiet = () => {
         };
+        if (!Array.isArray(this.position)) this.position = sanitizePosition(this.position, this.name, quiet);
+        if (!Array.isArray(this.rotation)) this.rotation = sanitizeRotation(this.rotation, this.name, quiet);
+        if (!Array.isArray(this.scale)) this.scale = sanitizeScale(this.scale, this.name, quiet);
         if ("position" in pose || "translation" in pose) {
           const v = pose.position ?? pose.translation;
           if (isObj(v) && finite2(v[0]) && finite2(v[1]) && finite2(v[2])) {
@@ -2805,7 +2836,7 @@ var init_rig = __esm({
         this._boneMap = /* @__PURE__ */ new Map();
         this._rootMatrix = identityInto(M4());
         this._rootWarned = false;
-        this._boundsScratch = new Float32Array(0);
+        this._boundsScratch = new Float64Array(0);
         try {
           this._build(isObj(opts) ? opts : {});
         } catch (e) {
@@ -3071,7 +3102,7 @@ var init_rig = __esm({
         if (!min.every(finite2)) return;
         this.bounds.min = min;
         this.bounds.max = max;
-        this.bounds.center = min.map((n2, k) => (n2 + max[k]) / 2);
+        this.bounds.center = min.map((n2, k) => n2 / 2 + max[k] / 2);
         this.bounds.radius = Math.hypot(max[0] - min[0], max[1] - min[1], max[2] - min[2]) / 2;
       }
       get boneCount() {
@@ -3084,10 +3115,11 @@ var init_rig = __esm({
       }
       /** Index of a bone name (or a valid index passed through), else -1. */
       boneIndex(nameOrIndex) {
+        if (!Array.isArray(this.bones)) return -1;
         if (typeof nameOrIndex === "number") {
           return Number.isInteger(nameOrIndex) && nameOrIndex >= 0 && nameOrIndex < this.bones.length ? nameOrIndex : -1;
         }
-        if (typeof nameOrIndex === "string" && this._boneMap.has(nameOrIndex)) {
+        if (typeof nameOrIndex === "string" && this._boneMap instanceof Map && this._boneMap.has(nameOrIndex)) {
           return this._boneMap.get(nameOrIndex);
         }
         if (nameOrIndex instanceof Bone) {
@@ -3109,7 +3141,7 @@ var init_rig = __esm({
         for (const key of keys) {
           const entry = pose[key];
           if (entry === null || entry === void 0) continue;
-          const bone = typeof key === "string" && this._boneMap.has(key) ? this.bones[this._boneMap.get(key)] : this.getBone(key);
+          const bone = typeof key === "string" && this._boneMap instanceof Map && this._boneMap.has(key) ? this.bones[this._boneMap.get(key)] : this.getBone(key);
           if (!bone) {
             this._warn(`setPose: unknown bone "${key}", skipped`);
             continue;
@@ -3119,6 +3151,9 @@ var init_rig = __esm({
             continue;
           }
           const warn4 = (m) => this._warn(m);
+          if (!Array.isArray(bone.position)) bone.position = sanitizePosition(bone.position, bone.name, warn4);
+          if (!Array.isArray(bone.rotation)) bone.rotation = sanitizeRotation(bone.rotation, bone.name, warn4);
+          if (!Array.isArray(bone.scale)) bone.scale = sanitizeScale(bone.scale, bone.name, warn4);
           if ("position" in entry || "translation" in entry) {
             const v = entry.position ?? entry.translation;
             if (isObj(v) && finite2(v[0]) && finite2(v[1]) && finite2(v[2])) {
@@ -3153,15 +3188,22 @@ var init_rig = __esm({
       /** Current pose as { boneName: { position, rotation, scale } } copies. */
       getPose() {
         const out = {};
-        for (const b of this.bones) {
-          const entry = { position: [...b.position], rotation: [...b.rotation], scale: [...b.scale] };
+        for (const b of Array.isArray(this.bones) ? this.bones : []) {
+          if (!b || typeof b.name !== "string") continue;
+          const entry = {
+            position: Array.isArray(b.position) ? [...b.position] : [0, 0, 0],
+            rotation: Array.isArray(b.rotation) ? [...b.rotation] : [0, 0, 0, 1],
+            scale: Array.isArray(b.scale) ? [...b.scale] : [1, 1, 1]
+          };
           if (b.name === "__proto__") Object.defineProperty(out, b.name, { value: entry, writable: true, enumerable: true, configurable: true });
           else out[b.name] = entry;
         }
         return out;
       }
       resetPose() {
-        for (const b of this.bones) b.resetPose();
+        for (const b of Array.isArray(this.bones) ? this.bones : []) {
+          if (b && typeof b.resetPose === "function") b.resetPose();
+        }
         return this.update();
       }
       /**
@@ -3170,25 +3212,81 @@ var init_rig = __esm({
        * rig (null resets it to identity; omitting it keeps the last one).
        * Returns this.
        */
+      /** Ensure this.order is a permutation of bone indices; rebuild it
+       *  (parents first, cycles appended) when it was mutated or bones were
+       *  added/removed externally, instead of silently leaving stale matrices. */
+      _validateOrder() {
+        const n2 = this.bones.length;
+        if (Array.isArray(this.order) && this.order.length === n2) {
+          if (!(this._orderStamp instanceof Int32Array) || this._orderStamp.length < n2) {
+            this._orderStamp = new Int32Array(n2);
+            this._orderGen = 0;
+          }
+          const gen = ++this._orderGen;
+          if (gen >= 2147483647) {
+            this._orderStamp.fill(0);
+            this._orderGen = 1;
+          }
+          let ok = true;
+          for (const i of this.order) {
+            if (!Number.isInteger(i) || i < 0 || i >= n2 || this._orderStamp[i] === this._orderGen) {
+              ok = false;
+              break;
+            }
+            this._orderStamp[i] = this._orderGen;
+          }
+          if (ok) return;
+        }
+        const children = this.bones.map(() => []);
+        const roots = [];
+        this.bones.forEach((b, i) => {
+          const p = b?.parentIndex;
+          if (Number.isInteger(p) && p >= 0 && p < n2 && p !== i) children[p].push(i);
+          else roots.push(i);
+        });
+        const order = [];
+        const stack = roots.reverse();
+        const placed = new Uint8Array(n2);
+        while (stack.length) {
+          const i = stack.pop();
+          if (placed[i]) continue;
+          placed[i] = 1;
+          order.push(i);
+          const kids = children[i];
+          for (let k = kids.length - 1; k >= 0; k--) stack.push(kids[k]);
+        }
+        for (let i = 0; i < n2; i++) if (!placed[i]) order.push(i);
+        this.order = order;
+      }
       update(rootMatrix) {
+        if (!isObj(this._rootMatrix) || this._rootMatrix.length < 16) {
+          this._rootMatrix = identityInto(M4());
+        }
         if (rootMatrix !== void 0) {
           if (rootMatrix === null) {
             identityInto(this._rootMatrix);
             this._rootWarned = false;
-          } else if (isObj(rootMatrix) && rootMatrix.length >= 16 && (() => {
-            for (let i = 0; i < 16; i++) if (!finite2(rootMatrix[i])) return false;
-            return true;
-          })()) {
-            for (let i = 0; i < 16; i++) this._rootMatrix[i] = rootMatrix[i];
-            this._rootWarned = false;
+          } else if (isObj(rootMatrix) && rootMatrix.length >= 16) {
+            let rootOk = true;
+            for (let i = 0; i < 16; i++) if (!finite2(rootMatrix[i])) {
+              rootOk = false;
+              break;
+            }
+            if (rootOk) {
+              for (let i = 0; i < 16; i++) this._rootMatrix[i] = rootMatrix[i];
+              this._rootWarned = false;
+            } else if (!this._rootWarned) {
+              this._warn("update: invalid rootMatrix ignored, keeping previous");
+              this._rootWarned = true;
+            }
           } else if (!this._rootWarned) {
             this._warn("update: invalid rootMatrix ignored, keeping previous");
             this._rootWarned = true;
           }
         }
         if (!Array.isArray(this.bones)) this.bones = [];
-        if (!Array.isArray(this.order)) this.order = this.bones.map((b) => b.index);
-        if (!(this.skinMatrices instanceof Float32Array) || this.skinMatrices.length < this.bones.length * 16) {
+        this._validateOrder();
+        if (!(this.skinMatrices instanceof Float32Array) || this.skinMatrices.length !== this.bones.length * 16) {
           this.skinMatrices = new Float32Array(this.bones.length * 16);
         }
         for (const i of this.order) {
@@ -3223,9 +3321,20 @@ var init_rig = __esm({
             const s = bone.scale[k];
             bone.scale[k] = (s < 0 ? -1 : 1) * clamp(Math.abs(s), 1e-4, 1e6);
           }
+          for (const key of ["localMatrix", "worldMatrix", "skinMatrix", "inverseBindMatrix"]) {
+            const buf = bone[key];
+            if (!isObj(buf) || buf.length !== 16) bone[key] = identityInto(M4());
+          }
+          let ibmOk = true;
+          for (let k = 0; k < 16; k++) if (!finite2(bone.inverseBindMatrix[k])) {
+            ibmOk = false;
+            break;
+          }
+          if (!ibmOk) bone.inverseBindMatrix = identityInto(M4());
           m4.fromTRS(bone.localMatrix, bone.position, bone.rotation, bone.scale);
-          if (bone.parentIndex >= 0 && this.bones[bone.parentIndex]) {
-            m4.mul(bone.worldMatrix, this.bones[bone.parentIndex].worldMatrix, bone.localMatrix);
+          const parentBone = bone.parentIndex >= 0 ? this.bones[bone.parentIndex] : null;
+          if (parentBone && isObj(parentBone.worldMatrix) && parentBone.worldMatrix.length === 16) {
+            m4.mul(bone.worldMatrix, parentBone.worldMatrix, bone.localMatrix);
           } else {
             m4.mul(bone.worldMatrix, this._rootMatrix, bone.localMatrix);
           }
@@ -3235,7 +3344,7 @@ var init_rig = __esm({
         for (const list of [this.hitboxes, this.hurtboxes]) {
           if (!Array.isArray(list)) continue;
           for (const box of list) {
-            if (!box || typeof box !== "object" || !Array.isArray(box.offset) || !Array.isArray(box.position)) continue;
+            if (!box || typeof box !== "object" || !Array.isArray(box.offset) || box.offset.length < 3 || !Array.isArray(box.position) || box.position.length < 3) continue;
             const bone = this.bones[box.boneIndex];
             if (bone) this._updateBoxWorld(box, bone);
           }
@@ -3245,15 +3354,8 @@ var init_rig = __esm({
       /** Refresh a hit/hurt box's world shape from its bone (no allocation). */
       _updateBoxWorld(box, bone) {
         const m = bone.worldMatrix;
-        const put = (off, out) => {
-          if (!finite2(off[0]) || !finite2(off[1]) || !finite2(off[2])) return;
-          const w = m[3] * off[0] + m[7] * off[1] + m[11] * off[2] + m[15] || 1;
-          out[0] = (m[0] * off[0] + m[4] * off[1] + m[8] * off[2] + m[12]) / w;
-          out[1] = (m[1] * off[0] + m[5] * off[1] + m[9] * off[2] + m[13]) / w;
-          out[2] = (m[2] * off[0] + m[6] * off[1] + m[10] * off[2] + m[14]) / w;
-        };
-        put(box.offset, box.position);
-        if (box.shape === "capsule" && Array.isArray(box.offsetB) && Array.isArray(box.positionB)) put(box.offsetB, box.positionB);
+        putBoxPoint(m, box.offset, box.position);
+        if (box.shape === "capsule" && Array.isArray(box.offsetB) && box.offsetB.length >= 3 && Array.isArray(box.positionB) && box.positionB.length >= 3) putBoxPoint(m, box.offsetB, box.positionB);
         if (box.shape === "box" && Array.isArray(box.axes) && Array.isArray(box.worldHalfExtents) && Array.isArray(box.halfExtents) && box.axes.length >= 3 && box.axes.every((ax) => Array.isArray(ax) && ax.length >= 3)) {
           for (let c = 0; c < 3; c++) {
             const x = m[c * 4], y = m[c * 4 + 1], z = m[c * 4 + 2];
@@ -3336,6 +3438,8 @@ var init_rig = __esm({
         }
         radius = clamp(radius, 1e-3, 100);
         const offset = sanitizePosition(o.offset ?? o.position, `${kind}box on "${bone.name}"`, warn4);
+        if (!Array.isArray(this.hitboxes)) this.hitboxes = [];
+        if (!Array.isArray(this.hurtboxes)) this.hurtboxes = [];
         const list = kind === "hit" ? this.hitboxes : this.hurtboxes;
         if (list.length >= 4096) {
           const msg = `attach${kind === "hit" ? "Hitbox" : "Hurtbox"}: box cap (4096) reached, box not attached`;
@@ -3400,7 +3504,8 @@ var init_rig = __esm({
         return this._removeBox(this.hurtboxes, nameOrBox);
       }
       _removeBox(list, nameOrBox) {
-        const i = list.findIndex((b) => b === nameOrBox || b.name === nameOrBox);
+        if (!Array.isArray(list)) return false;
+        const i = list.findIndex((b) => b === nameOrBox || b?.name === nameOrBox);
         if (i < 0) return false;
         list.splice(i, 1);
         return true;
@@ -3409,12 +3514,16 @@ var init_rig = __esm({
       clearBoxes(kind) {
         let n2 = 0;
         if (kind !== "hurt") {
-          n2 += this.hitboxes.length;
-          this.hitboxes.length = 0;
+          if (Array.isArray(this.hitboxes)) {
+            n2 += this.hitboxes.length;
+            this.hitboxes.length = 0;
+          } else this.hitboxes = [];
         }
         if (kind !== "hit") {
-          n2 += this.hurtboxes.length;
-          this.hurtboxes.length = 0;
+          if (Array.isArray(this.hurtboxes)) {
+            n2 += this.hurtboxes.length;
+            this.hurtboxes.length = 0;
+          } else this.hurtboxes = [];
         }
         return n2;
       }
@@ -3481,8 +3590,8 @@ var init_rig = __esm({
             skinVertices = Math.min(skinVertices, vertexCount);
           }
         }
-        if (this._boundsScratch.length < vertexCount * 3) {
-          this._boundsScratch = new Float32Array(vertexCount * 3);
+        if (!(this._boundsScratch instanceof Float64Array) || this._boundsScratch.length < vertexCount * 3) {
+          this._boundsScratch = new Float64Array(vertexCount * 3);
         }
         const scratch = this._boundsScratch;
         const min = [Infinity, Infinity, Infinity];
@@ -3542,7 +3651,7 @@ var init_rig = __esm({
           this.bounds.radius = 0;
           return this.bounds;
         }
-        const center = [(min[0] + max[0]) / 2, (min[1] + max[1]) / 2, (min[2] + max[2]) / 2];
+        const center = [min[0] / 2 + max[0] / 2, min[1] / 2 + max[1] / 2, min[2] / 2 + max[2] / 2];
         let radius = 0;
         for (let v = 0; v < valid; v++) {
           const dx = scratch[v * 3] - center[0];
@@ -3554,7 +3663,7 @@ var init_rig = __esm({
         this.bounds.min = min;
         this.bounds.max = max;
         this.bounds.center = center;
-        this.bounds.radius = finite2(radius) ? radius : 0;
+        this.bounds.radius = finite2(radius) ? radius : Number.MAX_VALUE;
         this.boundsWarningCount = warningCount;
         if (warningCount) {
           this._warn(`updateBounds: sanitized ${warningCount} malformed skin/position entr${warningCount === 1 ? "y" : "ies"}`);
@@ -4068,7 +4177,11 @@ var init_animation = __esm({
       sample(time, outPose = {}, loopOverride) {
         const out = outPose && typeof outPose === "object" ? outPose : {};
         const t = this.localTime(time, loopOverride === void 0 ? this.loop : !!loopOverride);
-        for (const [bone, track] of this._trackEntries) {
+        const entries = Array.isArray(this._trackEntries) ? this._trackEntries : Object.entries(this.tracks && typeof this.tracks === "object" ? this.tracks : {});
+        for (const pair of entries) {
+          if (!Array.isArray(pair)) continue;
+          const [bone, track] = pair;
+          if (typeof bone !== "string" || !track || typeof track !== "object") continue;
           let entry = Object.prototype.hasOwnProperty.call(out, bone) && out[bone] && typeof out[bone] === "object" ? out[bone] : null;
           if (!entry) {
             entry = {};
@@ -4080,8 +4193,18 @@ var init_animation = __esm({
           }
           for (const ch of CHANNELS) {
             const keys = track[ch];
-            if (!keys) continue;
-            entry[ch] = sampleKeys(keys, t, ch);
+            if (!Array.isArray(keys) || !keys.length) continue;
+            try {
+              entry[ch] = sampleKeys(keys, t, ch);
+            } catch {
+              try {
+                entry = { ...entry };
+                setOwn(out, bone, entry);
+                entry[ch] = sampleKeys(keys, t, ch);
+              } catch {
+                break;
+              }
+            }
           }
         }
         return out;
@@ -4245,7 +4368,7 @@ var init_animation = __esm({
           return true;
         }
         let fromPose = null;
-        if (existing && existing.clip && !isFn) fromPose = this._layerPose(existing, null);
+        if (existing && existing.clip && !isFn) fromPose = this._snapshotPose(existing);
         const fade = clamp(num(o.fade, 0.12), 0, 5);
         const layer = {
           name,
@@ -4327,7 +4450,7 @@ var init_animation = __esm({
           return false;
         }
         let fromPose = null;
-        if (existing && existing.clip) fromPose = this._layerPose(existing, null);
+        if (existing && existing.clip) fromPose = this._snapshotPose(existing);
         if (o.rootMotion) this._warnOnce("playBlend:root", "Four.js Animator.playBlend: rootMotion is not extracted from blend layers");
         const fade = clamp(num(o.fade, 0.12), 0, 5);
         const layer = {
@@ -4384,10 +4507,11 @@ var init_animation = __esm({
           stopped = true;
           if (fade <= 0 || l.fadingOut || !l.clip) this.layers.delete(name);
           else {
+            l._fadeOutFactor = this._effectiveFactor(l);
+            l.fromPose = this._layerPose(l, null);
             l.fadingOut = true;
             l.fadeDur = fade;
             l.fadeT = 0;
-            l.fromPose = null;
           }
         }
         this._syncCurrent();
@@ -4425,6 +4549,12 @@ var init_animation = __esm({
         const finishedCallbacks = [];
         const eventCallbacks = [];
         for (const [layerName, l] of [...this.layers]) {
+          if (!Number.isFinite(l.elapsed)) l.elapsed = 0;
+          if (!Number.isFinite(l.speed)) l.speed = 1;
+          const wrapDur = !l.blend && l.clip ? l.clip.duration : 0;
+          if (l.loop && wrapDur > EPS && Math.abs(l.elapsed) > 1e6) {
+            l.elapsed = (l.elapsed % wrapDur + wrapDur) % wrapDur;
+          }
           l.prevElapsed = l.elapsed;
           const prevElapsed = l.elapsed;
           l.elapsed += step * l.speed;
@@ -4452,17 +4582,19 @@ var init_animation = __esm({
           }
           if (l.fadingOut && l.fadeT >= l.fadeDur) this.layers.delete(layerName);
         }
-        const clipLayers = this._orderedLayers().filter((l) => l.clip);
+        const clipLayers = [];
+        const baseLayer = this.layers.get("base");
+        if (baseLayer?.clip) clipLayers.push(baseLayer);
+        for (const l of this.layers.values()) if (l !== baseLayer && l.clip) clipLayers.push(l);
         if (this.rig && (clipLayers.length || this._poseApplied)) {
           const pose = this._bindPose();
           const bindRoot = { Root: pose.Root?.position, Hips: pose.Hips?.position };
           for (const l of clipLayers) {
             const layerPose = this._layerPose(l, pose);
             const alpha = l.fadeDur > EPS ? smoothstep(0, 1, l.fadeT / l.fadeDur) : 1;
-            let weight = l.weight * (l.fromPose ? 1 : alpha);
-            if (l.fadingOut) weight *= 1 - alpha;
+            const weight = l.fadingOut ? l.weight * (l._fadeOutFactor ?? (l.fromPose ? 1 : alpha)) * (1 - alpha) : l.weight * (l.fromPose ? 1 : alpha);
             if (weight > EPS) blendPoseInto(pose, layerPose, l.mask, weight);
-            if (l.rootMotion) this._extractRootMotion(l, pose, bindRoot);
+            if (l.rootMotion && weight > EPS) this._extractRootMotion(l, pose, bindRoot);
           }
           if (this._footIK.enabled) this._applyFootIK(pose);
           try {
@@ -4474,7 +4606,7 @@ var init_animation = __esm({
           }
         } else if (clipLayers.length) {
           for (const l of clipLayers) {
-            if (l.rootMotion) this._extractRootMotion(l, null);
+            if (l.rootMotion && l.weight > EPS) this._extractRootMotion(l, null);
           }
         }
         if (step > EPS) this.rootMotion.velocity = v3.scale(this.rootMotion.delta, 1 / step);
@@ -4505,22 +4637,30 @@ var init_animation = __esm({
       _collectEvents(l, layerName, prev, curr, out) {
         const events = Array.isArray(l.clip.events) ? l.clip.events : null;
         if (!events?.length || !l.onEvent && !this.onEvent) return;
+        if (!Number.isFinite(prev) || !Number.isFinite(curr)) return;
         const dur = l.clip.duration;
         const hits = [];
         for (const e of events.slice(0, MAX_EVENTS)) {
           if (!e || typeof e !== "object" || !Number.isFinite(e.time) || typeof e.name !== "string") continue;
-          if (l.loop && dur > EPS) {
-            if (curr >= prev) {
+          if (curr === prev) {
+            if (!l._eventPrimed) {
+              const phase = l.loop && dur > EPS ? (prev % dur + dur) % dur : prev;
+              if (e.time === phase) hits.push([prev, e]);
+            }
+          } else if (l.loop && dur > EPS) {
+            if (curr > prev) {
               const kMin = Math.floor((prev - e.time) / dur) + 1;
               const kMax = Math.floor((curr - e.time) / dur);
-              for (let k = kMin; k <= kMax && hits.length < 128; k++) hits.push([e.time + k * dur, e]);
+              const kStart = Math.max(kMin, kMax - 127);
+              for (let k = kStart, n2 = 0; k <= kMax && n2 < 128; k++, n2++) hits.push([e.time + k * dur, e]);
               if (!l._eventPrimed && e.time === prev) hits.push([prev, e]);
             } else {
               const kMin = Math.ceil((curr - e.time) / dur);
               const kMax = Math.ceil((prev - e.time) / dur) - 1;
-              for (let k = kMax; k >= kMin && hits.length < 128; k--) hits.push([e.time + k * dur, e]);
+              const kStart = Math.min(kMax, kMin + 127);
+              for (let k = kStart, n2 = 0; k >= kMin && n2 < 128; k--, n2++) hits.push([e.time + k * dur, e]);
             }
-          } else if (curr >= prev) {
+          } else if (curr > prev) {
             if (e.time > prev && e.time <= curr || !l._eventPrimed && e.time === prev) hits.push([e.time, e]);
           } else if (e.time >= curr && e.time < prev) hits.push([e.time, e]);
         }
@@ -4569,6 +4709,23 @@ var init_animation = __esm({
         const alpha = l.fadeDur > EPS ? smoothstep(0, 1, l.fadeT / l.fadeDur) : 1;
         if (alpha >= 1) return sampled;
         return blendPoses(l.fromPose, sampled, fallbackPose, alpha);
+      }
+      /** How much of this layer is actually on screen right now, 0..1
+       *  (relative to its weight): fade-in ramp, crossfade, or fade-out decay. */
+      _effectiveFactor(l) {
+        const alpha = l.fadeDur > EPS ? smoothstep(0, 1, clamp(l.fadeT / l.fadeDur, 0, 1)) : 1;
+        if (l.fadingOut) return (l._fadeOutFactor ?? (l.fromPose ? 1 : alpha)) * (1 - alpha);
+        return l.fromPose ? 1 : alpha;
+      }
+      /** Snapshot of what this layer currently contributes, for cross-fading
+       *  into a replacement clip without a pop. A layer only part-way faded
+       *  in/out contributes only that fraction over the bind pose. */
+      _snapshotPose(l) {
+        const pose = this._layerPose(l, null);
+        const factor = this._effectiveFactor(l);
+        if (!(factor < 1) || !this.rig) return pose;
+        const bind = this._bindPose();
+        return blendPoses(bind, pose, bind, clamp(factor, 0, 1));
       }
       /** Phase-synced 1D blend of the two entries bracketing the value. */
       _blendPose(l, fallbackPose) {
@@ -6291,10 +6448,11 @@ var init_editor = __esm({
     GEO_NAMES = ["TorusKnot", "RoundedBox", "Icosphere", "Cylinder", "Capsule", "Sphere", "Torus", "Plane", "Lathe", "Tube", "Cone", "Cube", "Box"];
     fmt = (n2, d = 3) => {
       const v = num(n2);
+      if (Math.abs(v) >= 1e15) return String(v);
       return String(Math.round(v * 10 ** d) / 10 ** d);
     };
     arrN = (v, defaults, d = 4) => `[${defaults.map((def, i) => fmt(num(Array.isArray(v) ? v[i] : void 0, def), d)).join(", ")}]`;
-    safeName = (v) => JSON.stringify(String(v ?? "Entity") || "Entity");
+    safeName = (v) => JSON.stringify(String(v ?? "Entity") || "Entity").replace(/</g, "\\u003c").replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
     setText = (node, text) => {
       if (node && node.textContent !== text) node.textContent = text;
     };
@@ -6417,7 +6575,8 @@ var init_editor = __esm({
         try {
           const map = this.engine?.scene?.entities;
           if (!map) return [];
-          return map instanceof Map ? [...map.values()] : Object.values(map);
+          const values = map instanceof Map ? [...map.values()] : Object.values(map);
+          return values.filter((e) => e && typeof e === "object");
         } catch {
           return [];
         }
@@ -6570,30 +6729,57 @@ var init_editor = __esm({
         const pos = vec2(e.position, [0, 0, 0]);
         pos[0] += 1.2;
         let copy = null;
+        const copyName = typeof this.engine.scene?.uniqueName === "function" ? this.engine.scene.uniqueName(`${e.name || "Entity"} copy`) : void 0;
         try {
           if (e.light && typeof this.engine.addLight === "function") {
             const type = ["point", "spot", "sun", "ambient", "hemisphere"].includes(e.light.type) ? e.light.type : "point";
             copy = this.engine.addLight(type, {
+              name: copyName,
               color: vec2(e.light.color, [1, 1, 1]),
               intensity: num(e.light.intensity, 1),
               range: num(e.light.range, 20),
               direction: vec2(e.light.direction, [0, 1, 0]),
+              castShadow: e.light.castShadow,
               position: pos
             });
           } else if (e.mesh && typeof this.engine.spawn === "function") {
             const m = e.mesh.material || {};
             copy = this.engine.spawn({
+              name: copyName,
               geo: e.mesh.geo,
               position: pos,
               rotation: vec2(e.rotation, [0, 0, 0, 1]),
               scale: vec2(e.scale, [1, 1, 1]),
+              visible: e.visible !== false,
               material: {
                 color: vec2(m.color, [0.8, 0.8, 0.8]),
                 metallic: num(m.metallic, 0, 0, 1),
                 roughness: num(m.roughness, 0.55, 0, 1),
                 emissive: vec2(m.emissive, [0, 0, 0]),
                 emissiveIntensity: num(m.emissiveIntensity, 1, 0, 1e6),
-                opacity: num(m.opacity, 1, 0, 1)
+                opacity: num(m.opacity, 1, 0, 1),
+                // Extended/principled look must survive duplication too.
+                // tex/normalMap deliberately excluded: sharing them would let
+                // disposing the copy dispose the original's textures.
+                flat: !!m.flat,
+                unlit: !!m.unlit,
+                side: typeof m.side === "string" ? m.side : void 0,
+                specular: num(m.specular, 0.5),
+                ior: num(m.ior, 1.5),
+                transmission: num(m.transmission, 0),
+                clearcoat: num(m.clearcoat, 0),
+                clearcoatRoughness: num(m.clearcoatRoughness, 0.03),
+                sheen: num(m.sheen, 0),
+                sheenRoughness: num(m.sheenRoughness, 0.5),
+                sheenColor: vec2(m.sheenColor, [1, 1, 1]),
+                subsurface: num(m.subsurface, 0),
+                subsurfaceColor: vec2(m.subsurfaceColor, [1, 0.35, 0.2]),
+                subsurfaceRadius: num(m.subsurfaceRadius, 1),
+                anisotropy: num(m.anisotropy, 0),
+                procedural: m.procedural && typeof m.procedural === "object" ? { ...m.procedural } : void 0,
+                // Last: opacity/transmission assignment recomputes transparent,
+                // so the explicit flag must be applied after both.
+                transparent: !!m.transparent
               },
               userData: { geoName: e.userData?.geoName }
             });
@@ -6601,6 +6787,17 @@ var init_editor = __esm({
         } catch (err) {
           this._setStatus?.(`Duplicate failed: ${err?.message || err}`, true);
           return null;
+        }
+        if (copy) {
+          try {
+            if (typeof e.collection === "string" && e.collection) {
+              if (typeof this.engine.scene?.createCollection === "function") {
+                this.engine.scene.createCollection(e.collection).add(copy);
+              } else copy.collection = e.collection;
+            }
+          } catch {
+          }
+          copy.visible = e.visible !== false;
         }
         if (copy) {
           this.select(copy);
@@ -6712,7 +6909,7 @@ var init_editor = __esm({
       }
       // ---------- DOM ----------
       _build() {
-        const host = this.opts.host?.appendChild ? this.opts.host : document.body;
+        const host = this.opts.host?.appendChild ? this.opts.host : document.body || document.documentElement;
         const root = el("div", "four-editor-root");
         root.setAttribute("role", "complementary");
         root.setAttribute("aria-label", "Four.js scene editor");
@@ -7081,7 +7278,9 @@ var init_editor = __esm({
         try {
           const scene = this.engine?.scene;
           if (e && scene) {
-            items = typeof scene.constraintsFor === "function" ? scene.constraintsFor(e) : (scene.constraints || []).filter((c) => c.entityId === e.id || c.entity === e);
+            items = typeof scene.constraintsFor === "function" ? scene.constraintsFor(e) : (Array.isArray(scene.constraints) ? scene.constraints : []).filter((c) => c && (c.entityId === e.id || c.entity === e));
+            if (!Array.isArray(items)) items = [];
+            items = items.filter((c) => c && typeof c === "object");
           }
         } catch {
           items = [];
@@ -7183,7 +7382,7 @@ var init_editor = __esm({
           return num(parseFloat(input.value), num(fallback, key === "scale" ? 1 : 0));
         });
         if (key === "pos") e.position = vals.map((v) => clamp(v, -1e6, 1e6));
-        else if (key === "scale") e.scale = vals.map((v) => clamp(v, 1e-4, 1e6));
+        else if (key === "scale") e.scale = vals.map((v) => clamp(v, -1e6, 1e6));
         else e.rotation = quat.fromEulerDeg(vals.map((v) => clamp(v, -3600, 3600)));
         this.engine?.scene?.touch?.(e);
       }
@@ -7407,7 +7606,10 @@ var init_editor = __esm({
           } else {
             const f = Math.exp((dx - dy) * 5e-3 * fine);
             if (!Array.isArray(ent.scale) || ent.scale.length < 3) ent.scale = [...d.scale];
-            for (let i = 0; i < 3; i++) ent.scale[i] = clamp(d.scale[i] * f, 1e-4, 1e6);
+            for (let i = 0; i < 3; i++) {
+              const s = d.scale[i] * f;
+              ent.scale[i] = (s < 0 ? -1 : 1) * clamp(Math.abs(s), 1e-4, 1e6);
+            }
           }
           this.engine?.scene?.touch?.(ent);
           this._syncInspector();
@@ -7536,7 +7738,7 @@ var init_editor = __esm({
             continue;
           }
           if (!e.mesh) {
-            lines.push(`// ${String(e.name || "Entity").replace(/[\r\n]+/g, " ")}: empty entity (no mesh/light) \u2014 skipped`);
+            lines.push(`// ${String(e.name || "Entity").replace(/[\r\n\u2028\u2029]+/g, " ")}: empty entity (no mesh/light) \u2014 skipped`);
             continue;
           }
           const geo2 = this._geoName(e);
@@ -10466,8 +10668,10 @@ uniform vec3 uSunDir, uSunColor;
 uniform float uSunIntensity;
 uniform vec3 uSkyCol, uGroundCol;
 void main(){
-  vec3 N = normalize(vNormal);
-  float ndl = max(dot(N, normalize(-uSunDir)), 0.0);
+  vec3 N = length(vNormal) > 1e-6 ? normalize(vNormal) : vec3(0.0, 1.0, 0.0);
+  // uSunDir points TO the sun in every other shader; the negated form
+  // lit fallback materials from the opposite side.
+  float ndl = max(dot(N, normalize(uSunDir)), 0.0);
   vec3 c = uMatColor * (uSkyCol * 0.55 + uGroundCol * 0.25 + uSunColor * uSunIntensity * ndl * 0.35);
   frag = vec4(pow(clamp(c, 0.0, 1.0), vec3(1.0/2.2)), 1.0);
 }`;
@@ -10589,18 +10793,23 @@ var Renderer = class {
     this._initGL();
   }
   _initGL() {
-    const gl = this.canvas.getContext("webgl2", {
-      antialias: false,
-      alpha: false,
-      depth: true,
-      stencil: false,
-      // preserveDrawingBuffer stays off: it forces a full-canvas copy on
-      // every present (very costly on software GPUs). captureFrame()
-      // renders then reads back synchronously, which works without it.
-      powerPreference: "high-performance",
-      preserveDrawingBuffer: false,
-      failIfMajorPerformanceCaveat: false
-    });
+    let gl = null;
+    try {
+      gl = this.canvas.getContext("webgl2", {
+        antialias: false,
+        alpha: false,
+        depth: true,
+        stencil: false,
+        // preserveDrawingBuffer stays off: it forces a full-canvas copy on
+        // every present (very costly on software GPUs). captureFrame()
+        // renders then reads back synchronously, which works without it.
+        powerPreference: "high-performance",
+        preserveDrawingBuffer: false,
+        failIfMajorPerformanceCaveat: false
+      });
+    } catch {
+      gl = null;
+    }
     if (!gl) {
       this._noGL = true;
       this._lost = true;
@@ -10609,6 +10818,7 @@ var Renderer = class {
     }
     this._noGL = false;
     this.gl = gl;
+    this._maxTex = Math.max(256, gl.getParameter(gl.MAX_TEXTURE_SIZE) || 4096);
     this._extFloat = !!gl.getExtension("EXT_color_buffer_float");
     this._extFloatLinear = !!gl.getExtension("OES_texture_float_linear");
     this.u = /* @__PURE__ */ new Map();
@@ -10714,32 +10924,41 @@ var Renderer = class {
   // unchanged post state) is pure overhead. Matrices are NOT cached — their
   // backing arrays are mutated in place. Cache is keyed by program object,
   // so context-restore recompiles naturally start cold.
-  _ucached(prog, n2, vals) {
+  // Last line of defence before GL: in-place mutation (mat.color[0]=NaN,
+  // light.intensity=Infinity, scene.sky.top=null) bypasses every upstream
+  // normalizer, and one NaN uniform poisons the whole frame. Non-finite /
+  // missing components upload as 0. Comparisons are inline so a cache hit
+  // (the per-entity steady state) allocates no array and no closure.
+  _ucached(prog, n2, a, b, c, d, len) {
     let m = this._uVal?.get(prog);
     if (!m) {
       m = {};
       (this._uVal ?? (this._uVal = /* @__PURE__ */ new Map())).set(prog, m);
     }
     const prev = m[n2];
-    if (prev && prev.length === vals.length && prev.every((x, i) => x === vals[i])) return true;
-    m[n2] = [...vals];
+    if (prev && prev.length === len && prev[0] === a && (len < 2 || prev[1] === b) && (len < 3 || prev[2] === c) && (len < 4 || prev[3] === d)) return true;
+    m[n2] = len === 1 ? [a] : len === 2 ? [a, b] : len === 3 ? [a, b, c] : [a, b, c, d];
     return false;
   }
   _u1(prog, n2, v) {
     const l = this._loc(prog, n2);
-    if (l && !this._ucached(prog, n2, [v])) this.gl.uniform1f(l, v);
+    const a = Number.isFinite(v) ? v : 0;
+    if (l && !this._ucached(prog, n2, a, 0, 0, 0, 1)) this.gl.uniform1f(l, a);
   }
   _u2(prog, n2, v) {
     const l = this._loc(prog, n2);
-    if (l && !this._ucached(prog, n2, [v[0], v[1]])) this.gl.uniform2f(l, v[0], v[1]);
+    const a = Number.isFinite(v?.[0]) ? v[0] : 0, b = Number.isFinite(v?.[1]) ? v[1] : 0;
+    if (l && !this._ucached(prog, n2, a, b, 0, 0, 2)) this.gl.uniform2f(l, a, b);
   }
   _u3(prog, n2, v) {
     const l = this._loc(prog, n2);
-    if (l && !this._ucached(prog, n2, [v[0], v[1], v[2]])) this.gl.uniform3f(l, v[0], v[1], v[2]);
+    const a = Number.isFinite(v?.[0]) ? v[0] : 0, b = Number.isFinite(v?.[1]) ? v[1] : 0, c = Number.isFinite(v?.[2]) ? v[2] : 0;
+    if (l && !this._ucached(prog, n2, a, b, c, 0, 3)) this.gl.uniform3f(l, a, b, c);
   }
   _u4(prog, n2, v) {
     const l = this._loc(prog, n2);
-    if (l && !this._ucached(prog, n2, [v[0], v[1], v[2], v[3]])) this.gl.uniform4f(l, v[0], v[1], v[2], v[3]);
+    const a = Number.isFinite(v?.[0]) ? v[0] : 0, b = Number.isFinite(v?.[1]) ? v[1] : 0, c = Number.isFinite(v?.[2]) ? v[2] : 0, d = Number.isFinite(v?.[3]) ? v[3] : 0;
+    if (l && !this._ucached(prog, n2, a, b, c, d, 4)) this.gl.uniform4f(l, a, b, c, d);
   }
   _um4(prog, n2, v) {
     const l = this._loc(prog, n2);
@@ -10751,7 +10970,8 @@ var Renderer = class {
   }
   _ui(prog, n2, v) {
     const l = this._loc(prog, n2);
-    if (l && !this._ucached(prog, "i:" + n2, [v])) this.gl.uniform1i(l, v);
+    const a = Number.isFinite(v) ? Math.trunc(v) : 0;
+    if (l && !this._ucached(prog, "i:" + n2, a, 0, 0, 0, 1)) this.gl.uniform1i(l, a);
   }
   /** Active uniforms named uProc* in a program (procedural-material fields).
    *  Introspected once per program; empty for shaders without them, so this
@@ -10844,7 +11064,8 @@ var Renderer = class {
       gl.deleteTexture(this.shadowTex);
       gl.deleteFramebuffer(this.shadowFbo);
     }
-    const size = this._shadowSize || 1024;
+    const rawSize = num(this._shadowSize, 1024);
+    const size = Math.min(clamp(Math.floor(rawSize > 0 ? rawSize : 1024), 128, 4096), this._maxTex || 4096);
     const tex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT24, size, size, 0, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null);
@@ -11613,15 +11834,18 @@ var Renderer = class {
       } else matrices.set(e.world, i * 16);
       if (colors) {
         const tint = e.userData?.tint;
+        const b0 = Number.isFinite(base[0]) ? base[0] : 0;
+        const b1 = Number.isFinite(base[1]) ? base[1] : 0;
+        const b2 = Number.isFinite(base[2]) ? base[2] : 0;
         if (Array.isArray(tint)) {
-          colors[i * 3] = base[0] * (tint[0] ?? 1);
-          colors[i * 3 + 1] = base[1] * (tint[1] ?? 1);
-          colors[i * 3 + 2] = base[2] * (tint[2] ?? 1);
+          colors[i * 3] = b0 * (Number.isFinite(tint[0]) ? tint[0] : 0);
+          colors[i * 3 + 1] = b1 * (Number.isFinite(tint[1]) ? tint[1] : 0);
+          colors[i * 3 + 2] = b2 * (Number.isFinite(tint[2]) ? tint[2] : 0);
         } else {
           const t = Number.isFinite(tint) ? tint : 1;
-          colors[i * 3] = base[0] * t;
-          colors[i * 3 + 1] = base[1] * t;
-          colors[i * 3 + 2] = base[2] * t;
+          colors[i * 3] = b0 * t;
+          colors[i * 3 + 1] = b1 * t;
+          colors[i * 3 + 2] = b2 * t;
         }
       }
     }
@@ -11764,21 +11988,24 @@ var Renderer = class {
         if (!sun) sun = e;
       } else if (e.light.type === "point" || e.light.type === "spot") points.push(e);
       else if (e.light.type === "ambient" || e.light.type === "hemisphere") {
-        ambient[0] += e.light.color[0] * e.light.intensity * 0.3;
-        ambient[1] += e.light.color[1] * e.light.intensity * 0.3;
-        ambient[2] += e.light.color[2] * e.light.intensity * 0.3;
+        const c = e.light.color, k = num(e.light.intensity, 0, 0, 1e5) * 0.3;
+        ambient[0] += (Number.isFinite(c?.[0]) ? c[0] : 0) * k;
+        ambient[1] += (Number.isFinite(c?.[1]) ? c[1] : 0) * k;
+        ambient[2] += (Number.isFinite(c?.[2]) ? c[2] : 0) * k;
       }
     }
-    points.sort((a, b) => b.light.intensity * (b.light.range || 1) - a.light.intensity * (a.light.range || 1));
+    const score = (e) => (Number.isFinite(e.light.intensity) ? e.light.intensity : 0) * (Number.isFinite(e.light.range) ? e.light.range : 1);
+    points.sort((a, b) => score(b) - score(a));
     return { sun, points: points.slice(0, MAX_LIGHTS), ambient };
   }
   _sun(scene, lights) {
     if (lights.sun) {
       const l = lights.sun.light;
       const dir = m4.transformDir(lights.sun.world, l.direction);
-      return { dir: vnorm(dir), color: l.color, intensity: l.intensity, castShadow: l.castShadow };
+      return { dir: vnorm(dir), color: l.color, intensity: num(l.intensity, 2.4, 0, 1e5), castShadow: l.castShadow };
     }
-    return { dir: vnorm(scene.sky.sunDir || [-0.45, 0.85, 0.3]), color: scene.sky.sun || [1, 0.96, 0.88], intensity: scene.sky.sunIntensity ?? 2.2, castShadow: true };
+    const sky = scene.sky || {};
+    return { dir: vnorm(sky.sunDir || [-0.45, 0.85, 0.3]), color: sky.sun || [1, 0.96, 0.88], intensity: num(sky.sunIntensity, 2.2, 0, 1e5), castShadow: true };
   }
   _setLightUniforms(prog, scene, sun, points, state, ambient = [0, 0, 0]) {
     const gl = this.gl;
@@ -11806,12 +12033,12 @@ var Renderer = class {
       pos[i * 3] = p[0];
       pos[i * 3 + 1] = p[1];
       pos[i * 3 + 2] = p[2];
-      const l = e.light;
-      col[i * 3] = l.color[0];
-      col[i * 3 + 1] = l.color[1];
-      col[i * 3 + 2] = l.color[2];
-      par[i * 2] = l.intensity;
-      par[i * 2 + 1] = l.range;
+      const l = e.light, c = l.color;
+      col[i * 3] = Number.isFinite(c?.[0]) ? c[0] : 0;
+      col[i * 3 + 1] = Number.isFinite(c?.[1]) ? c[1] : 0;
+      col[i * 3 + 2] = Number.isFinite(c?.[2]) ? c[2] : 0;
+      par[i * 2] = num(l.intensity, 0, 0, 1e5);
+      par[i * 2 + 1] = num(l.range, 0, 0, 1e5);
     }
     if (n2 > 0) {
       let loc = this._loc(prog, "uPointPos[0]");
@@ -11830,13 +12057,14 @@ var Renderer = class {
       pc.fill(0);
       pr.fill(0);
       for (let i = 0; i < pn; i++) {
-        pp[i * 3] = probes[i].pos[0];
-        pp[i * 3 + 1] = probes[i].pos[1];
-        pp[i * 3 + 2] = probes[i].pos[2];
-        pc[i * 3] = probes[i].color[0];
-        pc[i * 3 + 1] = probes[i].color[1];
-        pc[i * 3 + 2] = probes[i].color[2];
-        pr[i] = probes[i].radius;
+        const p = probes[i]?.pos, c = probes[i]?.color;
+        pp[i * 3] = Number.isFinite(p?.[0]) ? p[0] : 0;
+        pp[i * 3 + 1] = Number.isFinite(p?.[1]) ? p[1] : 0;
+        pp[i * 3 + 2] = Number.isFinite(p?.[2]) ? p[2] : 0;
+        pc[i * 3] = Number.isFinite(c?.[0]) ? c[0] : 0;
+        pc[i * 3 + 1] = Number.isFinite(c?.[1]) ? c[1] : 0;
+        pc[i * 3 + 2] = Number.isFinite(c?.[2]) ? c[2] : 0;
+        pr[i] = num(probes[i]?.radius, 0, 0, 1e5);
       }
       let loc = this._loc(prog, "uProbePos[0]");
       if (loc) gl.uniform3fv(loc, pp);
@@ -11846,16 +12074,22 @@ var Renderer = class {
       if (loc) gl.uniform1fv(loc, pr);
     }
     this._ui(prog, "uNumProbes", pn);
-    this._u1(prog, "uGIStrength", state.giStrength ?? 0.85);
-    const amb = ambient;
-    this._u3(prog, "uSkyCol", [scene.sky.top[0] + amb[0], scene.sky.top[1] + amb[1], scene.sky.top[2] + amb[2]]);
-    this._u3(prog, "uGroundCol", [scene.sky.bottom[0] + amb[0] * 0.6, scene.sky.bottom[1] + amb[1] * 0.6, scene.sky.bottom[2] + amb[2] * 0.6]);
+    this._u1(prog, "uGIStrength", num(state.giStrength, 0.85, 0, 4));
+    const amb = ambient, top = scene.sky?.top, bot = scene.sky?.bottom;
+    const skyC = this._skyColScratch ?? (this._skyColScratch = [0, 0, 0]), gndC = this._gndColScratch ?? (this._gndColScratch = [0, 0, 0]);
+    for (let k = 0; k < 3; k++) {
+      skyC[k] = (Number.isFinite(top?.[k]) ? top[k] : 0) + amb[k];
+      gndC[k] = (Number.isFinite(bot?.[k]) ? bot[k] : 0) + amb[k] * 0.6;
+    }
+    this._u3(prog, "uSkyCol", skyC);
+    this._u3(prog, "uGroundCol", gndC);
   }
   // ---------- shadow ----------
   _renderShadow(scene, state, sun, camPos = [0, 0, 0]) {
     const gl = this.gl;
     if (!this.pDepth) return;
-    const size = state.shadowSize || 1024;
+    const rawSize = num(state.shadowSize, 1024);
+    const size = Math.min(clamp(Math.floor(rawSize > 0 ? rawSize : 1024), 128, 4096), this._maxTex || 4096);
     if (size !== this._shadowSize) {
       this._shadowSize = size;
       this._initShadow();
@@ -11868,8 +12102,10 @@ var Renderer = class {
     gl.enable(gl.CULL_FACE);
     gl.cullFace(gl.FRONT);
     gl.useProgram(this.pDepth);
-    const center = this._shadowCenter || [0, 0, 0];
-    const ext = state.shadowExtent || 40;
+    const sc0 = this._shadowCenter;
+    const center = [0, 1, 2].map((k) => Number.isFinite(sc0?.[k]) ? sc0[k] : 0);
+    const rawExt = num(state.shadowExtent, 40);
+    const ext = clamp(rawExt > 0 ? rawExt : 40, 1, 1e3);
     const eye = [center[0] + sun.dir[0] * 70, center[1] + sun.dir[1] * 70, center[2] + sun.dir[2] * 70];
     const view = M4(), proj = M4();
     m4.lookAt(view, eye, center, [0, 1, 0]);
@@ -11969,9 +12205,10 @@ var Renderer = class {
     this.stats.lods = 0;
     this.stats.culled = 0;
     scene.evaluate();
-    const scale = clamp(num(state.resolutionScale, 1, 0.25, 1), 0.25, 1);
-    const RW = Math.max(2, Math.floor(W * scale));
-    const RH = Math.max(2, Math.floor(H * scale));
+    const scale = clamp(num(state.resolutionScale, 1, 0.15, 1), 0.15, 1);
+    const maxTex = this._maxTex || 4096;
+    const RW = Math.min(maxTex, Math.max(2, Math.floor(W * scale)));
+    const RH = Math.min(maxTex, Math.max(2, Math.floor(H * scale)));
     this._ensureTargets(RW, RH, W, H, {
       bloom: !!state.bloom,
       ssao: !!state.ssao,
@@ -11986,15 +12223,11 @@ var Renderer = class {
       hdr: scale > 0.62
     });
     if (!this._targets) return;
-    for (let i = 0; i < 8; i++) {
-      gl.activeTexture(gl.TEXTURE0 + i);
-      gl.bindTexture(gl.TEXTURE_2D, null);
-    }
-    gl.activeTexture(gl.TEXTURE0);
     const t = this._targets;
     const lights = this._collectLights(scene);
     const sun = this._sun(scene, lights);
-    if (state.gi !== false && (this._giFrame++ % (state.giEvery || 4) === 0 || !scene._gi.probes.length)) scene.buildGI();
+    const giEvery = Math.max(1, Math.floor(num(state.giEvery, 4, 1, 1024)));
+    if (state.gi !== false && (this._giFrame++ % giEvery === 0 || !scene._gi?.probes?.length)) scene.buildGI();
     if (state.shadows) {
       const every = Math.max(1, Math.floor(state.shadowEvery) || 1);
       this._shadowFrame = (this._shadowFrame || 0) + 1;
@@ -12006,8 +12239,13 @@ var Renderer = class {
     const needNormal = !!(state.ssao || state.ssr);
     gl.drawBuffers(needNormal ? [gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1] : [gl.COLOR_ATTACHMENT0, gl.NONE]);
     gl.viewport(0, 0, RW, RH);
-    const bg = scene.background || [0.05, 0.06, 0.08];
-    gl.clearColor(bg[0], bg[1], bg[2], 1);
+    const bg = scene.background;
+    gl.clearColor(
+      Number.isFinite(bg?.[0]) ? bg[0] : 0.05,
+      Number.isFinite(bg?.[1]) ? bg[1] : 0.06,
+      Number.isFinite(bg?.[2]) ? bg[2] : 0.08,
+      1
+    );
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     gl.enable(gl.DEPTH_TEST);
     gl.depthFunc(gl.LEQUAL);
@@ -12039,12 +12277,12 @@ var Renderer = class {
     gl.disable(gl.CULL_FACE);
     gl.useProgram(this.pSky);
     this._um4(this.pSky, "uInvVP", this._invVP || m4.invert(M4(), m4.mul(M4(), cam.proj, cam.view)));
-    this._u3(this.pSky, "uSkyTop", scene.sky.top);
-    this._u3(this.pSky, "uSkyBot", scene.sky.bottom);
+    this._u3(this.pSky, "uSkyTop", scene.sky?.top);
+    this._u3(this.pSky, "uSkyBot", scene.sky?.bottom);
     this._u3(this.pSky, "uSunColor", sun.color);
     this._u3(this.pSky, "uSunDir", sun.dir);
     this._u1(this.pSky, "uSunI", sun.intensity);
-    this._u1(this.pSky, "uStars", scene.sky.stars || 0);
+    this._u1(this.pSky, "uStars", num(scene.sky?.stars, 0, 0, 100));
     this._u1(this.pSky, "uTime", state.time || 0);
     this._u1(this.pSky, "uSkyQuality", (state.resolutionScale ?? 1) <= 0.62 ? 1 : 0);
     gl.bindVertexArray(this._postVAO);
@@ -12148,8 +12386,8 @@ var Renderer = class {
         this._u3(prog, "uSunDir", sun.dir);
         this._u3(prog, "uSunColor", sun.color);
         this._u1(prog, "uSunIntensity", sun.intensity);
-        this._u3(prog, "uSkyCol", scene.sky.top);
-        this._u3(prog, "uGroundCol", scene.sky.bottom);
+        this._u3(prog, "uSkyCol", scene.sky?.top);
+        this._u3(prog, "uGroundCol", scene.sky?.bottom);
         return;
       }
       this._u3(prog, "uCamPos", camPos);
@@ -12630,8 +12868,8 @@ var Renderer = class {
     this._u3(this.pComposite, "uCamPos", cam.pos);
     this._u3(this.pComposite, "uSunDir", sun.dir);
     this._u3(this.pComposite, "uSunColor", sun.color);
-    this._u3(this.pComposite, "uFogColor", scene.fog.color);
-    this._u1(this.pComposite, "uFogDensity", num(scene.fog.density, 6e-3, 0, 1) * (state.fogScale ?? 1));
+    this._u3(this.pComposite, "uFogColor", scene.fog?.color);
+    this._u1(this.pComposite, "uFogDensity", num(scene.fog?.density, 6e-3, 0, 1) * num(state.fogScale, 1, 0, 100));
     this._u1(this.pComposite, "uBloomStrength", bloomTex ? num(state.bloomStrength, 0.85, 0, 4) : 0);
     this._u1(this.pComposite, "uSSAOStrength", ssaoTex ? num(state.ssaoStrength, 0.7, 0, 1) : 0);
     this._u1(this.pComposite, "uSSRStrength", ssrTex ? num(state.ssrStrength, 0.5, 0, 2) : 0);
@@ -12728,8 +12966,12 @@ var Renderer = class {
   }
 };
 function vnorm(v) {
-  const l = Math.hypot(v[0], v[1], v[2]) || 1;
-  return [v[0] / l, v[1] / l, v[2] / l];
+  const x = Number.isFinite(v?.[0]) ? v[0] : 0;
+  const y = Number.isFinite(v?.[1]) ? v[1] : 0;
+  const z = Number.isFinite(v?.[2]) ? v[2] : 0;
+  const l = Math.hypot(x, y, z);
+  if (!(l > 1e-6) || !Number.isFinite(l)) return vnorm([-0.45, 0.85, 0.3]);
+  return [x / l, y / l, z / l];
 }
 function normalMatrix(m, out) {
   const a = m[0], b = m[1], c = m[2];
@@ -13447,12 +13689,13 @@ function scaleVec(v) {
     return s < 0 ? -mag : mag;
   });
 }
+var posVec = (v) => vec3(v, [0, 0, 0], -1e6, 1e6);
 var Entity = class {
   constructor(props = {}) {
     this.id = NEXT_ID++;
     this.name = props.name || "Entity";
     this.parent = props.parent ?? null;
-    this.position = vec3(props.position, [0, 0, 0]);
+    this.position = posVec(props.position);
     this.rotation = quatNorm(props.rotation, [0, 0, 0, 1]);
     this.scale = scaleVec(props.scale);
     this.visible = props.visible !== false;
@@ -13475,7 +13718,7 @@ var Entity = class {
     }
   }
   set position(v) {
-    this._position = vec3(v, [0, 0, 0]);
+    this._position = posVec(v);
     this._dirty = true;
   }
   get position() {
@@ -14024,6 +14267,7 @@ var safeFilter = (fn, b) => {
   }
 };
 var dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+var pairKey = (x, y) => x < y ? x < 2097152 && y < 4294967296 ? x * 4294967296 + y : `${x}:${y}` : y < 2097152 && x < 4294967296 ? y * 4294967296 + x : `${y}:${x}`;
 var NEXT_BODY = 1;
 var NEXT_UID = 1;
 var ALL_LAYERS = 4294967295;
@@ -14050,6 +14294,14 @@ function extentsInto(b, out) {
   return out;
 }
 var _ext = [0, 0, 0];
+var shapeOfBody = (b) => b.shape === "box" || b.shape === "capsule" ? b.shape : "sphere";
+var isVecLike = (v) => Array.isArray(v) || ArrayBuffer.isView(v);
+var queryableBody = (b) => !!b && isVecLike(b.pos) && Number.isFinite(b.pos[0]) && Number.isFinite(b.pos[1]) && Number.isFinite(b.pos[2]) && Number.isFinite(b.radius) && b.radius >= 0 && (shapeOfBody(b) !== "box" || isVecLike(b.half) && b.half.length >= 3 && Number.isFinite(b.half[0]) && b.half[0] >= 0 && Number.isFinite(b.half[1]) && b.half[1] >= 0 && Number.isFinite(b.half[2]) && b.half[2] >= 0) && (shapeOfBody(b) !== "capsule" || Number.isFinite(b.halfHeight) && b.halfHeight >= 0);
+var finiteVecInput = (v) => {
+  if (!v || typeof v !== "object") return false;
+  const c = ("x" in v || "y" in v || "z" in v) && !Array.isArray(v) && !ArrayBuffer.isView(v) ? [v.x, v.y, v.z] : v;
+  return Number.isFinite(c[0]) && Number.isFinite(c[1]) && Number.isFinite(c[2]);
+};
 function closestOnSegment(p, a, b) {
   const ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
   const t = clamp2(dot([p[0] - a[0], p[1] - a[1], p[2] - a[2]], ab) / (dot(ab, ab) || 1), 0, 1);
@@ -14274,10 +14526,17 @@ var PhysicsWorld = class {
     this.sleepWakeSpeed = Math.max(0, finite(opts.sleepWakeSpeed, 0.3));
     this._grid = /* @__PURE__ */ new Map();
     this._pairs = [];
+    this._pairPool = [];
+    this._cellPool = [];
     this._contactKeys = /* @__PURE__ */ new Set();
+    this._eventKeys = null;
   }
   add(opts) {
     const b = opts instanceof Body ? opts : new Body(opts);
+    try {
+      b._removed = false;
+    } catch {
+    }
     if (!this.bodies.includes(b)) this.bodies.push(b);
     return b;
   }
@@ -14289,6 +14548,10 @@ var PhysicsWorld = class {
     if (!target) return false;
     const i = this.bodies.indexOf(target);
     if (i >= 0) this.bodies.splice(i, 1);
+    try {
+      target._removed = true;
+    } catch {
+    }
     for (const o of this.bodies) {
       if (o._touching?.delete(target._uid) && o.isTrigger && o.onTriggerExit) safeCall(o.onTriggerExit, target, o);
     }
@@ -14303,12 +14566,40 @@ var PhysicsWorld = class {
   }
   clear() {
     for (const b of [...this.bodies]) this.remove(b);
-    this.events.length = 0;
-    this._pairs = [];
+    if (Array.isArray(this.events)) this.events.length = 0;
+    if (Array.isArray(this._pairs)) this._pairs.length = 0;
   }
   step(dt) {
     dt = clamp2(finite(dt, 1 / 60), 0, 1 / 20);
     if (dt <= 0) return;
+    let sub2 = 1;
+    if (Array.isArray(this.bodies)) {
+      const g = vec32(this.gravity, [0, GRAV, 0]);
+      const gMag = len3(g);
+      for (const b of this.bodies) {
+        if (!b || !b.dynamic || b.sleeping || typeof b._sanitize !== "function") continue;
+        b._sanitize();
+        extentsInto(b, _ext);
+        const minExtent = Math.min(_ext[0], _ext[1], _ext[2]);
+        const disp = (len3(b.vel) + gMag * dt) * dt;
+        if (minExtent > 0 && disp > 2 * minExtent) {
+          sub2 = Math.max(sub2, Math.min(32, Math.ceil(disp / (2 * minExtent))));
+        }
+      }
+    }
+    if (sub2 <= 1) {
+      this._stepOnce(dt);
+      return;
+    }
+    this._eventKeys = /* @__PURE__ */ new Set();
+    try {
+      const h = dt / sub2;
+      for (let i = 0; i < sub2; i++) this._stepOnce(h);
+    } finally {
+      this._eventKeys = null;
+    }
+  }
+  _stepOnce(dt) {
     this.iterations = Math.round(clamp2(finite(this.iterations, 4), 1, 12));
     this.cellSize = Math.min(1e6, Math.max(0.5, finite(this.cellSize, 5)));
     this.sleepSpeed = Math.max(0, finite(this.sleepSpeed, 0.03));
@@ -14322,19 +14613,22 @@ var PhysicsWorld = class {
       b._sanitize();
       if (!b.dynamic) continue;
       if (b.sleeping) {
-        if (g[1] > -0.01) continue;
-        extentsInto(b, _ext);
-        const loX = b.pos[0] - _ext[0], hiX = b.pos[0] + _ext[0];
-        const loY = b.pos[1] - _ext[1];
-        const loZ = b.pos[2] - _ext[2], hiZ = b.pos[2] + _ext[2];
-        const supported = this.bodies.some((o) => {
-          if (o === b || o.isTrigger || !canCollide(b, o)) return false;
-          extentsInto(o, _ext);
-          const oTop = o.pos[1] + _ext[1];
-          return oTop >= loY - 0.1 && oTop <= loY + 0.05 && o.pos[0] - _ext[0] <= hiX - 0.01 && o.pos[0] + _ext[0] >= loX + 0.01 && o.pos[2] - _ext[2] <= hiZ - 0.01 && o.pos[2] + _ext[2] >= loZ + 0.01;
-        });
-        if (supported) continue;
-        b.wake();
+        if (Math.hypot(g[0], g[2]) > -g[1]) {
+          b.wake();
+        } else {
+          extentsInto(b, _ext);
+          const loX = b.pos[0] - _ext[0], hiX = b.pos[0] + _ext[0];
+          const loY = b.pos[1] - _ext[1];
+          const loZ = b.pos[2] - _ext[2], hiZ = b.pos[2] + _ext[2];
+          const supported = this.bodies.some((o) => {
+            if (o === b || o.isTrigger || !canCollide(b, o)) return false;
+            extentsInto(o, _ext);
+            const oTop = o.pos[1] + _ext[1];
+            return oTop >= loY - 0.1 && oTop <= loY + 0.05 && o.pos[0] - _ext[0] <= hiX - 0.01 && o.pos[0] + _ext[0] >= loX + 0.01 && o.pos[2] - _ext[2] <= hiZ - 0.01 && o.pos[2] + _ext[2] >= loZ + 0.01;
+          });
+          if (supported) continue;
+          b.wake();
+        }
       }
       b.vel[0] += g[0] * dt;
       b.vel[1] += g[1] * dt;
@@ -14374,7 +14668,7 @@ var PhysicsWorld = class {
     }
     for (const b of this.bodies) {
       for (const uid of [...b._touching]) {
-        const key = b._uid < uid ? `${b._uid}:${uid}` : `${uid}:${b._uid}`;
+        const key = pairKey(b._uid, uid);
         if (this._contactKeys.has(key)) continue;
         b._touching.delete(uid);
         if (b.isTrigger && b.onTriggerExit) {
@@ -14402,18 +14696,32 @@ var PhysicsWorld = class {
   }
   _broadphase() {
     const cs = this.cellSize;
+    const cellPool = this._cellPool || (this._cellPool = []);
+    for (const cell of this._grid.values()) {
+      cell.length = 0;
+      cellPool.push(cell);
+    }
     this._grid.clear();
-    this._pairs = [];
+    if (!Array.isArray(this._pairs)) this._pairs = [];
+    this._pairs.length = 0;
+    const pairPool = this._pairPool || (this._pairPool = []);
     const seen = /* @__PURE__ */ new Set();
     const large = [];
     const consider = (x, y) => {
       if (x === y || !x.dynamic && !y.dynamic && !x.isTrigger && !y.isTrigger || !canCollide(x, y)) return;
       if (!x.isTrigger && !y.isTrigger && (x.sleeping && (!y.dynamic || y.sleeping) || y.sleeping && (!x.dynamic || x.sleeping))) return;
-      const [p, q] = x._uid < y._uid ? [x, y] : [y, x];
-      const pk = `${p._uid}:${q._uid}`;
+      const p = x._uid < y._uid ? x : y;
+      const q = p === x ? y : x;
+      const pk = pairKey(p._uid, q._uid);
       if (seen.has(pk)) return;
       seen.add(pk);
-      this._pairs.push([p, q]);
+      let pair = pairPool[this._pairs.length];
+      if (!pair) pair = pairPool[this._pairs.length] = [p, q];
+      else {
+        pair[0] = p;
+        pair[1] = q;
+      }
+      this._pairs.push(pair);
     };
     for (const b of this.bodies) {
       extentsInto(b, _ext);
@@ -14428,7 +14736,7 @@ var PhysicsWorld = class {
         const key = x * 73856093 ^ y * 19349663 ^ z * 83492791 | 0;
         let cell = this._grid.get(key);
         if (!cell) {
-          cell = [];
+          cell = cellPool.pop() || [];
           this._grid.set(key, cell);
         }
         for (const other of cell) consider(other, b);
@@ -14492,14 +14800,16 @@ var PhysicsWorld = class {
     return { n: [d[0] / dist, d[1] / dist, d[2] / dist], pen: r - dist };
   }
   _narrow(a, b) {
+    if (a._removed || b._removed) return;
     const hit = this._penetration(a, b);
     if (!hit || !(hit.pen > 0)) return;
     this._contact(a, b, hit.n, hit.pen);
   }
   _contact(a, b, n2, pen) {
-    const key = a._uid < b._uid ? `${a._uid}:${b._uid}` : `${b._uid}:${a._uid}`;
-    const firstThisStep = !this._contactKeys.has(key);
+    const key = pairKey(a._uid, b._uid);
+    const firstThisStep = !(this._eventKeys || this._contactKeys).has(key);
     this._contactKeys.add(key);
+    if (this._eventKeys) this._eventKeys.add(key);
     if (a.isTrigger || b.isTrigger) {
       for (const [trig, other] of [[a, b], [b, a]]) {
         if (!trig.isTrigger) continue;
@@ -14589,15 +14899,15 @@ var PhysicsWorld = class {
   // Bodies overlapping a sphere (triggers included unless opts says no).
   overlapSphere(center, radius, opts = {}) {
     const c = vec32(center, [NaN, NaN, NaN]);
-    const r = finite(radius, NaN);
+    const r = Math.min(1e8, finite(radius, NaN));
     if (!c.every(Number.isFinite) || !(r >= 0)) return [];
     const mask = layerBits(opts?.mask, ALL_LAYERS);
     const probe = { shape: "sphere", pos: c, radius: r, halfHeight: 0, half: [r, r, r] };
     const filter = typeof opts?.filter === "function" ? opts.filter : null;
-    return (Array.isArray(this.bodies) ? this.bodies : []).filter((b) => b && ((b.layer ?? 1) & mask) !== 0 && (opts?.includeTriggers !== false || !b.isTrigger) && (!filter || safeFilter(filter, b)) && this._penetration(probe, b) !== null);
+    return (Array.isArray(this.bodies) ? this.bodies : []).filter((b) => queryableBody(b) && ((b.layer ?? 1) & mask) !== 0 && (opts?.includeTriggers !== false || !b.isTrigger) && (!filter || safeFilter(filter, b)) && this._penetration(probe, b) !== null);
   }
   _raycastHits(origin, dir, maxDist = 100, opts = {}, nearestOnly = true) {
-    if (!origin || !dir) return [];
+    if (!finiteVecInput(origin) || !finiteVecInput(dir)) return [];
     const o = vec32(origin);
     const raw = vec32(dir);
     const dl = len3(raw);
@@ -14620,11 +14930,12 @@ var PhysicsWorld = class {
       } else if (!byBody.has(body) || t < byBody.get(body).distance) byBody.set(body, hit);
     };
     for (const b of Array.isArray(this.bodies) ? this.bodies : []) {
-      if (!b || !b.pos?.every(Number.isFinite) || !Number.isFinite(b.radius) || !b.half?.every(Number.isFinite)) continue;
+      if (!queryableBody(b)) continue;
       if (((b.layer ?? 1) & mask) === 0) continue;
       if (opts?.includeTriggers === false && b.isTrigger) continue;
       if (typeof opts?.filter === "function" && !safeFilter(opts.filter, b)) continue;
-      if (b.shape === "sphere") {
+      const shape = shapeOfBody(b);
+      if (shape === "sphere") {
         const oc = [o[0] - b.pos[0], o[1] - b.pos[1], o[2] - b.pos[2]];
         const bq = dot(oc, d);
         const cq = dot(oc, oc) - b.radius ** 2;
@@ -14634,8 +14945,8 @@ var PhysicsWorld = class {
         if (t < 0) t = -bq + Math.sqrt(disc);
         if (t < 0) continue;
         const p = [o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t];
-        consider(b, t, [(p[0] - b.pos[0]) / b.radius, (p[1] - b.pos[1]) / b.radius, (p[2] - b.pos[2]) / b.radius]);
-      } else if (b.shape === "box") {
+        consider(b, t, b.radius > 0 ? [(p[0] - b.pos[0]) / b.radius, (p[1] - b.pos[1]) / b.radius, (p[2] - b.pos[2]) / b.radius] : [-d[0], -d[1], -d[2]]);
+      } else if (shape === "box") {
         const [lo, hi] = b.aabb;
         let tmin = -Infinity, tmax = Infinity, axisMin = -1, axisMax = -1;
         for (let i = 0; i < 3; i++) {
@@ -14681,7 +14992,7 @@ var PhysicsWorld = class {
           if (t < 0) t = -bq + Math.sqrt(disc);
           if (t < 0) continue;
           const p = [o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t];
-          consider(b, t, [(p[0] - c[0]) / b.radius, (p[1] - c[1]) / b.radius, (p[2] - c[2]) / b.radius]);
+          consider(b, t, b.radius > 0 ? [(p[0] - c[0]) / b.radius, (p[1] - c[1]) / b.radius, (p[2] - c[2]) / b.radius] : [-d[0], -d[1], -d[2]]);
         }
         const ox = o[0] - b.pos[0], oz = o[2] - b.pos[2];
         const aq = d[0] * d[0] + d[2] * d[2];
@@ -14694,7 +15005,7 @@ var PhysicsWorld = class {
               if (t < 0) continue;
               const p = [o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t];
               if (p[1] < segA[1] || p[1] > segB[1]) continue;
-              consider(b, t, [(p[0] - b.pos[0]) / b.radius, 0, (p[2] - b.pos[2]) / b.radius]);
+              consider(b, t, b.radius > 0 ? [(p[0] - b.pos[0]) / b.radius, 0, (p[2] - b.pos[2]) / b.radius] : [-d[0], 0, -d[2]]);
               break;
             }
           }
@@ -14741,10 +15052,10 @@ var CharacterController = class {
     return this.velocity;
   }
   get canDash() {
-    return this._dashCooldown <= 0;
+    return !(this._dashCooldown > 0);
   }
   get dashCooldownRemaining() {
-    return Math.max(0, this._dashCooldown);
+    return Number.isFinite(this._dashCooldown) ? Math.max(0, this._dashCooldown) : 0;
   }
   get feetY() {
     return this.position[1] - this.height / 2;
@@ -14778,6 +15089,9 @@ var CharacterController = class {
   // Succeeds on the ground or within coyote time; otherwise the press is
   // buffered briefly and fires on landing (returns false until it does).
   jump() {
+    if (!Number.isFinite(this._coyote)) this._coyote = 0;
+    if (!Number.isFinite(this.jumpSpeed)) this.jumpSpeed = 8;
+    if (!Array.isArray(this.velocity)) this.velocity = vec32(this.velocity);
     if (this.grounded || this._coyote > 0) {
       this.velocity[1] = this.jumpSpeed;
       this.grounded = false;
@@ -14785,13 +15099,15 @@ var CharacterController = class {
       this._jumpBuffer = 0;
       return true;
     }
-    this._jumpBuffer = this.jumpBufferTime;
+    this._jumpBuffer = clamp2(finite(this.jumpBufferTime, 0.12), 0, 1);
     return false;
   }
   // Fast horizontal burst. power = dash speed (units/s); dir defaults to the
   // current facing. Returns false while on cooldown.
   dash(dir, power) {
+    if (!Number.isFinite(this._dashCooldown) || this._dashCooldown < 0) this._dashCooldown = 0;
     if (this._dashCooldown > 0) return false;
+    this._facing = vec32(this._facing, [0, 0, -1]);
     let v = dir ? vec32(dir) : [...this._facing];
     v[1] = 0;
     let l = len3(v);
@@ -14802,8 +15118,9 @@ var CharacterController = class {
     const p = clamp2(finite(power, this.dashSpeed), 0, 60);
     this._dashVel = [v[0] / l * p, 0, v[2] / l * p];
     this._facing = [v[0] / l, 0, v[2] / l];
-    this._dashTime = this.dashDuration;
-    this._dashCooldown = this.dashCooldown;
+    this._dashTime = clamp2(finite(this.dashDuration, 0.18), 0.01, 2);
+    this._dashCooldown = Math.max(0, finite(this.dashCooldown, 0.6));
+    if (!Array.isArray(this.velocity)) this.velocity = vec32(this.velocity);
     this.velocity[0] = this._dashVel[0];
     this.velocity[2] = this._dashVel[2];
     return true;
@@ -14823,11 +15140,20 @@ var CharacterController = class {
     this.gravity = clamp2(finite(this.gravity, GRAV), -1e4, 1e4);
     this.stepHeight = Math.min(1e4, Math.max(0, finite(this.stepHeight, 0.45)));
     this.dashSpeed = Math.min(1e4, Math.max(0, finite(this.dashSpeed, 14)));
+    this.dashDuration = clamp2(finite(this.dashDuration, 0.18), 0.01, 2);
+    this.dashCooldown = Math.max(0, finite(this.dashCooldown, 0.6));
+    this.coyoteTime = clamp2(finite(this.coyoteTime, 0.1), 0, 1);
+    this.jumpBufferTime = clamp2(finite(this.jumpBufferTime, 0.12), 0, 1);
+    this._setInput(this._input);
+    this._dashVel = vec32(this._dashVel);
+    for (const k of ["_dashTime", "_dashCooldown", "_coyote", "_jumpBuffer"]) {
+      if (!Number.isFinite(this[k]) || this[k] < 0) this[k] = 0;
+    }
     this.position = vec32(this.position, [0, this.height / 2, 0]);
     this.velocity = vec32(this.velocity);
     if (dt <= 0) return this;
     const speedNow = Math.max(len3(this.velocity), this._dashTime > 0 ? len3(this._dashVel) : 0, this.speed);
-    const sub2 = Math.round(clamp2(Math.ceil(speedNow * dt / (this.radius * 0.5)), 1, 32));
+    const sub2 = Math.round(clamp2(Math.ceil(speedNow * dt / (this.radius * 0.5)), 1, 512));
     const h = dt / sub2;
     const obstacles = this._obstacles();
     for (let i = 0; i < sub2; i++) this._substep(h, obstacles);
@@ -14847,14 +15173,15 @@ var CharacterController = class {
     out.length = 0;
     if (!Array.isArray(this.world?.bodies)) return out;
     for (const b of this.world.bodies) {
-      if (b && !b.dynamic && !b.isTrigger && canCollide(this, b)) out.push(b);
+      if (queryableBody(b) && !b.dynamic && !b.isTrigger && canCollide(this, b)) out.push(b);
     }
     return out;
   }
   // Penetration of this capsule vs one obstacle; normal points obstacle -> character.
   _penVs(ob) {
-    if (ob.shape === "box") return capsuleBoxPen(this.position, this.halfHeight, this.radius, ob);
-    if (ob.shape === "sphere") {
+    const shape = shapeOfBody(ob);
+    if (shape === "box") return capsuleBoxPen(this.position, this.halfHeight, this.radius, ob);
+    if (shape === "sphere") {
       const c = closestOnSegment(ob.pos, ...segEnds(this.position, this.halfHeight));
       const d2 = [c[0] - ob.pos[0], c[1] - ob.pos[1], c[2] - ob.pos[2]];
       const dist2 = len3(d2), r2 = this.radius + ob.radius;
@@ -16307,6 +16634,9 @@ var Engine = class {
     if (!c.clientWidth && !c.clientHeight && c.width >= 2 && c.height >= 2) {
       return { w: c.width, h: c.height };
     }
+    if ((!c.clientWidth || !c.clientHeight) && c.width >= 2 && c.height >= 2 && typeof c.clientWidth === "number" && typeof c.clientHeight === "number") {
+      return { w: c.width, h: c.height };
+    }
     const rawDpr = typeof window !== "undefined" && window.devicePixelRatio || 1;
     const dpr = Math.min(Number.isFinite(rawDpr) && rawDpr > 0 ? rawDpr : 1, num(this.dprCap, 1.25, 0.25, 4));
     let w = Math.floor((c.clientWidth || c.width || typeof window !== "undefined" && window.innerWidth || 800) * dpr);
@@ -16419,11 +16749,11 @@ var Engine = class {
     c.fov = clamp(num(c.fov, 52), 8, 150);
     c.near = clamp(num(c.near, 0.1), 1e-3, 100);
     c.far = clamp(num(c.far, 800), c.near + 0.01, 1e5);
-    if (!c.lookAt) c.target = vec3(c.target, [0, 1.2, 0]);
+    if (!c.lookAt) c.target = vec3(c.target, [0, 1.2, 0], -1e6, 1e6);
     let eye, target;
     if (c.lookAt) {
-      eye = vec3(c.pos, [0, 2, 10]);
-      c.target = vec3(c.lookAt, [0, 0, 0]);
+      eye = vec3(c.pos, [0, 2, 10], -1e6, 1e6);
+      c.target = vec3(c.lookAt, [0, 0, 0], -1e6, 1e6);
       target = c.target;
       c.pos = eye;
     } else {
@@ -17034,7 +17364,9 @@ function sphereHit(a, b) {
   return Math.hypot(pa[0] - pb[0], pa[1] - pb[1], pa[2] - pb[2]) <= ra + rb;
 }
 function overlaps(pa, ra, pb, rb) {
-  return Math.hypot(pa[0] - pb[0], pa[1] - pb[1], pa[2] - pb[2]) <= ra + rb;
+  const dx = pa[0] - pb[0], dy = pa[1] - pb[1], dz = pa[2] - pb[2];
+  const r = ra + rb;
+  return dx * dx + dy * dy + dz * dz <= r * r;
 }
 var isVec = (v) => !!v && Number.isFinite(v[0]) && Number.isFinite(v[1]) && Number.isFinite(v[2]);
 var IDENTITY_AXES = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
@@ -17059,8 +17391,11 @@ function shapeOf(box) {
       let axes = IDENTITY_AXES;
       if (Array.isArray(box.axes) && box.axes.length >= 3 && isVec(box.axes[0]) && isVec(box.axes[1]) && isVec(box.axes[2])) {
         axes = box.axes.slice(0, 3).map((ax, i) => {
-          const l = Math.hypot(ax[0], ax[1], ax[2]);
-          return l > 1e-9 ? [ax[0] / l, ax[1] / l, ax[2] / l] : IDENTITY_AXES[i];
+          const m = Math.max(Math.abs(ax[0]), Math.abs(ax[1]), Math.abs(ax[2]));
+          if (!(m > 1e-9)) return IDENTITY_AXES[i];
+          const sx = ax[0] / m, sy = ax[1] / m, sz = ax[2] / m;
+          const l = Math.hypot(sx, sy, sz);
+          return [sx / l, sy / l, sz / l];
         });
       }
       const boundR = Math.hypot(half[0], half[1], half[2]);
@@ -17213,6 +17548,7 @@ var CombatSystem = class {
     this.hitCooldown = Math.min(3600, Math.max(0, finite3(opts.hitCooldown, 0)));
     this._onHitCb = typeof opts.onHit === "function" ? opts.onHit : null;
     this.fighters = /* @__PURE__ */ new Map();
+    this._fighterSet = /* @__PURE__ */ new Set();
     this._fighterList = null;
     this.time = 0;
     this._state = /* @__PURE__ */ new WeakMap();
@@ -17241,7 +17577,15 @@ var CombatSystem = class {
       warn(`fighter "${id}" onHit is not a function; ignoring it.`);
       fighter = { ...fighter, onHit: void 0 };
     }
+    const replaced = this.fighters.get(id);
     this.fighters.set(id, fighter);
+    if (!(this._fighterSet instanceof Set)) this._fighterSet = new Set(this.fighters.values());
+    else {
+      this._fighterSet.add(fighter);
+      if (replaced && replaced !== fighter && ![...this.fighters.values()].includes(replaced)) {
+        this._fighterSet.delete(replaced);
+      }
+    }
     this._fighterList = null;
     return fighter;
   }
@@ -17265,8 +17609,14 @@ var CombatSystem = class {
   /** Remove a fighter by id (or by fighter object). Returns true if removed. */
   unregister(id) {
     const key = id && typeof id === "object" ? id.id : id;
+    const fighter = this.fighters.get(key);
     const removed = this.fighters.delete(key);
-    if (removed) this._fighterList = null;
+    if (removed) {
+      this._fighterList = null;
+      if (this._fighterSet instanceof Set && ![...this.fighters.values()].includes(fighter)) {
+        this._fighterSet.delete(fighter);
+      }
+    }
     return removed;
   }
   getFighter(id) {
@@ -17274,6 +17624,7 @@ var CombatSystem = class {
   }
   clear() {
     this.fighters.clear();
+    if (this._fighterSet instanceof Set) this._fighterSet.clear();
     this._fighterList = null;
   }
   get size() {
@@ -17299,7 +17650,13 @@ var CombatSystem = class {
       const step = Math.min(10, Math.max(0, finite3(dt, 0)));
       if (!Number.isFinite(dt)) warn("update(dt) got a non-finite dt; treating it as 0.");
       else if (dt < 0) warn("update(dt) got a negative dt; treating it as 0.");
+      this.defaultDamage = Math.min(1e9, Math.max(0, finite3(this.defaultDamage, 10)));
+      this.hitCooldown = Math.min(3600, Math.max(0, finite3(this.hitCooldown, 0)));
+      if (!Number.isFinite(this.time) || this.time < 0) this.time = 0;
       this.time += step;
+      if (!(this._fighterSet instanceof Set) || this._fighterSet.size !== this.fighters.size) {
+        this._fighterSet = new Set(this.fighters.values());
+      }
       if (!this._fighterList || this._fighterList.length !== this.fighters.size) {
         this._fighterList = [...this.fighters.values()];
       }
@@ -17321,12 +17678,14 @@ var CombatSystem = class {
         hurtShapes.set(f, list);
       }
       for (const attacker of fighters) {
+        if (!this._fighterSet.has(attacker)) continue;
         const hitboxes = attacker.rig?.hitboxes;
         if (!Array.isArray(hitboxes)) {
           if (hitboxes !== void 0) warn(`fighter "${attacker.id}" rig.hitboxes is not an array; skipping.`);
           continue;
         }
         for (const hitbox of hitboxes) {
+          if (!this._fighterSet.has(attacker)) break;
           if (!hitbox || typeof hitbox !== "object") continue;
           const state = this._hitboxState(hitbox);
           const stamp = hitbox._combatActivation || 0;
@@ -17353,6 +17712,8 @@ var CombatSystem = class {
           const hp = shapeA.c, hr = shapeA.r;
           const cooldown = Math.min(3600, Math.max(0, finite3(hitbox.cooldown, this.hitCooldown)));
           for (const defender of fighters) {
+            if (hitbox.active === false || !this._fighterSet.has(attacker)) break;
+            if (!this._fighterSet.has(defender)) continue;
             if (defender === attacker || defender.rig === attacker.rig) continue;
             if (defender.id !== void 0 && defender.id !== null && defender.id === attacker.id) continue;
             if (!this.friendlyFire && attacker.team !== void 0 && attacker.team !== null && defender.team !== void 0 && defender.team !== null && attacker.team === defender.team) continue;
@@ -17500,7 +17861,13 @@ function attachOne(rig, kind, spec) {
     }
     if (!box) return null;
   } else {
-    const list = kind === "hit" ? rig.hitboxes ?? (rig.hitboxes = []) : rig.hurtboxes ?? (rig.hurtboxes = []);
+    let list;
+    try {
+      list = kind === "hit" ? rig.hitboxes ?? (rig.hitboxes = []) : rig.hurtboxes ?? (rig.hurtboxes = []);
+    } catch {
+      warn(`rig.${kind}boxes is read-only; cannot attach "${name}".`);
+      return null;
+    }
     if (!Array.isArray(list)) {
       warn(`rig.${kind}boxes is not an array; cannot attach "${name}".`);
       return null;
@@ -17527,11 +17894,20 @@ function attachOne(rig, kind, spec) {
       box.axes = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
       box.radius = Math.hypot(...box.halfExtents);
     }
-    list.push(box);
+    try {
+      list.push(box);
+    } catch {
+      warn(`rig.${kind}boxes is read-only; cannot attach "${name}".`);
+      return null;
+    }
   }
-  if (spec.damage !== void 0) box.damage = spec.damage;
-  if (spec.knockback !== void 0) box.knockback = spec.knockback;
-  if (kind === "hit") box.active = false;
+  try {
+    if (spec.damage !== void 0) box.damage = spec.damage;
+    if (spec.knockback !== void 0) box.knockback = spec.knockback;
+    if (kind === "hit") box.active = false;
+  } catch {
+    warn(`${kind}box "${name}" is read-only; combat fields not stamped.`);
+  }
   return box;
 }
 function attachFighterBoxes(rig, preset = "humanoid") {
@@ -17608,6 +17984,14 @@ var ImpactFX = class {
     this._shakeTimer = 0;
     this._t = 0;
   }
+  // Mutated-to-NaN state must recover instead of wedging hit-stop/shake
+  // (Math.max(NaN, x) is NaN) or emitting a NaN timeScale/offset.
+  _sanitize() {
+    this.hitStopScale = clamp3(finite3(this.hitStopScale, 0.05), 0, 1);
+    for (const k of ["_stopTimer", "_shakeAmount", "_shakeDuration", "_shakeTimer", "_t"]) {
+      if (!Number.isFinite(this[k]) || this[k] < 0) this[k] = 0;
+    }
+  }
   /** Freeze gameplay (timeScale -> hitStopScale) for `seconds` of real time. */
   hitStop(seconds) {
     const s = finite3(seconds, NaN);
@@ -17615,6 +17999,7 @@ var ImpactFX = class {
       warn("hitStop(seconds) needs a positive number of seconds.");
       return this;
     }
+    this._sanitize();
     this._stopTimer = Math.max(this._stopTimer, Math.min(s, 10));
     return this;
   }
@@ -17625,6 +18010,7 @@ var ImpactFX = class {
       warn("shake(amount, duration) needs positive numbers.");
       return this;
     }
+    this._sanitize();
     this._shakeAmount = Math.max(this._shakeAmount * this._shakeDecay(), Math.min(a, 100));
     this._shakeDuration = Math.max(this._shakeTimer, Math.min(d, 10));
     this._shakeTimer = this._shakeDuration;
@@ -17648,6 +18034,7 @@ var ImpactFX = class {
   }
   /** Advance by real (unscaled) dt. Returns { timeScale, shakeOffset:[x,y,z] }. */
   update(realDt) {
+    this._sanitize();
     let dt = finite3(realDt, NaN);
     if (!(dt >= 0)) {
       warn("ImpactFX.update(realDt) needs a non-negative dt; treating it as 0.");

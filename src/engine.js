@@ -300,6 +300,14 @@ export class Engine {
     if (!c.clientWidth && !c.clientHeight && c.width >= 2 && c.height >= 2) {
       return { w: c.width, h: c.height };
     }
+    // One CSS dimension collapsed to 0 (hidden/collapsed layout) while the
+    // other is live: falling through would size that axis from
+    // c.width*dpr, so every resize event multiplied it by DPR again until
+    // the 8192 cap. Keep the current pixel size until layout returns.
+    if ((!c.clientWidth || !c.clientHeight) && c.width >= 2 && c.height >= 2
+      && typeof c.clientWidth === 'number' && typeof c.clientHeight === 'number') {
+      return { w: c.width, h: c.height };
+    }
     const rawDpr = (typeof window !== 'undefined' && window.devicePixelRatio) || 1;
     const dpr = Math.min(Number.isFinite(rawDpr) && rawDpr > 0 ? rawDpr : 1, num(this.dprCap, 1.25, 0.25, 4));
     let w = Math.floor((c.clientWidth || c.width || (typeof window !== 'undefined' && window.innerWidth) || 800) * dpr);
@@ -406,11 +414,14 @@ export class Engine {
     c.fov = clamp(num(c.fov, 52), 8, 150);
     c.near = clamp(num(c.near, 0.1), 0.001, 100);
     c.far = clamp(num(c.far, 800), c.near + 0.01, 100000);
-    if (!c.lookAt) c.target = vec3(c.target, [0, 1.2, 0]);
+    if (!c.lookAt) c.target = vec3(c.target, [0, 1.2, 0], -1e6, 1e6);
     let eye, target;
     if (c.lookAt) {
-      eye = vec3(c.pos, [0, 2, 10]);
-      c.target = vec3(c.lookAt, [0, 0, 0]);
+      // Clamp magnitude: finite-but-huge coordinates (1e308) overflow the
+      // lookAt subtraction to Infinity/NaN view matrices. 1e6 is already
+      // past float32 matrix precision and the max far plane.
+      eye = vec3(c.pos, [0, 2, 10], -1e6, 1e6);
+      c.target = vec3(c.lookAt, [0, 0, 0], -1e6, 1e6);
       target = c.target;
       c.pos = eye;
     } else {

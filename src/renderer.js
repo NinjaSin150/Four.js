@@ -165,7 +165,8 @@ export class Renderer {
   }
 
   _initGL() {
-    const gl = this.canvas.getContext('webgl2', {
+    let gl = null;
+    try { gl = this.canvas.getContext('webgl2', {
       antialias: false, alpha: false, depth: true, stencil: false,
       // preserveDrawingBuffer stays off: it forces a full-canvas copy on
       // every present (very costly on software GPUs). captureFrame()
@@ -173,6 +174,7 @@ export class Renderer {
       powerPreference: 'high-performance', preserveDrawingBuffer: false,
       failIfMajorPerformanceCaveat: false,
     });
+    } catch { gl = null; } // e.g. canvas already bound to a 2d context
     if (!gl) {
       this._noGL = true;
       this._lost = true;
@@ -181,6 +183,7 @@ export class Renderer {
     }
     this._noGL = false;
     this.gl = gl;
+    this._maxTex = Math.max(256, gl.getParameter(gl.MAX_TEXTURE_SIZE) || 4096);
     this._extFloat = !!gl.getExtension('EXT_color_buffer_float');
     this._extFloatLinear = !!gl.getExtension('OES_texture_float_linear');
     this.u = new Map();
@@ -280,21 +283,28 @@ export class Renderer {
   // unchanged post state) is pure overhead. Matrices are NOT cached — their
   // backing arrays are mutated in place. Cache is keyed by program object,
   // so context-restore recompiles naturally start cold.
-  _ucached(prog, n, vals) {
+  // Last line of defence before GL: in-place mutation (mat.color[0]=NaN,
+  // light.intensity=Infinity, scene.sky.top=null) bypasses every upstream
+  // normalizer, and one NaN uniform poisons the whole frame. Non-finite /
+  // missing components upload as 0. Comparisons are inline so a cache hit
+  // (the per-entity steady state) allocates no array and no closure.
+  _ucached(prog, n, a, b, c, d, len) {
     let m = this._uVal?.get(prog);
     if (!m) { m = {}; (this._uVal ??= new Map()).set(prog, m); }
     const prev = m[n];
-    if (prev && prev.length === vals.length && prev.every((x, i) => x === vals[i])) return true;
-    m[n] = [...vals];
+    if (prev && prev.length === len && prev[0] === a
+      && (len < 2 || prev[1] === b) && (len < 3 || prev[2] === c)
+      && (len < 4 || prev[3] === d)) return true;
+    m[n] = len === 1 ? [a] : len === 2 ? [a, b] : len === 3 ? [a, b, c] : [a, b, c, d];
     return false;
   }
-  _u1(prog, n, v) { const l = this._loc(prog, n); if (l && !this._ucached(prog, n, [v])) this.gl.uniform1f(l, v); }
-  _u2(prog, n, v) { const l = this._loc(prog, n); if (l && !this._ucached(prog, n, [v[0], v[1]])) this.gl.uniform2f(l, v[0], v[1]); }
-  _u3(prog, n, v) { const l = this._loc(prog, n); if (l && !this._ucached(prog, n, [v[0], v[1], v[2]])) this.gl.uniform3f(l, v[0], v[1], v[2]); }
-  _u4(prog, n, v) { const l = this._loc(prog, n); if (l && !this._ucached(prog, n, [v[0], v[1], v[2], v[3]])) this.gl.uniform4f(l, v[0], v[1], v[2], v[3]); }
+  _u1(prog, n, v) { const l = this._loc(prog, n); const a = Number.isFinite(v) ? v : 0; if (l && !this._ucached(prog, n, a, 0, 0, 0, 1)) this.gl.uniform1f(l, a); }
+  _u2(prog, n, v) { const l = this._loc(prog, n); const a = Number.isFinite(v?.[0]) ? v[0] : 0, b = Number.isFinite(v?.[1]) ? v[1] : 0; if (l && !this._ucached(prog, n, a, b, 0, 0, 2)) this.gl.uniform2f(l, a, b); }
+  _u3(prog, n, v) { const l = this._loc(prog, n); const a = Number.isFinite(v?.[0]) ? v[0] : 0, b = Number.isFinite(v?.[1]) ? v[1] : 0, c = Number.isFinite(v?.[2]) ? v[2] : 0; if (l && !this._ucached(prog, n, a, b, c, 0, 3)) this.gl.uniform3f(l, a, b, c); }
+  _u4(prog, n, v) { const l = this._loc(prog, n); const a = Number.isFinite(v?.[0]) ? v[0] : 0, b = Number.isFinite(v?.[1]) ? v[1] : 0, c = Number.isFinite(v?.[2]) ? v[2] : 0, d = Number.isFinite(v?.[3]) ? v[3] : 0; if (l && !this._ucached(prog, n, a, b, c, d, 4)) this.gl.uniform4f(l, a, b, c, d); }
   _um4(prog, n, v) { const l = this._loc(prog, n); if (l) this.gl.uniformMatrix4fv(l, false, v); }
   _um3(prog, n, v) { const l = this._loc(prog, n); if (l) this.gl.uniformMatrix3fv(l, false, v); }
-  _ui(prog, n, v) { const l = this._loc(prog, n); if (l && !this._ucached(prog, 'i:' + n, [v])) this.gl.uniform1i(l, v); }
+  _ui(prog, n, v) { const l = this._loc(prog, n); const a = Number.isFinite(v) ? Math.trunc(v) : 0; if (l && !this._ucached(prog, 'i:' + n, a, 0, 0, 0, 1)) this.gl.uniform1i(l, a); }
 
   /** Active uniforms named uProc* in a program (procedural-material fields).
    *  Introspected once per program; empty for shaders without them, so this
@@ -366,7 +376,8 @@ export class Renderer {
   _initShadow() {
     const gl = this.gl;
     if (this.shadowTex) { gl.deleteTexture(this.shadowTex); gl.deleteFramebuffer(this.shadowFbo); }
-    const size = this._shadowSize || 1024;
+    const rawSize = num(this._shadowSize, 1024);
+    const size = Math.min(clamp(Math.floor(rawSize > 0 ? rawSize : 1024), 128, 4096), this._maxTex || 4096);
     const tex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT24, size, size, 0, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null);
@@ -1138,15 +1149,20 @@ export class Renderer {
       else matrices.set(e.world, i * 16);
       if (colors) {
         const tint = e.userData?.tint;
+        // Match the per-entity path (_u3): non-finite components are 0,
+        // never NaN into the instance buffer.
+        const b0 = Number.isFinite(base[0]) ? base[0] : 0;
+        const b1 = Number.isFinite(base[1]) ? base[1] : 0;
+        const b2 = Number.isFinite(base[2]) ? base[2] : 0;
         if (Array.isArray(tint)) {
-          colors[i * 3] = base[0] * (tint[0] ?? 1);
-          colors[i * 3 + 1] = base[1] * (tint[1] ?? 1);
-          colors[i * 3 + 2] = base[2] * (tint[2] ?? 1);
+          colors[i * 3] = b0 * (Number.isFinite(tint[0]) ? tint[0] : 0);
+          colors[i * 3 + 1] = b1 * (Number.isFinite(tint[1]) ? tint[1] : 0);
+          colors[i * 3 + 2] = b2 * (Number.isFinite(tint[2]) ? tint[2] : 0);
         } else {
           const t = Number.isFinite(tint) ? tint : 1;
-          colors[i * 3] = base[0] * t;
-          colors[i * 3 + 1] = base[1] * t;
-          colors[i * 3 + 2] = base[2] * t;
+          colors[i * 3] = b0 * t;
+          colors[i * 3 + 1] = b1 * t;
+          colors[i * 3 + 2] = b2 * t;
         }
       }
     }
@@ -1288,12 +1304,15 @@ export class Renderer {
       if (e.light.type === 'sun') { if (!sun) sun = e; }
       else if (e.light.type === 'point' || e.light.type === 'spot') points.push(e);
       else if (e.light.type === 'ambient' || e.light.type === 'hemisphere') {
-        ambient[0] += e.light.color[0] * e.light.intensity * 0.3;
-        ambient[1] += e.light.color[1] * e.light.intensity * 0.3;
-        ambient[2] += e.light.color[2] * e.light.intensity * 0.3;
+        const c = e.light.color, k = num(e.light.intensity, 0, 0, 1e5) * 0.3;
+        ambient[0] += (Number.isFinite(c?.[0]) ? c[0] : 0) * k;
+        ambient[1] += (Number.isFinite(c?.[1]) ? c[1] : 0) * k;
+        ambient[2] += (Number.isFinite(c?.[2]) ? c[2] : 0) * k;
       }
     }
-    points.sort((a, b) => (b.light.intensity * (b.light.range || 1)) - (a.light.intensity * (a.light.range || 1)));
+    const score = (e) => (Number.isFinite(e.light.intensity) ? e.light.intensity : 0)
+      * (Number.isFinite(e.light.range) ? e.light.range : 1);
+    points.sort((a, b) => score(b) - score(a));
     return { sun, points: points.slice(0, MAX_LIGHTS), ambient };
   }
 
@@ -1301,9 +1320,10 @@ export class Renderer {
     if (lights.sun) {
       const l = lights.sun.light;
       const dir = m4.transformDir(lights.sun.world, l.direction);
-      return { dir: vnorm(dir), color: l.color, intensity: l.intensity, castShadow: l.castShadow };
+      return { dir: vnorm(dir), color: l.color, intensity: num(l.intensity, 2.4, 0, 1e5), castShadow: l.castShadow };
     }
-    return { dir: vnorm(scene.sky.sunDir || [-0.45, 0.85, 0.3]), color: scene.sky.sun || [1, 0.96, 0.88], intensity: scene.sky.sunIntensity ?? 2.2, castShadow: true };
+    const sky = scene.sky || {};
+    return { dir: vnorm(sky.sunDir || [-0.45, 0.85, 0.3]), color: sky.sun || [1, 0.96, 0.88], intensity: num(sky.sunIntensity, 2.2, 0, 1e5), castShadow: true };
   }
 
   _setLightUniforms(prog, scene, sun, points, state, ambient = [0, 0, 0]) {
@@ -1327,10 +1347,12 @@ export class Renderer {
       const e = points[i];
       const p = m4.transformPoint(e.world, [0, 0, 0]);
       pos[i * 3] = p[0]; pos[i * 3 + 1] = p[1]; pos[i * 3 + 2] = p[2];
-      const l = e.light;
-      col[i * 3] = l.color[0]; col[i * 3 + 1] = l.color[1]; col[i * 3 + 2] = l.color[2];
-      par[i * 2] = l.intensity;
-      par[i * 2 + 1] = l.range;
+      const l = e.light, c = l.color;
+      col[i * 3] = Number.isFinite(c?.[0]) ? c[0] : 0;
+      col[i * 3 + 1] = Number.isFinite(c?.[1]) ? c[1] : 0;
+      col[i * 3 + 2] = Number.isFinite(c?.[2]) ? c[2] : 0;
+      par[i * 2] = num(l.intensity, 0, 0, 1e5);
+      par[i * 2 + 1] = num(l.range, 0, 0, 1e5);
     }
     if (n > 0) {
       let loc = this._loc(prog, 'uPointPos[0]'); if (loc) gl.uniform3fv(loc, pos);
@@ -1345,26 +1367,37 @@ export class Renderer {
       const { pp, pc, pr } = sc;
       pp.fill(0); pc.fill(0); pr.fill(0);
       for (let i = 0; i < pn; i++) {
-        pp[i * 3] = probes[i].pos[0]; pp[i * 3 + 1] = probes[i].pos[1]; pp[i * 3 + 2] = probes[i].pos[2];
-        pc[i * 3] = probes[i].color[0]; pc[i * 3 + 1] = probes[i].color[1]; pc[i * 3 + 2] = probes[i].color[2];
-        pr[i] = probes[i].radius;
+        const p = probes[i]?.pos, c = probes[i]?.color;
+        pp[i * 3] = Number.isFinite(p?.[0]) ? p[0] : 0;
+        pp[i * 3 + 1] = Number.isFinite(p?.[1]) ? p[1] : 0;
+        pp[i * 3 + 2] = Number.isFinite(p?.[2]) ? p[2] : 0;
+        pc[i * 3] = Number.isFinite(c?.[0]) ? c[0] : 0;
+        pc[i * 3 + 1] = Number.isFinite(c?.[1]) ? c[1] : 0;
+        pc[i * 3 + 2] = Number.isFinite(c?.[2]) ? c[2] : 0;
+        pr[i] = num(probes[i]?.radius, 0, 0, 1e5);
       }
       let loc = this._loc(prog, 'uProbePos[0]'); if (loc) gl.uniform3fv(loc, pp);
       loc = this._loc(prog, 'uProbeColor[0]'); if (loc) gl.uniform3fv(loc, pc);
       loc = this._loc(prog, 'uProbeRadius[0]'); if (loc) gl.uniform1fv(loc, pr);
     }
     this._ui(prog, 'uNumProbes', pn);
-    this._u1(prog, 'uGIStrength', state.giStrength ?? 0.85);
-    const amb = ambient;
-    this._u3(prog, 'uSkyCol', [scene.sky.top[0] + amb[0], scene.sky.top[1] + amb[1], scene.sky.top[2] + amb[2]]);
-    this._u3(prog, 'uGroundCol', [scene.sky.bottom[0] + amb[0] * 0.6, scene.sky.bottom[1] + amb[1] * 0.6, scene.sky.bottom[2] + amb[2] * 0.6]);
+    this._u1(prog, 'uGIStrength', num(state.giStrength, 0.85, 0, 4));
+    const amb = ambient, top = scene.sky?.top, bot = scene.sky?.bottom;
+    const skyC = this._skyColScratch ??= [0, 0, 0], gndC = this._gndColScratch ??= [0, 0, 0];
+    for (let k = 0; k < 3; k++) {
+      skyC[k] = (Number.isFinite(top?.[k]) ? top[k] : 0) + amb[k];
+      gndC[k] = (Number.isFinite(bot?.[k]) ? bot[k] : 0) + amb[k] * 0.6;
+    }
+    this._u3(prog, 'uSkyCol', skyC);
+    this._u3(prog, 'uGroundCol', gndC);
   }
 
   // ---------- shadow ----------
   _renderShadow(scene, state, sun, camPos = [0, 0, 0]) {
     const gl = this.gl;
     if (!this.pDepth) return;
-    const size = state.shadowSize || 1024;
+    const rawSize = num(state.shadowSize, 1024);
+    const size = Math.min(clamp(Math.floor(rawSize > 0 ? rawSize : 1024), 128, 4096), this._maxTex || 4096);
     if (size !== this._shadowSize) { this._shadowSize = size; this._initShadow(); }
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.shadowFbo);
     gl.viewport(0, 0, size, size);
@@ -1374,8 +1407,10 @@ export class Renderer {
     gl.enable(gl.CULL_FACE);
     gl.cullFace(gl.FRONT);
     gl.useProgram(this.pDepth);
-    const center = this._shadowCenter || [0, 0, 0];
-    const ext = state.shadowExtent || 40;
+    const sc0 = this._shadowCenter;
+    const center = [0, 1, 2].map((k) => (Number.isFinite(sc0?.[k]) ? sc0[k] : 0));
+    const rawExt = num(state.shadowExtent, 40);
+    const ext = clamp(rawExt > 0 ? rawExt : 40, 1, 1000);
     const eye = [center[0] + sun.dir[0] * 70, center[1] + sun.dir[1] * 70, center[2] + sun.dir[2] * 70];
     const view = M4(), proj = M4();
     m4.lookAt(view, eye, center, [0, 1, 0]);
@@ -1461,9 +1496,15 @@ export class Renderer {
     this.stats.drawCalls = 0; this.stats.tris = 0; this.stats.instances = 0; this.stats.lods = 0; this.stats.culled = 0;
 
     scene.evaluate();
-    const scale = clamp(num(state.resolutionScale, 1, 0.25, 1), 0.25, 1);
-    const RW = Math.max(2, Math.floor(W * scale));
-    const RH = Math.max(2, Math.floor(H * scale));
+    // Floor 0.15: engine DRS sheds to 0.18 under <5fps; a 0.25 clamp here
+    // silently defeated that last step.
+    const scale = clamp(num(state.resolutionScale, 1, 0.15, 1), 0.15, 1);
+    // Cap targets at MAX_TEXTURE_SIZE: an 8192px canvas on a 4096-max GPU
+    // otherwise makes every target incomplete and renders black forever;
+    // capped targets present via the normal upscale blit.
+    const maxTex = this._maxTex || 4096;
+    const RW = Math.min(maxTex, Math.max(2, Math.floor(W * scale)));
+    const RH = Math.min(maxTex, Math.max(2, Math.floor(H * scale)));
     // Only allocate targets for enabled passes; LDR intermediate only exists
     // for FXAA (otherwise composite goes straight to the canvas).
     this._ensureTargets(RW, RH, W, H, {
@@ -1478,14 +1519,14 @@ export class Renderer {
       hdr: scale > 0.62,
     });
     if (!this._targets) return;
-    // Target (re)creation binds textures; clear again before any pass draws.
-    for (let i = 0; i < 8; i++) { gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_2D, null); }
-    gl.activeTexture(gl.TEXTURE0);
+    // No second unbind loop: _mkTex/_mkDepthTex unbind what they create,
+    // and the loop at frame start already cleared last frame's bindings.
     const t = this._targets;
 
     const lights = this._collectLights(scene);
     const sun = this._sun(scene, lights);
-    if (state.gi !== false && (this._giFrame++ % (state.giEvery || 4) === 0 || !scene._gi.probes.length)) scene.buildGI();
+    const giEvery = Math.max(1, Math.floor(num(state.giEvery, 4, 1, 1024)));
+    if (state.gi !== false && (this._giFrame++ % giEvery === 0 || !scene._gi?.probes?.length)) scene.buildGI();
 
     if (state.shadows) {
       // Under dynamic-resolution shed the shadow map refreshes every
@@ -1506,8 +1547,10 @@ export class Renderer {
     const needNormal = !!(state.ssao || state.ssr);
     gl.drawBuffers(needNormal ? [gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1] : [gl.COLOR_ATTACHMENT0, gl.NONE]);
     gl.viewport(0, 0, RW, RH);
-    const bg = scene.background || [0.05, 0.06, 0.08];
-    gl.clearColor(bg[0], bg[1], bg[2], 1);
+    const bg = scene.background;
+    gl.clearColor(Number.isFinite(bg?.[0]) ? bg[0] : 0.05,
+      Number.isFinite(bg?.[1]) ? bg[1] : 0.06,
+      Number.isFinite(bg?.[2]) ? bg[2] : 0.08, 1);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     gl.enable(gl.DEPTH_TEST);
     gl.depthFunc(gl.LEQUAL);
@@ -1549,12 +1592,12 @@ export class Renderer {
     gl.disable(gl.CULL_FACE);
     gl.useProgram(this.pSky);
     this._um4(this.pSky, 'uInvVP', this._invVP || m4.invert(M4(), m4.mul(M4(), cam.proj, cam.view)));
-    this._u3(this.pSky, 'uSkyTop', scene.sky.top);
-    this._u3(this.pSky, 'uSkyBot', scene.sky.bottom);
+    this._u3(this.pSky, 'uSkyTop', scene.sky?.top);
+    this._u3(this.pSky, 'uSkyBot', scene.sky?.bottom);
     this._u3(this.pSky, 'uSunColor', sun.color);
     this._u3(this.pSky, 'uSunDir', sun.dir);
     this._u1(this.pSky, 'uSunI', sun.intensity);
-    this._u1(this.pSky, 'uStars', scene.sky.stars || 0);
+    this._u1(this.pSky, 'uStars', num(scene.sky?.stars, 0, 0, 100));
     this._u1(this.pSky, 'uTime', state.time || 0);
     this._u1(this.pSky, 'uSkyQuality', (state.resolutionScale ?? 1) <= 0.62 ? 1 : 0);
     gl.bindVertexArray(this._postVAO);
@@ -1670,8 +1713,8 @@ export class Renderer {
         this._u3(prog, 'uSunDir', sun.dir);
         this._u3(prog, 'uSunColor', sun.color);
         this._u1(prog, 'uSunIntensity', sun.intensity);
-        this._u3(prog, 'uSkyCol', scene.sky.top);
-        this._u3(prog, 'uGroundCol', scene.sky.bottom);
+        this._u3(prog, 'uSkyCol', scene.sky?.top);
+        this._u3(prog, 'uGroundCol', scene.sky?.bottom);
         return;
       }
       this._u3(prog, 'uCamPos', camPos);
@@ -2172,8 +2215,8 @@ export class Renderer {
     this._u3(this.pComposite, 'uCamPos', cam.pos);
     this._u3(this.pComposite, 'uSunDir', sun.dir);
     this._u3(this.pComposite, 'uSunColor', sun.color);
-    this._u3(this.pComposite, 'uFogColor', scene.fog.color);
-    this._u1(this.pComposite, 'uFogDensity', num(scene.fog.density, 0.006, 0, 1) * (state.fogScale ?? 1));
+    this._u3(this.pComposite, 'uFogColor', scene.fog?.color);
+    this._u1(this.pComposite, 'uFogDensity', num(scene.fog?.density, 0.006, 0, 1) * num(state.fogScale, 1, 0, 100));
     // Gate on the pass output existing, not just the toggle: if a post
     // shader failed to compile, its strength must be 0 or the fallback
     // scene texture bound above would be added back into the image.
@@ -2268,8 +2311,15 @@ export class Renderer {
 }
 
 function vnorm(v) {
-  const l = Math.hypot(v[0], v[1], v[2]) || 1;
-  return [v[0] / l, v[1] / l, v[2] / l];
+  const x = Number.isFinite(v?.[0]) ? v[0] : 0;
+  const y = Number.isFinite(v?.[1]) ? v[1] : 0;
+  const z = Number.isFinite(v?.[2]) ? v[2] : 0;
+  const l = Math.hypot(x, y, z);
+  // Zero/non-finite sun direction: normalize() in GLSL is undefined there
+  // and the shadow camera collapses onto its centre. Fall back to the
+  // default sun direction instead of uploading a zero vector.
+  if (!(l > 1e-6) || !Number.isFinite(l)) return vnorm([-0.45, 0.85, 0.3]);
+  return [x / l, y / l, z / l];
 }
 
 function normalMatrix(m, out) {

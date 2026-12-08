@@ -1030,8 +1030,10 @@ uniform vec3 uSunDir, uSunColor;
 uniform float uSunIntensity;
 uniform vec3 uSkyCol, uGroundCol;
 void main(){
-  vec3 N = normalize(vNormal);
-  float ndl = max(dot(N, normalize(-uSunDir)), 0.0);
+  vec3 N = length(vNormal) > 1e-6 ? normalize(vNormal) : vec3(0.0, 1.0, 0.0);
+  // uSunDir points TO the sun in every other shader; the negated form
+  // lit fallback materials from the opposite side.
+  float ndl = max(dot(N, normalize(uSunDir)), 0.0);
   vec3 c = uMatColor * (uSkyCol * 0.55 + uGroundCol * 0.25 + uSunColor * uSunIntensity * ndl * 0.35);
   frag = vec4(pow(clamp(c, 0.0, 1.0), vec3(1.0/2.2)), 1.0);
 }`;

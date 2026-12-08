@@ -87,12 +87,11 @@ environment-specific and low-sample; see JSON warnings):**
 | SHOWDOWN load-to-ready (fair, median of 3) | 897 ms | 3,980 ms | Four |
 | Console errors | 0 | 0 | Tie |
 
-Current `dist/` after the latest rebuild is 878,039 B (229,900 gzip) for
-`four.js` and 535,853 B (182,212 gzip) for `four.min.js` — larger than the build
-the benchmark JSON weighed (editor, creative tools, embedded Rust/WASM core), so
-the table keeps the measured numbers. The lean `four.js/core` entry is 507,379 B /
-328,726 B minified. No minified Three.js build is vendored, so no
-minified-vs-minified claim is made. Since that benchmark, full-PBR instanced
+Current `dist/` is larger than the build the benchmark JSON weighed (editor,
+creative tools, embedded Rust/WASM core have landed since), so the table keeps
+the measured numbers rather than restating sizes that change every build. The
+lean `four.js/core` entry drops demos/editor/glTF/animation/combat/rig. No
+minified Three.js build is vendored, so no minified-vs-minified claim is made. Since that benchmark, full-PBR instanced
 batching cut measured draw calls to ~60 (fair) / ~78 (showcase) in the same
 scenes vs Three's 94/104; the JSON will be re-measured at the next proof freeze.
 
@@ -392,7 +391,7 @@ its flagship showcase. Copy-pasteable quickstart — two rigged fighters, built-
   addEventListener('keydown', (e) => {
     if (e.key === 'j') hero.animator.play('punch', { fade: 0.08 });
     if (e.key === 'k') hero.animator.play('kick', { fade: 0.08, rootMotion: true });
-    if (e.key === 'l') hero.animator.play('block', { fade: 0.05, layer: 'upper', mask: ['spine', 'armL', 'armR'] });
+    if (e.key === 'l') hero.animator.play('block', { fade: 0.05, layer: 'upper', mask: ['Spine', 'UpperArmL', 'UpperArmR'] });
   });
 
   app.onFrame((dt) => combat.update(dt));
@@ -402,8 +401,8 @@ its flagship showcase. Copy-pasteable quickstart — two rigged fighters, built-
 Under the hood: `Rig` owns a `Bone` hierarchy; `Animator` plays `AnimationClip`s with
 crossfades, layers, bone masks and root motion via
 `animator.play(name, { fade, loop, layer, mask, rootMotion })`.
-`rig.attachHitbox('handR', { radius: 0.18, offset: [0, 0, 0], active: true })` puts a combat
-sphere on any bone; `attachFighterBoxes(fighter)` attaches the standard set.
+`rig.attachHitbox('HandR', { radius: 0.18, offset: [0, 0, 0], active: true })` puts a combat
+sphere on any bone (bone names are exact and case-sensitive — `Spine`, `UpperArmL`, `HandR`); `attachFighterBoxes(fighter)` attaches the standard set.
 Live demo: [`examples/fight.html`](examples/fight.html).
 
 ## GLB loading (v2)
@@ -416,7 +415,7 @@ const model = await loadGLB('fighter.glb', { engine: app }); // meshes + rig + c
 model.animator?.play('idle', { loop: true, fade: 0.2 });
 
 const parsed = parseGLB(await (await fetch('prop.glb')).arrayBuffer()); // no scene attach
-const bytes = await exportGLB(app.scene); // back out as binary glTF
+const bytes = exportGLB(app.scene); // back out as binary glTF (synchronous)
 ```
 
 ## Physics (v2)
@@ -433,7 +432,7 @@ world.add(crate);
 crate.applyImpulse([0, 6, 0]);
 
 const player = new CharacterController(world, { radius: 0.35, height: 1.8, speed: 5 });
-app.onFrame((dt) => { player.move([0, 0, -1], dt); player.update(dt); });
+app.onFrame((dt) => player.move([0, 0, -1], dt)); // move(dir, dt) steps once — do not also call update(dt)
 // Physics.Body and Physics.RigidBody are the same class; world.raycast(o, d, maxDist) for hits.
 ```
 
@@ -563,7 +562,8 @@ one place Four.js touches Blender is the optional, external `.blend` → `.glb`
 converter, which drives Blender's own `bpy` core in a separate Blender process:
 
 ```bash
-blender --background --python node_modules/four.js/dist/converter/convert.py -- input.blend output.glb
+blender --background --python dist/converter/convert.py -- input.blend output.glb
+# (from an installed package: node_modules/four.js/dist/converter/convert.py)
 ```
 
 Missing or corrupted assets fall back to a clean placeholder material with a warning — never a
@@ -620,7 +620,7 @@ src/            engine source (ES modules)
   converter/    Blender .blend → .glb pipeline
 dist/           four.js, four.min.js, four.global.js, four.d.ts
 examples/       live showcases, twin game, SHOWDOWN game, benchmark
-tests/          unit + 13-stage torture gauntlet
+tests/          unit + 14-stage torture gauntlet
 mcp/            fourjs-mcp stdio server
 scripts/        build, screenshots, benchmark
 docs/           benchmark results (benchmark.json, showdown-benchmark.json)
@@ -629,7 +629,7 @@ docs/           benchmark results (benchmark.json, showdown-benchmark.json)
 ## Testing
 
 ```bash
-npm run test        # 13-stage torture gauntlet, fails on any console error
+npm run test        # 14-stage torture gauntlet, fails on any console error
 npm run test:unit   # headless math/scene/physics checks
 npm run bench       # regenerate docs/benchmark.json
 npm run shots       # regenerate example screenshots
@@ -649,7 +649,8 @@ definitions (generated by `npm run build`). `mcp/server.js` exposes `get_fourjs_
 `fourjs_scene_codegen`, `fourjs_look_codegen`, `fourjs_export_codegen`, `fourjs_fight_codegen`,
 `fourjs_physics_codegen`, `fourjs_render_mode_codegen`, `fourjs_modifier_codegen`,
 `fourjs_procedural_codegen`, `fourjs_material_codegen` and
-`fourjs_collection_constraint_codegen` over the
+`fourjs_collection_constraint_codegen`, `fourjs_geometry_codegen` and
+`fourjs_fx_codegen` over the
 Model Context Protocol (screenshot/console tools need Playwright installed; the docs and
 codegen tools do not):
 

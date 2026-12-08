@@ -175,8 +175,7 @@ muted, DPR 1, exposes `window.__GAME_STATS={fps,frameMs,drawCalls,triangles,enti
 fair comparison (never full-post vs plain-forward called fair). Benchmark numbers: see
 docs/benchmark.json + docs/showdown-benchmark.json. Measured Dec 7 2026 (SwiftShader,
 low-sample FPS unreliable): Four wins payload (697,878 B benchmark build vs 2,133,699 B loaded;
-current dist/four.js 740,059 B, four.min.js 437,461 B, lean four.core.js 418,271 B /
-four.core.min.js 258,861 B; no minified
+current dist/ is larger than that benchmark build (editor/creative tools/WASM since); no minified
 Three.js vendored, so no minified-vs-minified claim), creative-scene
 draw calls (20 vs 93 fair) and SHOWDOWN load-to-ready (897ms vs 3980ms); Three wins
 software-GL FPS and SHOWDOWN draw calls (94 vs 272 fair) / triangles. No fake victory.
@@ -215,20 +214,20 @@ combat.onHit((hit) => { app.hitStop(0.06); app.shake(0.12, 0.18);
 app.onFrame((dt) => combat.update(dt));
 hero.animator.play('punch', { fade: 0.08 });
 hero.animator.play('kick', { fade: 0.08, rootMotion: true });
-hero.animator.play('block', { fade: 0.05, layer: 'upper', mask: ['spine', 'armL', 'armR'] });
+hero.animator.play('block', { fade: 0.05, layer: 'upper', mask: ['Spine', 'UpperArmL', 'UpperArmR'] });
 ```
 - `animator.play(name, { fade, loop, layer, mask, rootMotion })`: crossfade seconds, loop flag,
   layer index/name, bone-name mask (only those bones driven), root motion applies root translation.
-- `new Rig({ bones })`, `rig.bone(name)`, `rig.addBone(bone)`; `new Bone(name, { parent, position, rotation, length })`.
+- `new Rig({ bones: [{ name, parent, position, rotation }] })`; `rig.getBone(nameOrIndex)`, `rig.boneIndex(name)` (bone names exact/case-sensitive); `new Bone({ name, parentIndex, position, rotation })`.
 - `rig.attachHitbox(boneOrName, { radius, offset, active })` -> hitbox on that bone.
-- `new AnimationClip(name, { duration, tracks, loop })`; `new Animator(rig)`, `animator.add(name, clip)`,
-  `animator.update(dt)`.
+- `new AnimationClip({ name, loop, tracks: { BoneName: { times, positions, rotations } } })`; `new Animator(rig, clips?)`, `animator.add(name, clip)`,
+  `animator.update(dt, entity?)`.
 - `createFighter(engine, { name, position, color, hp })` -> { entity, rig, animator, body, hp, play }.
 
 ## GLB
 `await loadGLB(urlOrData, { engine })` -> { scene/entities, rig, animator, clips } (meshes + skin + clips).
 `parseGLB(arrayBufferOrUint8Array)` -> parsed model without attaching to a scene.
-`await exportGLB(sceneOrEntity)` -> ArrayBuffer (binary glTF).
+`exportGLB(sceneOrEntities)` -> ArrayBuffer (binary glTF, synchronous).
 
 ## Scene editor
 `create('#stage', { editor: true })` or `new SceneEditor(engine)`; toggle overlay with F1 or ~.
@@ -252,7 +251,7 @@ const world = new Physics.World({ gravity: [0, -9.8, 0] });
 const crate = new Physics.RigidBody({ shape: 'box', half: [0.5,0.5,0.5], dynamic: true });
 world.add(crate); crate.applyImpulse([0, 6, 0]);
 const player = new CharacterController(world, { radius: 0.35, height: 1.8, speed: 5 });
-player.move([0, 0, -1], dt); player.jump(); player.update(dt); player.grounded;
+player.move([0, 0, -1], dt); player.jump(); player.grounded; // move(dir, dt) steps once — never also update(dt) (double-step); or move(dir) + update(dt)
 ```
 
 ## Particles
@@ -304,7 +303,7 @@ Screenshot/console tools need Playwright; docs/codegen do not.
 ## Repository
 `npm run build` -> dist/four.js, four.min.js, four.global.js, four.global.min.js, four.core.js,
 four.core.min.js, four.d.ts, four.core.d.ts, converter/
-`npm test` -> 13-stage torture gauntlet (fails on any console error)
+`npm test` -> 14-stage torture gauntlet (fails on any console error)
 `npm run bench` -> docs/benchmark.json
 `npm run shots` -> examples/screenshots/*.png
 

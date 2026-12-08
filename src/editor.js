@@ -133,6 +133,9 @@ const CSS = `
 const GEO_NAMES = ['TorusKnot', 'RoundedBox', 'Icosphere', 'Cylinder', 'Capsule', 'Sphere', 'Torus', 'Plane', 'Lathe', 'Tube', 'Cone', 'Cube', 'Box'];
 const fmt = (n, d = 3) => {
   const v = num(n);
+  // Scaling a huge finite value (1e308) by 10**d overflows to Infinity,
+  // which must never leak into exported code or UI readouts.
+  if (Math.abs(v) >= 1e15) return String(v);
   return String(Math.round(v * 10 ** d) / 10 ** d);
 };
 // Hostile scene data (strings where arrays belong, NaN, huge values) must
@@ -142,7 +145,11 @@ const fmt = (n, d = 3) => {
 // that bypassed scene sanitization.
 const arrN = (v, defaults, d = 4) => `[${defaults.map((def, i) =>
   fmt(num(Array.isArray(v) ? v[i] : undefined, def), d)).join(', ')}]`;
-const safeName = (v) => JSON.stringify(String(v ?? 'Entity') || 'Entity');
+// JSON.stringify alone is not enough for code pasted into an HTML
+// <script> block: a name containing "</script>" would break out of it,
+// and literal U+2028/U+2029 are line terminators. Escape all three.
+const safeName = (v) => JSON.stringify(String(v ?? 'Entity') || 'Entity')
+  .replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
 const setText = (node, text) => { if (node && node.textContent !== text) node.textContent = text; };
 const setDisplay = (node, display) => { if (node && node.style.display !== display) node.style.display = display; };
 const rgbToHex = (c) => '#' + [0, 1, 2].map((i) =>
@@ -262,7 +269,8 @@ export class SceneEditor {
     try {
       const map = this.engine?.scene?.entities;
       if (!map) return [];
-      return map instanceof Map ? [...map.values()] : Object.values(map);
+      const values = map instanceof Map ? [...map.values()] : Object.values(map);
+      return values.filter((e) => e && typeof e === 'object');
     } catch { return []; }
   }
   _worldPos(e, evaluate = false) {
@@ -384,24 +392,30 @@ export class SceneEditor {
     const pos = vec(e.position, [0, 0, 0]);
     pos[0] += 1.2;
     let copy = null;
+    const copyName = typeof this.engine.scene?.uniqueName === 'function'
+      ? this.engine.scene.uniqueName(`${e.name || 'Entity'} copy`) : undefined;
     try {
       if (e.light && typeof this.engine.addLight === 'function') {
         const type = ['point', 'spot', 'sun', 'ambient', 'hemisphere'].includes(e.light.type)
           ? e.light.type : 'point';
         copy = this.engine.addLight(type, {
+          name: copyName,
           color: vec(e.light.color, [1, 1, 1]),
           intensity: num(e.light.intensity, 1),
           range: num(e.light.range, 20),
           direction: vec(e.light.direction, [0, 1, 0]),
+          castShadow: e.light.castShadow,
           position: pos,
         });
       } else if (e.mesh && typeof this.engine.spawn === 'function') {
         const m = e.mesh.material || {};
         copy = this.engine.spawn({
+          name: copyName,
           geo: e.mesh.geo,
           position: pos,
           rotation: vec(e.rotation, [0, 0, 0, 1]),
           scale: vec(e.scale, [1, 1, 1]),
+          visible: e.visible !== false,
           material: {
             color: vec(m.color, [0.8, 0.8, 0.8]),
             metallic: num(m.metallic, 0, 0, 1),
@@ -409,11 +423,43 @@ export class SceneEditor {
             emissive: vec(m.emissive, [0, 0, 0]),
             emissiveIntensity: num(m.emissiveIntensity, 1, 0, 1e6),
             opacity: num(m.opacity, 1, 0, 1),
+            // Extended/principled look must survive duplication too.
+            // tex/normalMap deliberately excluded: sharing them would let
+            // disposing the copy dispose the original's textures.
+            flat: !!m.flat, unlit: !!m.unlit,
+            side: typeof m.side === 'string' ? m.side : undefined,
+            specular: num(m.specular, 0.5), ior: num(m.ior, 1.5),
+            transmission: num(m.transmission, 0), clearcoat: num(m.clearcoat, 0),
+            clearcoatRoughness: num(m.clearcoatRoughness, 0.03),
+            sheen: num(m.sheen, 0), sheenRoughness: num(m.sheenRoughness, 0.5),
+            sheenColor: vec(m.sheenColor, [1, 1, 1]),
+            subsurface: num(m.subsurface, 0),
+            subsurfaceColor: vec(m.subsurfaceColor, [1, 0.35, 0.2]),
+            subsurfaceRadius: num(m.subsurfaceRadius, 1),
+            anisotropy: num(m.anisotropy, 0),
+            procedural: m.procedural && typeof m.procedural === 'object'
+              ? { ...m.procedural } : undefined,
+            // Last: opacity/transmission assignment recomputes transparent,
+            // so the explicit flag must be applied after both.
+            transparent: !!m.transparent,
           },
           userData: { geoName: e.userData?.geoName },
         });
       }
     } catch (err) { this._setStatus?.(`Duplicate failed: ${err?.message || err}`, true); return null; }
+    if (copy) {
+      // addLight has no visible opt and neither path carries collection
+      // membership; restore both (collection add may hide the copy when
+      // the collection is hidden, so visibility is restored after it).
+      try {
+        if (typeof e.collection === 'string' && e.collection) {
+          if (typeof this.engine.scene?.createCollection === 'function') {
+            this.engine.scene.createCollection(e.collection).add(copy);
+          } else copy.collection = e.collection;
+        }
+      } catch { /* exotic scene object: copy still exists */ }
+      copy.visible = e.visible !== false;
+    }
     if (copy) { this.select(copy); this._setStatus?.(`Duplicated as ${copy.name}.`); }
     return copy;
   }
@@ -506,7 +552,9 @@ export class SceneEditor {
 
   // ---------- DOM ----------
   _build() {
-    const host = this.opts.host?.appendChild ? this.opts.host : document.body;
+    // document.body is null when constructed from a <head> script.
+    const host = this.opts.host?.appendChild ? this.opts.host
+      : document.body || document.documentElement;
     const root = el('div', 'four-editor-root');
     root.setAttribute('role', 'complementary');
     root.setAttribute('aria-label', 'Four.js scene editor');
@@ -884,7 +932,10 @@ export class SceneEditor {
       if (e && scene) {
         items = typeof scene.constraintsFor === 'function'
           ? scene.constraintsFor(e)
-          : (scene.constraints || []).filter((c) => c.entityId === e.id || c.entity === e);
+          : (Array.isArray(scene.constraints) ? scene.constraints : [])
+            .filter((c) => c && (c.entityId === e.id || c.entity === e));
+        if (!Array.isArray(items)) items = [];
+        items = items.filter((c) => c && typeof c === 'object');
       }
     } catch { items = []; }
     const sig = `${e?.id ?? ''}:` + items.map((c) =>
@@ -983,7 +1034,10 @@ export class SceneEditor {
       return num(parseFloat(input.value), num(fallback, key === 'scale' ? 1 : 0));
     });
     if (key === 'pos') e.position = vals.map((v) => clamp(v, -1e6, 1e6));
-    else if (key === 'scale') e.scale = vals.map((v) => clamp(v, 0.0001, 1e6));
+    // Signed clamp: negative scale is mirroring, not an error — editing
+    // one axis must not flip a mirrored entity's other axes positive.
+    // (Entity's scale setter normalizes 0 / tiny magnitudes.)
+    else if (key === 'scale') e.scale = vals.map((v) => clamp(v, -1e6, 1e6));
     else e.rotation = quat.fromEulerDeg(vals.map((v) => clamp(v, -3600, 3600)));
     this.engine?.scene?.touch?.(e);
   }
@@ -1198,7 +1252,11 @@ export class SceneEditor {
       } else {
         const f = Math.exp((dx - dy) * 0.005 * fine);
         if (!Array.isArray(ent.scale) || ent.scale.length < 3) ent.scale = [...d.scale];
-        for (let i = 0; i < 3; i++) ent.scale[i] = clamp(d.scale[i] * f, 0.0001, 1e6);
+        // Preserve mirroring: clamp magnitude, keep the sign.
+        for (let i = 0; i < 3; i++) {
+          const s = d.scale[i] * f;
+          ent.scale[i] = (s < 0 ? -1 : 1) * clamp(Math.abs(s), 0.0001, 1e6);
+        }
       }
       this.engine?.scene?.touch?.(ent);
       this._syncInspector();
@@ -1334,7 +1392,7 @@ export class SceneEditor {
         continue;
       }
       if (!e.mesh) {
-        lines.push(`// ${String(e.name || 'Entity').replace(/[\r\n]+/g, ' ')}: empty entity (no mesh/light) — skipped`);
+        lines.push(`// ${String(e.name || 'Entity').replace(/[\r\n\u2028\u2029]+/g, ' ')}: empty entity (no mesh/light) — skipped`);
         continue;
       }
       const geo = this._geoName(e);

@@ -36,12 +36,16 @@ function scaleVec(v) {
   });
 }
 
+// Position clamp matches scaleVec's 1e6 bound: a finite-but-huge position
+// (1e308) otherwise overflows the Float32 world matrix to Infinity.
+const posVec = (v) => vec3(v, [0, 0, 0], -1e6, 1e6);
+
 export class Entity {
   constructor(props = {}) {
     this.id = NEXT_ID++;
     this.name = props.name || 'Entity';
     this.parent = props.parent ?? null;
-    this.position = vec3(props.position, [0, 0, 0]);
+    this.position = posVec(props.position);
     this.rotation = quatNorm(props.rotation, [0, 0, 0, 1]);
     this.scale = scaleVec(props.scale);
     this.visible = props.visible !== false;
@@ -63,7 +67,7 @@ export class Entity {
       };
     }
   }
-  set position(v) { this._position = vec3(v, [0, 0, 0]); this._dirty = true; }
+  set position(v) { this._position = posVec(v); this._dirty = true; }
   get position() { return this._position; }
   set rotation(v) { this._rotation = quatNorm(v, [0, 0, 0, 1]); this._dirty = true; }
   get rotation() { return this._rotation; }

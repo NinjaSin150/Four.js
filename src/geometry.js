@@ -9,7 +9,11 @@ import { M4, m4, num, clamp, vec3, catmullRomPoint, resamplePolyline } from './m
 
 export const MAX_SKIN_BONES = 64;
 
-const dim = (v, def) => Math.abs(num(v, def));
+// Clamp dimensions well inside Float32 range: a finite-but-huge size
+// (1e308) otherwise overflows to Infinity when stored in Float32Array
+// attributes, breaking the never-emit-Infinity contract above.
+const dim = (v, def) => Math.min(Math.abs(num(v, def)), 1e6);
+const coord = (v) => num(v, 0, -1e30, 1e30);
 const segInt = (v, def, min, max) => clamp(Math.round(num(v, def)), min, max);
 
 /** True when g carries usable skin attributes (4 indices + 4 weights/vertex). */
@@ -34,7 +38,7 @@ function geo(positions, normals, uvs, indices, skin = null) {
   let x0 = Infinity, y0 = Infinity, z0 = Infinity, x1 = -Infinity, y1 = -Infinity, z1 = -Infinity;
   for (let i = 0; i < vCount; i++) {
     const o = i * 3;
-    const x = num(positions[o]), y = num(positions[o + 1]), z = num(positions[o + 2]);
+    const x = coord(positions[o]), y = coord(positions[o + 1]), z = coord(positions[o + 2]);
     pos[o] = x; pos[o + 1] = y; pos[o + 2] = z;
     if (x < x0) x0 = x; if (y < y0) y0 = y; if (z < z0) z0 = z;
     if (x > x1) x1 = x; if (y > y1) y1 = y; if (z > z1) z1 = z;
@@ -42,7 +46,7 @@ function geo(positions, normals, uvs, indices, skin = null) {
     const nl = Math.hypot(nx, ny, nz);
     if (nl < 1e-8) { nx = 0; ny = 1; nz = 0; } else { nx /= nl; ny /= nl; nz /= nl; }
     nor[o] = nx; nor[o + 1] = ny; nor[o + 2] = nz;
-    uv[i * 2] = num(uvs?.[i * 2]); uv[i * 2 + 1] = num(uvs?.[i * 2 + 1]);
+    uv[i * 2] = num(uvs?.[i * 2], 0, -1e6, 1e6); uv[i * 2 + 1] = num(uvs?.[i * 2 + 1], 0, -1e6, 1e6);
   }
   const cleanIdx = [];
   const srcIdx = indices || [];

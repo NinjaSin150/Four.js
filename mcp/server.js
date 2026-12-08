@@ -136,7 +136,7 @@ const TOOLS = [
       properties: {
         geoName: { type: 'string', enum: ['Cube', 'Box', 'RoundedBox', 'Sphere', 'Icosphere', 'Cylinder', 'Cone', 'Torus', 'TorusKnot', 'Capsule', 'Plane', 'Tube', 'Lathe'], description: 'Instanced geometry (default Cone).' },
         count: { type: 'integer', minimum: 1, maximum: 10000, description: 'Instance count, clamped 1..10000 (default 300).' },
-        seed: { type: 'integer', minimum: 0, description: 'Scatter seed; same seed = same layout (default 1337).' },
+        seed: { type: 'integer', minimum: 0, maximum: 2147483647, description: 'Scatter seed; same seed = same layout (default 1337).' },
       },
     },
   },
@@ -187,7 +187,7 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        url: { type: 'string' },
+        url: { type: 'string', description: 'http(s) URL to open.' },
         waitMs: { type: 'integer', minimum: 0, maximum: 60000, description: 'Observation window in ms (default 2500).' },
       },
       required: ['url'],
@@ -228,6 +228,7 @@ async function launchBrowser() {
 }
 
 async function getDocs({ query, limit = 120 }) {
+  if (query != null && typeof query !== 'string') return error('query must be a string');
   if (!existsSync(DOCS)) return error(`llms.txt not found at ${DOCS}`);
   const all = readFileSync(DOCS, 'utf8').split('\n');
   const lines = query ? all.filter((l) => l.toLowerCase().includes(String(query).toLowerCase())) : all;
@@ -252,9 +253,11 @@ async function screenshot({ url, output, waitMs = 2500, width = 1600, height = 9
   const out = resolve(output);
   if (!out.toLowerCase().endsWith('.png')) return error('output must end with .png');
   if (existsSync(out) && statSync(out).isDirectory()) return error('output is a directory');
-  mkdirSync(dirname(out), { recursive: true });
   const browser = await launchBrowser();
   try {
+    // Create the output dir only once a browser actually launched, so a
+    // missing-Playwright failure has no filesystem side effect.
+    mkdirSync(dirname(out), { recursive: true });
     const page = await browser.newPage({ viewport: { width, height } });
     const errors = [];
     page.on('console', (m) => { if (m.type() === 'error' && errors.length < 50) errors.push(m.text()); });
@@ -265,7 +268,8 @@ async function screenshot({ url, output, waitMs = 2500, width = 1600, height = 9
     const bytes = existsSync(out) ? statSync(out).size : 0;
     return text({ ok: bytes > 1000, path: out, bytes, consoleErrors: errors });
   } finally {
-    await browser.close();
+    // A close() failure must not mask the screenshot result/error.
+    try { await browser.close(); } catch { /* browser already gone */ }
   }
 }
 
@@ -290,7 +294,7 @@ async function checkErrors({ url, waitMs = 2500 }) {
     });
     return text({ url, ok: errors.length === 0, consoleErrors: errors, failedRequests: failed, webgl2: gl });
   } finally {
-    await browser.close();
+    try { await browser.close(); } catch { /* browser already gone */ }
   }
 }
 
@@ -410,8 +414,8 @@ const V2_DOCS = {
     'Atelier demo: examples/atelier.html / demo:"atelier" (modifiers, scatter, collections).',
     'Honest benchmark (docs/benchmark.json + docs/showdown-benchmark.json, SwiftShader, low-sample FPS):',
     'Four wins payload/load-to-ready and creative-scene draw calls; Three wins software-GL FPS and',
-    'SHOWDOWN draw calls/triangles. No overall-victory claim. Current dist/four.js 852,512 B,',
-    'four.min.js 521,228 B, four.core.min.js 328,726 B; benchmark JSON weighed a 697,878 B build.',
+    'SHOWDOWN draw calls/triangles. No overall-victory claim. Current dist/ is larger than',
+    'the 697,878 B build the benchmark JSON weighed (editor, creative tools, WASM core).',
   ].join('\n'),
 };
 
@@ -555,8 +559,10 @@ const clampInt = (v, d, lo, hi) => {
 function modifierCodegen({ geoName = 'Cube', modifiers } = {}) {
   // Canonical stack order, whatever order the caller asked in.
   const order = ['mirror', 'array', 'bevel', 'solidify', 'subdivision'];
-  const picked = Array.isArray(modifiers) ? order.filter((m) => modifiers.includes(m)) : [];
-  const wanted = picked.length ? picked : order;
+  // Omitted/non-array = default (all five); an explicit [] means none —
+  // it must not silently become the full stack.
+  const wanted = Array.isArray(modifiers)
+    ? order.filter((m) => modifiers.includes(m)) : order;
   const lines = {
     mirror: "stack.add(modifiers.mirror({ axis: 'x', merge: true }));      // mirror across X, weld seam verts",
     array: "stack.add(modifiers.array({ count: 4, offset: [1.6, 0, 0] })); // repeat along +X",
@@ -574,7 +580,9 @@ function modifierCodegen({ geoName = 'Cube', modifiers } = {}) {
     '// Non-destructive: tweak/reorder freely until apply() bakes the stack.',
     'const stack = new ModifierStack(mesh);',
     ...wanted.map((m) => lines[m]),
-    `stack.setEnabled('${wanted[0]}', true); // toggle one modifier by name`,
+    ...(wanted.length
+      ? [`stack.setEnabled('${wanted[0]}', true); // toggle one modifier by name`]
+      : ['// (no modifiers requested — stack.add(modifiers.<type>(opts)) to add one)']),
     'stack.apply();                   // bake into the mesh geometry',
   ].join('\n'));
 }
@@ -717,27 +725,41 @@ function fxCodegen({ theme = 'synthwave' } = {}) {
 
 async function handle(msg) {
   if (Array.isArray(msg)) { // JSON-RPC batch (older MCP clients)
+    if (!msg.length) {
+      return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request: empty batch' } };
+    }
     const out = (await Promise.all(msg.map((m) => handle(m)))).filter(Boolean);
     return out.length ? out : null;
   }
   if (!msg || typeof msg !== 'object' || msg.jsonrpc !== '2.0' || typeof msg.method !== 'string') {
-    return msg && typeof msg === 'object' && msg.id !== undefined
-      ? { jsonrpc: '2.0', id: msg.id, error: { code: -32600, message: 'Invalid Request' } }
-      : null;
+    const id = msg && typeof msg === 'object' && msg.id !== undefined ? msg.id : null;
+    return { jsonrpc: '2.0', id, error: { code: -32600, message: 'Invalid Request' } };
   }
-  if (msg.method.startsWith('notifications/')) return null; // never reply to notifications
+  // No id = notification (JSON-RPC 2.0): never reply, and never execute —
+  // a tools/call sent as a notification must not run side-effecting tools
+  // (screenshot file writes) with no response channel.
+  if (msg.id === undefined) return null;
   if (msg.method === 'initialize') {
     const supported = ['2024-11-05', '2025-03-26', '2025-06-18'];
     const asked = msg.params?.protocolVersion;
     return { jsonrpc: '2.0', id: msg.id, result: { protocolVersion: supported.includes(asked) ? asked : '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'fourjs-mcp', version: '2.0.0' } } };
   }
-  if (msg.method === 'notifications/initialized' || msg.method === 'initialized') return null;
   if (msg.method === 'ping') return { jsonrpc: '2.0', id: msg.id, result: {} };
   if (msg.method === 'tools/list') return { jsonrpc: '2.0', id: msg.id, result: { tools: TOOLS } };
   if (msg.method === 'tools/call') {
     const name = msg.params?.name;
     const rawArgs = msg.params?.arguments;
-    const args = rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs) ? rawArgs : {};
+    // Unknown tool / malformed params are protocol errors (-32602), not
+    // tool-execution errors; silently defaulting non-object arguments
+    // would run a different call than the client asked for.
+    if (typeof name !== 'string' || !TOOLS.some((t) => t.name === name)) {
+      return { jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: `Unknown tool: ${name}` } };
+    }
+    if (rawArgs !== undefined &&
+        (!rawArgs || typeof rawArgs !== 'object' || Array.isArray(rawArgs))) {
+      return { jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: 'Invalid params: arguments must be an object' } };
+    }
+    const args = rawArgs || {};
     let result;
     try {
       if (name === 'get_fourjs_docs') result = await getDocs(args);

@@ -34,6 +34,17 @@ import { buildLods, pickLod, decimate, hasSkin, withFlatNormals, MAX_SKIN_BONES 
 import { Material } from './materials.js';
 
 const MAX_LIGHTS = 8;
+// Shader time wraps at 400*pi seconds (~21 min): every animated shader
+// coefficient (waves 1.15/1.5/2.2/2.85, emissive 2.4, stars 2.0, nebula
+// 0.005) completes an integer number of cycles in that span, so the wrap
+// is phase-continuous, while float32 sin() arguments stay precise forever
+// instead of degrading after hours/days of uptime. Non-finite -> 0.
+export const SHADER_TIME_PERIOD = 400 * Math.PI;
+export function shaderTime(t) {
+  if (!Number.isFinite(t)) return 0;
+  const w = t % SHADER_TIME_PERIOD;
+  return w < 0 ? w + SHADER_TIME_PERIOD : w;
+}
 const MAX_PROBES = 8;
 let GEO_ID = 1;
 
@@ -1603,7 +1614,7 @@ export class Renderer {
     this._u3(this.pSky, 'uSunDir', sun.dir);
     this._u1(this.pSky, 'uSunI', sun.intensity);
     this._u1(this.pSky, 'uStars', num(scene.sky?.stars, 0, 0, 100));
-    this._u1(this.pSky, 'uTime', state.time || 0);
+    this._u1(this.pSky, 'uTime', shaderTime(state.time));
     this._u1(this.pSky, 'uSkyQuality', (state.resolutionScale ?? 1) <= 0.62 ? 1 : 0);
     gl.bindVertexArray(this._postVAO);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
@@ -1730,7 +1741,7 @@ export class Renderer {
       this._u1(prog, 'uShadowTexel', 1 / (this._shadowSize || 1024));
       this._u1(prog, 'uShadowQuality', (state.resolutionScale ?? 1) <= 0.62 ? 1 : 0);
       this._u1(prog, 'uShadeQuality', (state.resolutionScale ?? 1) <= 0.45 ? 1 : 0);
-      this._u1(prog, 'uTime', state.time || 0);
+      this._u1(prog, 'uTime', shaderTime(state.time));
       this._setLightUniforms(prog, scene, sun, lights.points, state, lights.ambient);
       if (state.shadows) {
         gl.activeTexture(gl.TEXTURE0);
@@ -1883,7 +1894,7 @@ export class Renderer {
       if (full) {
         this._ui(prog, 'uTex', 1);
         this._ui(prog, 'uNormalMap', 2);
-        this._u1(prog, 'uTime', state.time || 0);
+        this._u1(prog, 'uTime', shaderTime(state.time));
       }
       if (state.shadows) { gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.shadowTex); }
       this._setLightUniforms(prog, scene, sun, lights.points, state, lights.ambient);
@@ -2186,7 +2197,7 @@ export class Renderer {
       this._um4(this.pSSR, 'uInvProj', this._invProj || m4.invert(M4(), cam.proj));
       this._u3(this.pSSR, 'uCamPos', cam.pos);
       this._u1(this.pSSR, 'uMaxDist', state.ssrDistance ?? 22);
-      this._u1(this.pSSR, 'uTime', state.time || 0);
+      this._u1(this.pSSR, 'uTime', shaderTime(state.time));
       quad();
       ssrTex = t.ssr.tex;
     }
@@ -2233,7 +2244,7 @@ export class Renderer {
     this._u1(this.pComposite, 'uGrain', num(state.grain, 0.015, 0, 0.2));
     this._u1(this.pComposite, 'uChromatic', num(state.chromatic, 0, 0, 0.02));
     this._u1(this.pComposite, 'uExposure', num(state.exposure, 1.0, 0.1, 4));
-    this._u1(this.pComposite, 'uTime', state.time || 0);
+    this._u1(this.pComposite, 'uTime', shaderTime(state.time));
     this._u1(this.pComposite, 'uCompositeQuality', scale <= 0.62 ? 1 : 0);
     quad();
 

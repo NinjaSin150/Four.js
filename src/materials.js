@@ -525,8 +525,8 @@ export const MAT = {
   water: (arg) => principled({
     color: [0.008, 0.11, 0.19], metallic: 0.05, roughness: 0.06, opacity: 0.86,
     transmission: 0.45, ior: 1.33, clearcoat: 0.7, clearcoatRoughness: 0.05,
-    procedural: { type: 'noise', scale: 0.4, strength: 0.45, detail: 3, wave: 0.7, horizon: 0.55,
-      colors: [[0.003, 0.05, 0.11], [0.02, 0.19, 0.25]] },
+    procedural: { type: 'noise', scale: 0.4, strength: 0.45, detail: 3, wave: 0.9, horizon: 0.3,
+      colors: [[0.001, 0.035, 0.09], [0.008, 0.15, 0.22]] },
     ...presetOpts(arg),
   }),
   /** Foliage: subsurface backlight so leaves glow against the sun + sheen. */

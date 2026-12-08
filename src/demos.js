@@ -114,8 +114,8 @@ function island(engine) {
   const leaf = principled(MAT.foliage({ color: [0.03, 0.24, 0.085], flat: true }), { sheen: 0.5, subsurface: 0.3, procedural: { type: 'noise', scale: 3.4, strength: 0.42, detail: 3, flat: 1, colors: [[0.015, 0.14, 0.045], [0.06, 0.34, 0.12]] } });
   const leaf2 = principled(MAT.foliage({ color: [0.05, 0.32, 0.11], flat: true }), { sheen: 0.5, subsurface: 0.3, procedural: { type: 'noise', scale: 3, strength: 0.36, detail: 3, flat: 1, colors: [[0.03, 0.2, 0.07], [0.09, 0.42, 0.15]] } });
   const pine = principled(MAT.foliage({ color: [0.015, 0.16, 0.09], flat: true }), { sheen: 0.4, subsurface: 0.2, procedural: { type: 'noise', scale: 4, strength: 0.4, detail: 3, flat: 1, colors: [[0.01, 0.1, 0.05], [0.03, 0.24, 0.12]] } });
-  const water = principled(MAT.water({ color: [0.004, 0.09, 0.16], roughness: 0.13, metallic: 0, opacity: 0.96 }),
-    { clearcoat: 0.4, clearcoatRoughness: 0.07, transmission: 0.05, ior: 1.33, specular: 0.35, procedural: { type: 'noise', scale: 0.45, strength: 0.65, detail: 3, wave: 0.85, horizon: 0.2, colors: [[0.001, 0.035, 0.09], [0.01, 0.16, 0.24]] } });
+  const water = principled(MAT.water({ color: [0.002, 0.07, 0.14], roughness: 0.09, metallic: 0, opacity: 0.97 }),
+    { clearcoat: 0.25, clearcoatRoughness: 0.07, transmission: 0.05, ior: 1.33, specular: 0.35, procedural: { type: 'noise', scale: 0.45, strength: 0.65, detail: 3, wave: 1.25, horizon: 0.12, colors: [[0.0, 0.025, 0.075], [0.004, 0.13, 0.21]] } });
   const cloudMat = material({ color: [0.99, 0.82, 0.72], roughness: 1, flat: true, emissive: [0.55, 0.26, 0.18], emissiveIntensity: 0.38 });
 
   // Shared unit geometries scaled per-entity: one instanced draw per

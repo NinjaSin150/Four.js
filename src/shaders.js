@@ -743,18 +743,43 @@ float hash13(vec3 p){
   p += dot(p, p.zyx + 31.32);
   return fract((p.x + p.y) * p.z);
 }
+// One-octave value noise for nebula/cloud structure (8 hashes; the sky
+// is fullscreen, so this is the whole budget — shed path skips it).
+float vnoise(vec3 p){
+  vec3 i = floor(p), f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(
+    mix(mix(hash13(i), hash13(i + vec3(1,0,0)), f.x),
+        mix(hash13(i + vec3(0,1,0)), hash13(i + vec3(1,1,0)), f.x), f.y),
+    mix(mix(hash13(i + vec3(0,0,1)), hash13(i + vec3(1,0,1)), f.x),
+        mix(hash13(i + vec3(0,1,1)), hash13(i + vec3(1,1,1)), f.x), f.y),
+    f.z);
+}
 void main(){
   vec4 nearp = uInvVP * vec4(vUV * 2.0 - 1.0, 0.999, 1.0);
   vec4 farp = uInvVP * vec4(vUV * 2.0 - 1.0, 0.9999, 1.0);
   vec3 rd = normalize(farp.xyz / farp.w - nearp.xyz / nearp.w);
   // Horizon-anchored gradient: uSkyBot IS the horizon color, uSkyTop the
-  // zenith. (The old rd.y*0.5+0.5 mapping put the horizon halfway to the
-  // zenith color, so authored sunsets never showed.) Below the horizon
-  // the sky falls off toward a darkened ground haze instead of mirroring.
-  vec3 above = mix(uSkyBot, uSkyTop, pow(clamp(rd.y, 0.0, 1.0), 0.34));
-  vec3 below = mix(uSkyBot, uSkyBot * 0.48 + uSkyTop * 0.34,
-                   pow(clamp(-rd.y * 1.7, 0.0, 1.0), 0.6));
+  // zenith. The horizon band is concentrated (x2.2) so a camera pitched
+  // down at a scene still sees the falloff to zenith at the top of frame
+  // instead of one flat horizon-color slab filling the whole sky (the
+  // flat-magenta arena sky). Below the horizon the sky falls off toward
+  // a darkened ground haze instead of mirroring.
+  vec3 above = mix(uSkyBot, uSkyTop, pow(clamp(rd.y * 2.2, 0.0, 1.0), 0.55));
+  vec3 below = mix(uSkyBot, uSkyBot * 0.34 + uSkyTop * 0.3,
+                   pow(clamp(-rd.y * 2.4, 0.0, 1.0), 0.6));
   vec3 c = mix(below, above, smoothstep(-0.04, 0.04, rd.y));
+  if(uSkyQuality < 0.5 && rd.y > -0.02){
+    // Nebula/cloud structure: vertically squashed noise bands tinted by
+    // the horizon color, strongest low, gone by mid-sky. Breaks up the
+    // gradient so the sky reads as atmosphere, not a color fill.
+    float neb = vnoise(rd * vec3(3.1, 7.5, 3.1) + vec3(0.0, 0.0, uTime * 0.004));
+    neb = smoothstep(0.42, 0.92, neb);
+    float band = smoothstep(-0.02, 0.14, rd.y) * (1.0 - smoothstep(0.28, 0.72, rd.y));
+    c += neb * band * (uSkyBot * 0.85 + uSunColor * uSunI * 0.012);
+    // Faint counter-band darkening keeps the noise from only adding up.
+    c *= 1.0 - (1.0 - neb) * band * 0.16;
+  }
   float sd = max(dot(rd, normalize(uSunDir)), 0.0);
   // Thin warm haze band hugging the horizon, strongest toward the sun.
   c += uSunColor * uSunI * 0.035 * pow(1.0 - abs(rd.y), 6.0) * (0.35 + 0.65 * sd);

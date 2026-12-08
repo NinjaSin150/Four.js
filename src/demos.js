@@ -308,8 +308,11 @@ function arena(engine) {
   // Deep indigo void with a violet horizon glow — the neon reads as light
   // sources in a place, not stickers on black. Cool moon-key from upper
   // left; cyan/magenta points do the color work.
-  s.sky = { top: [0.01, 0.02, 0.09], bottom: [0.28, 0.05, 0.34], sun: [0.4, 0.75, 1], sunIntensity: 0.9, stars: 0.55 };
-  s.fog = { density: 0.0045, color: [0.1, 0.03, 0.16] };
+  // Authored in linear HDR: ACES+gamma lifts these hard, so the horizon
+  // violet stays deep (the old [0.28,0.05,0.34] rendered as a flat bright
+  // magenta slab). Fog agrees with the horizon so monoliths melt into it.
+  s.sky = { top: [0.002, 0.008, 0.045], bottom: [0.055, 0.01, 0.11], sun: [0.4, 0.75, 1], sunIntensity: 0.7, stars: 0.9 };
+  s.fog = { density: 0.0038, color: [0.03, 0.012, 0.06] };
   s.background = [0.004, 0.003, 0.012];
   engine.addLight('sun', { color: [0.6, 0.82, 1], intensity: 1.5, direction: [-0.45, 0.85, -0.25] });
   engine.addLight('ambient', { color: [0.25, 0.35, 0.9], intensity: 0.4 });

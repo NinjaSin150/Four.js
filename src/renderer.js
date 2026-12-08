@@ -301,6 +301,11 @@ export class Renderer {
   _u1(prog, n, v) { const l = this._loc(prog, n); const a = Number.isFinite(v) ? v : 0; if (l && !this._ucached(prog, n, a, 0, 0, 0, 1)) this.gl.uniform1f(l, a); }
   _u2(prog, n, v) { const l = this._loc(prog, n); const a = Number.isFinite(v?.[0]) ? v[0] : 0, b = Number.isFinite(v?.[1]) ? v[1] : 0; if (l && !this._ucached(prog, n, a, b, 0, 0, 2)) this.gl.uniform2f(l, a, b); }
   _u3(prog, n, v) { const l = this._loc(prog, n); const a = Number.isFinite(v?.[0]) ? v[0] : 0, b = Number.isFinite(v?.[1]) ? v[1] : 0, c = Number.isFinite(v?.[2]) ? v[2] : 0; if (l && !this._ucached(prog, n, a, b, c, 0, 3)) this.gl.uniform3f(l, a, b, c); }
+  // Clamped vec3 for scene-authored colors (sky/fog/sun): a finite-but-huge
+  // component (1e30) passes _u3, then bloom/blur arithmetic overflows the
+  // half-float chain to Inf/NaN and the composite goes black/white. Colors
+  // have no legitimate use past HDR 8; negatives clamp to 0.
+  _u3c(prog, n, v, hi = 8) { const cl = (x) => Number.isFinite(x) ? Math.min(Math.max(x, 0), hi) : 0; const l = this._loc(prog, n); const a = cl(v?.[0]), b = cl(v?.[1]), c = cl(v?.[2]); if (l && !this._ucached(prog, n, a, b, c, 0, 3)) this.gl.uniform3f(l, a, b, c); }
   _u4(prog, n, v) { const l = this._loc(prog, n); const a = Number.isFinite(v?.[0]) ? v[0] : 0, b = Number.isFinite(v?.[1]) ? v[1] : 0, c = Number.isFinite(v?.[2]) ? v[2] : 0, d = Number.isFinite(v?.[3]) ? v[3] : 0; if (l && !this._ucached(prog, n, a, b, c, d, 4)) this.gl.uniform4f(l, a, b, c, d); }
   _um4(prog, n, v) { const l = this._loc(prog, n); if (l) this.gl.uniformMatrix4fv(l, false, v); }
   _um3(prog, n, v) { const l = this._loc(prog, n); if (l) this.gl.uniformMatrix3fv(l, false, v); }
@@ -1320,16 +1325,16 @@ export class Renderer {
     if (lights.sun) {
       const l = lights.sun.light;
       const dir = m4.transformDir(lights.sun.world, l.direction);
-      return { dir: vnorm(dir), color: l.color, intensity: num(l.intensity, 2.4, 0, 1e5), castShadow: l.castShadow };
+      return { dir: vnorm(dir), color: l.color, intensity: num(l.intensity, 2.4, 0, 64), castShadow: l.castShadow };
     }
     const sky = scene.sky || {};
-    return { dir: vnorm(sky.sunDir || [-0.45, 0.85, 0.3]), color: sky.sun || [1, 0.96, 0.88], intensity: num(sky.sunIntensity, 2.2, 0, 1e5), castShadow: true };
+    return { dir: vnorm(sky.sunDir || [-0.45, 0.85, 0.3]), color: sky.sun || [1, 0.96, 0.88], intensity: num(sky.sunIntensity, 2.2, 0, 64), castShadow: true };
   }
 
   _setLightUniforms(prog, scene, sun, points, state, ambient = [0, 0, 0]) {
     const gl = this.gl;
     this._u3(prog, 'uSunDir', sun.dir);
-    this._u3(prog, 'uSunColor', sun.color);
+    this._u3c(prog, 'uSunColor', sun.color);
     this._u1(prog, 'uSunIntensity', sun.intensity);
     const shed = (state.resolutionScale ?? 1) <= 0.62;
     const deepShed = (state.resolutionScale ?? 1) <= 0.35;
@@ -1388,8 +1393,8 @@ export class Renderer {
       skyC[k] = (Number.isFinite(top?.[k]) ? top[k] : 0) + amb[k];
       gndC[k] = (Number.isFinite(bot?.[k]) ? bot[k] : 0) + amb[k] * 0.6;
     }
-    this._u3(prog, 'uSkyCol', skyC);
-    this._u3(prog, 'uGroundCol', gndC);
+    this._u3c(prog, 'uSkyCol', skyC);
+    this._u3c(prog, 'uGroundCol', gndC);
   }
 
   // ---------- shadow ----------
@@ -1592,9 +1597,9 @@ export class Renderer {
     gl.disable(gl.CULL_FACE);
     gl.useProgram(this.pSky);
     this._um4(this.pSky, 'uInvVP', this._invVP || m4.invert(M4(), m4.mul(M4(), cam.proj, cam.view)));
-    this._u3(this.pSky, 'uSkyTop', scene.sky?.top);
-    this._u3(this.pSky, 'uSkyBot', scene.sky?.bottom);
-    this._u3(this.pSky, 'uSunColor', sun.color);
+    this._u3c(this.pSky, 'uSkyTop', scene.sky?.top);
+    this._u3c(this.pSky, 'uSkyBot', scene.sky?.bottom);
+    this._u3c(this.pSky, 'uSunColor', sun.color);
     this._u3(this.pSky, 'uSunDir', sun.dir);
     this._u1(this.pSky, 'uSunI', sun.intensity);
     this._u1(this.pSky, 'uStars', num(scene.sky?.stars, 0, 0, 100));
@@ -1711,10 +1716,10 @@ export class Renderer {
       this._um4(prog, 'uProj', cam.proj);
       if (kind === 'fallback') {
         this._u3(prog, 'uSunDir', sun.dir);
-        this._u3(prog, 'uSunColor', sun.color);
+        this._u3c(prog, 'uSunColor', sun.color);
         this._u1(prog, 'uSunIntensity', sun.intensity);
-        this._u3(prog, 'uSkyCol', scene.sky?.top);
-        this._u3(prog, 'uGroundCol', scene.sky?.bottom);
+        this._u3c(prog, 'uSkyCol', scene.sky?.top);
+        this._u3c(prog, 'uGroundCol', scene.sky?.bottom);
         return;
       }
       this._u3(prog, 'uCamPos', camPos);
@@ -2214,8 +2219,8 @@ export class Renderer {
     this._um4(this.pComposite, 'uInvVP', invVP);
     this._u3(this.pComposite, 'uCamPos', cam.pos);
     this._u3(this.pComposite, 'uSunDir', sun.dir);
-    this._u3(this.pComposite, 'uSunColor', sun.color);
-    this._u3(this.pComposite, 'uFogColor', scene.fog?.color);
+    this._u3c(this.pComposite, 'uSunColor', sun.color);
+    this._u3c(this.pComposite, 'uFogColor', scene.fog?.color);
     this._u1(this.pComposite, 'uFogDensity', num(scene.fog?.density, 0.006, 0, 1) * num(state.fogScale, 1, 0, 100));
     // Gate on the pass output existing, not just the toggle: if a post
     // shader failed to compile, its strength must be 0 or the fallback

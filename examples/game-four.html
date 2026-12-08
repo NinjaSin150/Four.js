@@ -24,7 +24,12 @@
 <script type="module">
   import { create, material, quat, geo } from '../dist/four.js';
 
-  const app = create('#c', { quality: 'medium', hud: false, demo: 'none', adaptive: true, controls: false });
+  const app = create('#c', { quality: 'medium', hud: false, demo: 'none', adaptive: false, controls: false });
+  const benchmarkMode = new URLSearchParams(location.search).has('benchmark');
+  if (benchmarkMode) {
+    let seed = 0x4e454f4e;
+    Math.random = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
+  }
   const s = app.scene;
   s.sky = { top: [0.0003, 0.0003, 0.0015], bottom: [0.003, 0.001, 0.009], sun: [0.5, 0.3, 1], sunIntensity: 0.45, stars: 0.25 };
   s.fog = { density: 0.007, color: [0.012, 0.004, 0.028] };
@@ -137,7 +142,7 @@
       g.right.position[2] = g.z;
       s.touch(g.left); s.touch(g.right);
       if (g.z > 8) g.active = false;
-      if (g.z > 2.2 && g.z < 5.8 && Math.abs(ship.position[0] - g.x) > g.gap) crash();
+      if (!benchmarkMode && g.z > 2.2 && g.z < 5.8 && Math.abs(ship.position[0] - g.x) > g.gap) crash();
     }
     for (const o of orbs) {
       if (!o.active) continue;
@@ -150,8 +155,10 @@
         o.active = false;
         o.e.position[2] = -200;
         score += 10;
-        app.burst([o.x, 1.1, 4], { count: 22, color: [0.2, 0.95, 1], speed: 5, size: 0.13, life: 0.5 });
-        app.audio.sfx('pickup');
+        if (!benchmarkMode) {
+          app.burst([o.x, 1.1, 4], { count: 22, color: [0.2, 0.95, 1], speed: 5, size: 0.13, life: 0.5 });
+          app.audio.sfx('pickup');
+        }
       }
     }
     score += speed * dt * 0.6;
@@ -161,8 +168,10 @@
 
   function crash() {
     alive = false;
-    app.burst([ship.position[0], 1, 4], { count: 60, color: [1, 0.3, 0.7], speed: 9, size: 0.2, life: 0.9 });
-    app.audio.sfx('explosion');
+    if (!benchmarkMode) {
+      app.burst([ship.position[0], 1, 4], { count: 60, color: [1, 0.3, 0.7], speed: 9, size: 0.2, life: 0.9 });
+      app.audio.sfx('explosion');
+    }
     best = Math.max(best, Math.floor(score));
     bestEl.textContent = String(best);
     finalEl.textContent = `score ${Math.floor(score)} · best ${best}`;

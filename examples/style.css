@@ -16,13 +16,16 @@ canvas { display: block; width: 100vw; height: 100vh; }
   text-shadow: 0 2px 18px rgba(0,0,0,.65);
 }
 .title .kicker {
+  display: inline-block; padding: 5px 9px; border-radius: 999px;
+  background: rgba(5,8,14,.62); border: 1px solid rgba(56,224,255,.22);
+  backdrop-filter: blur(8px);
   font: 600 10px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
   letter-spacing: .22em; color: var(--cyan);
 }
 .title h1 {
   margin: 8px 0 4px; font-size: clamp(20px, 3vw, 34px); font-weight: 800; letter-spacing: -.02em;
 }
-.title p { margin: 0; font-size: 12px; color: var(--dim); max-width: 34ch; }
+.title p { margin: 0 0 0 auto; font-size: 12px; color: rgba(234,246,255,.82); max-width: 34ch; text-shadow: 0 1px 10px rgba(0,0,0,.85), 0 0 2px rgba(0,0,0,.9); }
 .hint {
   position: fixed; left: 50%; bottom: 14px; transform: translateX(-50%);
   font: 11px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--dim);
@@ -40,3 +43,6 @@ canvas { display: block; width: 100vw; height: 100vh; }
   font: 600 10px/1 ui-monospace, monospace; letter-spacing: .18em; color: var(--cyan);
 }
 .badge b { color: var(--ink); }
+
+/* editor pill sits top-right; keep the title clear of it */
+body.has-editor .title { top: 60px; }

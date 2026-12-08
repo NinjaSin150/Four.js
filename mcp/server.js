@@ -13,8 +13,11 @@
 import { createInterface } from 'node:readline';
 import { readFileSync, existsSync, mkdirSync, statSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const ROOT = resolve(new URL('..', import.meta.url).pathname);
+// fileURLToPath, not URL.pathname: pathname stays percent-encoded, so a
+// checkout under a path with spaces (or on Windows) resolved llms.txt wrong.
+const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const DOCS = resolve(ROOT, 'llms.txt');
 
 const TOOLS = [
@@ -25,7 +28,7 @@ const TOOLS = [
       type: 'object',
       properties: {
         query: { type: 'string', description: 'Case-insensitive filter, e.g. "physics" or "material".' },
-        limit: { type: 'number', description: 'Maximum lines to return (default 120).' },
+        limit: { type: 'integer', minimum: 1, maximum: 400, description: 'Maximum lines to return (default 120).' },
       },
     },
   },
@@ -42,9 +45,9 @@ const TOOLS = [
       properties: {
         url: { type: 'string', description: 'http(s) URL to capture.' },
         output: { type: 'string', description: 'Absolute or relative PNG output path.' },
-        waitMs: { type: 'number', description: 'Wait before capture (default 2500).' },
-        width: { type: 'number', description: 'Viewport width (default 1600).' },
-        height: { type: 'number', description: 'Viewport height (default 900).' },
+        waitMs: { type: 'integer', minimum: 0, maximum: 60000, description: 'Wait before capture (default 2500).' },
+        width: { type: 'integer', minimum: 200, maximum: 3840, description: 'Viewport width (default 1600).' },
+        height: { type: 'integer', minimum: 200, maximum: 2160, description: 'Viewport height (default 900).' },
       },
       required: ['url', 'output'],
     },
@@ -55,7 +58,7 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        topic: { type: 'string', description: 'rig | animator | physics | render-mode | glb | combat | editor | modifier | procedural | material | collection | quality | geometry | particles | audio | core | showdown (default: all).' },
+        topic: { type: 'string', enum: ['rig', 'animator', 'physics', 'render-mode', 'glb', 'combat', 'editor', 'modifier', 'procedural', 'material', 'collection', 'quality', 'geometry', 'particles', 'audio', 'core', 'showdown'], description: 'Docs topic (default: all).' },
       },
     },
   },
@@ -106,7 +109,7 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        mode: { type: 'string', description: 'headed | headless | hybrid (default headless).' },
+        mode: { type: 'string', enum: ['headed', 'headless', 'hybrid'], description: 'Render mode (default headless).' },
       },
     },
   },
@@ -116,7 +119,7 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        geoName: { type: 'string', description: 'Base geometry: Cube | RoundedBox | Sphere | Icosphere | Cylinder | Cone | Torus | TorusKnot | Capsule | Plane | Tube | Lathe (default Cube).' },
+        geoName: { type: 'string', enum: ['Cube', 'Box', 'RoundedBox', 'Sphere', 'Icosphere', 'Cylinder', 'Cone', 'Torus', 'TorusKnot', 'Capsule', 'Plane', 'Tube', 'Lathe'], description: 'Base geometry (default Cube).' },
         modifiers: {
           type: 'array',
           items: { type: 'string', enum: ['subdivision', 'mirror', 'array', 'solidify', 'bevel'] },
@@ -131,15 +134,15 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        geoName: { type: 'string', description: 'Instanced geometry: Cube | RoundedBox | Sphere | Icosphere | Cylinder | Cone | Torus | TorusKnot | Capsule | Tube | Lathe (default Cone).' },
-        count: { type: 'number', description: 'Instance count, clamped 1..10000 (default 300).' },
-        seed: { type: 'number', description: 'Scatter seed; same seed = same layout (default 1337).' },
+        geoName: { type: 'string', enum: ['Cube', 'Box', 'RoundedBox', 'Sphere', 'Icosphere', 'Cylinder', 'Cone', 'Torus', 'TorusKnot', 'Capsule', 'Plane', 'Tube', 'Lathe'], description: 'Instanced geometry (default Cone).' },
+        count: { type: 'integer', minimum: 1, maximum: 10000, description: 'Instance count, clamped 1..10000 (default 300).' },
+        seed: { type: 'integer', minimum: 0, description: 'Scatter seed; same seed = same layout (default 1337).' },
       },
     },
   },
   {
     name: 'fourjs_material_codegen',
-    description: 'Generate a Four.js v2.0.0 principled-material snippet with procedural texture nodes: principledMaterial({ baseColor, metallic, roughness, clearcoat, ... }) driven by noiseTexture / voronoiTexture through a colorRamp.',
+    description: 'Generate a Four.js v2.0.0 principled-material snippet with procedural texture nodes: principledMaterial({ baseColor, metallic, roughness, clearcoat, ... }) driven by noiseTexture through a colorRamp (one procedural spec per material; voronoiTexture can drive the ramp instead).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -164,7 +167,7 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        geoName: { type: 'string', description: 'Featured geometry (default TorusKnot).' },
+        geoName: { type: 'string', enum: ['Cube', 'Box', 'RoundedBox', 'Sphere', 'Icosphere', 'Cylinder', 'Cone', 'Torus', 'TorusKnot', 'Capsule', 'Plane', 'Tube', 'Lathe'], description: 'Featured geometry (default TorusKnot).' },
       },
     },
   },
@@ -174,7 +177,7 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        theme: { type: 'string', description: 'Music theme: synthwave | chill | battle | ambient | arcade (default synthwave).' },
+        theme: { type: 'string', enum: ['synthwave', 'chill', 'battle', 'ambient', 'arcade'], description: 'Music theme (default synthwave).' },
       },
     },
   },
@@ -185,7 +188,7 @@ const TOOLS = [
       type: 'object',
       properties: {
         url: { type: 'string' },
-        waitMs: { type: 'number', description: 'Observation window in ms (default 2500).' },
+        waitMs: { type: 'integer', minimum: 0, maximum: 60000, description: 'Observation window in ms (default 2500).' },
       },
       required: ['url'],
     },
@@ -232,20 +235,30 @@ async function getDocs({ query, limit = 120 }) {
   return text(lines.slice(0, Math.max(1, Math.min(Math.round(n), 400))).join('\n'));
 }
 
+function validHttpUrl(url) {
+  try {
+    const u = new URL(String(url));
+    return (u.protocol === 'http:' || u.protocol === 'https:') && !!u.hostname ? u.href : null;
+  } catch { return null; }
+}
+
 async function screenshot({ url, output, waitMs = 2500, width = 1600, height = 900 }) {
   waitMs = clampInt(waitMs, 2500, 0, 60000);
   width = clampInt(width, 1600, 200, 3840);
   height = clampInt(height, 900, 200, 2160);
-  if (!/^https?:\/\//.test(String(url))) return error('url must start with http:// or https://');
-  const out = resolve(String(output));
+  url = validHttpUrl(url);
+  if (!url) return error('url must be a valid http:// or https:// URL');
+  if (typeof output !== 'string' || !output) return error('output must be a PNG path string');
+  const out = resolve(output);
   if (!out.toLowerCase().endsWith('.png')) return error('output must end with .png');
+  if (existsSync(out) && statSync(out).isDirectory()) return error('output is a directory');
   mkdirSync(dirname(out), { recursive: true });
   const browser = await launchBrowser();
   try {
     const page = await browser.newPage({ viewport: { width, height } });
     const errors = [];
-    page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
-    page.on('pageerror', (e) => errors.push(e.message));
+    page.on('console', (m) => { if (m.type() === 'error' && errors.length < 50) errors.push(m.text()); });
+    page.on('pageerror', (e) => { if (errors.length < 50) errors.push(e.message); });
     await page.goto(url, { waitUntil: 'load', timeout: 30000 });
     await page.waitForTimeout(waitMs);
     await page.screenshot({ path: out });
@@ -258,15 +271,16 @@ async function screenshot({ url, output, waitMs = 2500, width = 1600, height = 9
 
 async function checkErrors({ url, waitMs = 2500 }) {
   waitMs = clampInt(waitMs, 2500, 0, 60000);
-  if (!/^https?:\/\//.test(String(url))) return error('url must start with http:// or https://');
+  url = validHttpUrl(url);
+  if (!url) return error('url must be a valid http:// or https:// URL');
   const browser = await launchBrowser();
   try {
     const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
     const errors = [];
     const failed = [];
-    page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
-    page.on('pageerror', (e) => errors.push('uncaught: ' + e.message));
-    page.on('requestfailed', (r) => failed.push(`${r.url()} ${r.failure()?.errorText || ''}`));
+    page.on('console', (m) => { if (m.type() === 'error' && errors.length < 50) errors.push(m.text()); });
+    page.on('pageerror', (e) => { if (errors.length < 50) errors.push('uncaught: ' + e.message); });
+    page.on('requestfailed', (r) => { if (failed.length < 50) failed.push(`${r.url()} ${r.failure()?.errorText || ''}`); });
     await page.goto(url, { waitUntil: 'load', timeout: 30000 });
     await page.waitForTimeout(waitMs);
     const gl = await page.evaluate(() => {
@@ -283,22 +297,23 @@ async function checkErrors({ url, waitMs = 2500 }) {
 
 const V2_DOCS = {
   rig: [
-    'Rig / Bone (v2.0.0): new Rig({ bones }), rig.bone(name), rig.addBone(bone), rig.update(dt).',
-    'new Bone(name, { parent, position, rotation, length }); bone.children, bone.worldPosition().',
-    "rig.attachHitbox('handR', { radius: 0.18, offset: [0, 0, 0], active: true }) -> combat sphere on a bone.",
+    'Rig / Bone (v2.0.0): new Rig({ bones: [{ name, parent, position, rotation }] }); bone names are exact/case-sensitive.',
+    'rig.getBone(nameOrIndex), rig.boneIndex(name), rig.boneWorldPosition(name, out), rig.update(rootMatrix?).',
+    'new Bone({ name, parentIndex, position, rotation }); bone.children holds child indices.',
+    "rig.attachHitbox('HandR', { radius: 0.18, offset: [0, 0, 0], active: true }) -> combat sphere on a bone (unknown bone = warned no-op).",
     'attachFighterBoxes(fighter) attaches the standard hitbox/hurtbox set to a fighter or rig.',
   ].join('\n'),
   animator: [
-    'Animator / AnimationClip (v2.0.0): new Animator(rig); animator.add(name, clip); animator.update(dt).',
-    'new AnimationClip(name, { duration, tracks, loop }); createFightClips() -> { idle, punch, kick, block, hit, ... }.',
+    'Animator / AnimationClip (v2.0.0): new Animator(rig, clips?); animator.add(name, clip); animator.update(dt, entity?).',
+    'new AnimationClip({ name, loop, tracks: { BoneName: { times, positions, rotations } } }); createFightClips() -> { idle, punch, kick, block, hit, ... }.',
     "animator.play(name, { fade, loop, layer, mask, rootMotion }): fade=crossfade seconds, layer=index/name,",
-    'mask=bone-name array (only those bones driven), rootMotion=apply root translation to the entity.',
+    'mask=exact bone-name array (e.g. ["Spine", "UpperArmL"]) or "upper"/"lower" preset, rootMotion=apply root translation to the entity.',
   ].join('\n'),
   physics: [
     'Physics (v2.0.0): Physics.World, Physics.Body, Physics.RigidBody (same class as Body), Physics.CharacterController.',
     'Top-level exports: PhysicsWorld, Body, RigidBody, CharacterController.',
     'const world = new Physics.World({ gravity: [0, -9.8, 0] }); world.add(body); world.step(dt); world.raycast(o, d, maxDist).',
-    'new CharacterController(world, { radius, height, speed }); player.move(dir, dt); player.jump(); player.update(dt); player.grounded.',
+    'new CharacterController(world, { radius, height, speed }); player.move(dir, dt) steps once (or move(dir) + update(dt) — never both, that double-steps); player.jump(); player.grounded.',
   ].join('\n'),
   'render-mode': [
     "Render modes (v2.0.0): create(target, { renderMode: 'headed' | 'headless' | 'hybrid', editor: true }).",
@@ -309,7 +324,7 @@ const V2_DOCS = {
   ].join('\n'),
   glb: [
     'GLB (v2.0.0): await loadGLB(urlOrData, { engine }) -> { entities, rig, animator, clips }.',
-    'parseGLB(arrayBufferOrUint8Array) parses without attaching; await exportGLB(sceneOrEntity) -> ArrayBuffer.',
+    'parseGLB(arrayBufferOrUint8Array) parses without attaching; exportGLB(sceneOrEntities) -> ArrayBuffer (synchronous).',
   ].join('\n'),
   combat: [
     'Combat (v2.0.0): createFighter(engine, { name, position, color, hp }) -> { entity, rig, animator, body, hp, play }.',
@@ -395,8 +410,8 @@ const V2_DOCS = {
     'Atelier demo: examples/atelier.html / demo:"atelier" (modifiers, scatter, collections).',
     'Honest benchmark (docs/benchmark.json + docs/showdown-benchmark.json, SwiftShader, low-sample FPS):',
     'Four wins payload/load-to-ready and creative-scene draw calls; Three wins software-GL FPS and',
-    'SHOWDOWN draw calls/triangles. No overall-victory claim. Current dist/four.js 740,059 B,',
-    'four.min.js 437,461 B, four.core.min.js 258,861 B; benchmark JSON weighed a 697,878 B build.',
+    'SHOWDOWN draw calls/triangles. No overall-victory claim. Current dist/four.js 852,512 B,',
+    'four.min.js 521,228 B, four.core.min.js 328,726 B; benchmark JSON weighed a 697,878 B build.',
   ].join('\n'),
 };
 
@@ -455,7 +470,7 @@ function exportCodegen() {
     '',
     "const app = create('#stage', { renderMode: 'hybrid', editor: true });",
     '// ... build your scene (spawn / addLight / loadGLB) ...',
-    'const glb = await exportGLB(app.scene);           // ArrayBuffer, binary glTF',
+    'const glb = exportGLB(app.scene);                 // ArrayBuffer, binary glTF (synchronous)',
     "const blob = new Blob([glb], { type: 'model/gltf-binary' });",
     "const url = URL.createObjectURL(blob);            // download / share the .glb",
     'app.step(1 / 60); app.renderOnce();',
@@ -476,7 +491,7 @@ function fightCodegen({ hero = 'Hero', rival = 'Rival' } = {}) {
     'for (const fighter of [hero, rival]) {',
     '  for (const [name, clip] of Object.entries(clips)) fighter.animator.add(name, clip);',
     '  attachFighterBoxes(fighter);',
-    "  fighter.rig.attachHitbox('handR', { radius: 0.18, offset: [0, 0, 0], active: true });",
+    "  fighter.rig.attachHitbox('HandR', { radius: 0.18, offset: [0, 0, 0], active: true });",
     "  fighter.animator.play('idle', { fade: 0.15, loop: true });",
     '}',
     'const combat = new CombatSystem(app);',
@@ -489,7 +504,7 @@ function fightCodegen({ hero = 'Hero', rival = 'Rival' } = {}) {
     '});',
     "hero.animator.play('punch', { fade: 0.08 });",
     "hero.animator.play('kick', { fade: 0.08, rootMotion: true });",
-    "hero.animator.play('block', { fade: 0.05, layer: 'upper', mask: ['spine', 'armL', 'armR'] });",
+    "hero.animator.play('block', { fade: 0.05, layer: 'upper', mask: ['Spine', 'UpperArmL', 'UpperArmR'] });",
     'app.onFrame((dt) => combat.update(dt));',
   ].join('\n'));
 }
@@ -504,7 +519,7 @@ function physicsCodegen() {
     'world.add(crate);',
     'crate.applyImpulse([0, 6, 0]); // Physics.Body === Physics.RigidBody',
     'const player = new CharacterController(world, { radius: 0.35, height: 1.8, speed: 5 });',
-    'app.onFrame((dt) => { player.move([0, 0, -1], dt); player.update(dt); });',
+    'app.onFrame((dt) => player.move([0, 0, -1], dt)); // move(dir, dt) steps once; do not also call update(dt)',
   ].join('\n'));
 }
 
@@ -596,12 +611,11 @@ function materialCodegen({ style = 'weathered metal', baseColor = '#8a5a2b' } = 
   const color = /^#[0-9a-fA-F]{6}$/.test(String(baseColor)) ? String(baseColor).toLowerCase() : '#8a5a2b';
   return text([
     `// Four.js principled material: ${label} (procedural, no texture files)`,
-    "import { create, principledMaterial, noiseTexture, voronoiTexture, colorRamp } from 'four.js';",
+    "import { create, principledMaterial, noiseTexture, colorRamp } from 'four.js';",
     '',
     "const app = create('#stage', { quality: 'high', editor: true });",
     '',
     'const grime = noiseTexture({ scale: 4, detail: 4, seed: 7, strength: 0.8 });',
-    'const cells = voronoiTexture({ scale: 6, seed: 3, strength: 0.6 });',
     'const patina = colorRamp({',
     '  input: grime.fac,        // noise factor drives the ramp',
     `  stops: [[0, '#2e2a26'], [0.45, '${color}'], [1, '#c98f4e']],`,
@@ -611,7 +625,8 @@ function materialCodegen({ style = 'weathered metal', baseColor = '#8a5a2b' } = 
     '  baseColor: patina.color, // ramp output as albedo',
     '  metallic: 0.85,',
     '  roughness: 0.42,',
-    '  roughnessMap: cells.distance, // voronoi breaks up the highlights',
+    '  // One procedural spec per material: the noise+ramp above IS the surface.',
+    '  // Swap noiseTexture for voronoiTexture({ scale: 6 }) to drive the ramp with cells instead.',
     '  ior: 1.45, specular: 0.6,',
     '  clearcoat: 0.25, clearcoatRoughness: 0.35,',
     "  emission: '#000000', emissionStrength: 0,",
@@ -659,7 +674,7 @@ function geometryCodegen({ geoName = 'TorusKnot' } = {}) {
     "const app = create('#stage', { quality: 'high', editor: true });",
     '',
     '// Every built-in generator, spawned by name:',
-    "const names = ['Cube', 'RoundedBox', 'Sphere', 'Icosphere', 'Cylinder', 'Cone',",
+    "const names = ['Cube', 'Box', 'RoundedBox', 'Sphere', 'Icosphere', 'Cylinder', 'Cone',",
     "  'Torus', 'TorusKnot', 'Capsule', 'Plane', 'Tube', 'Lathe'];",
     'names.forEach((name, i) => app.spawn({',
     '  geoName: name,',
@@ -701,7 +716,16 @@ function fxCodegen({ theme = 'synthwave' } = {}) {
 }
 
 async function handle(msg) {
-  if (!msg || msg.jsonrpc !== '2.0') return null;
+  if (Array.isArray(msg)) { // JSON-RPC batch (older MCP clients)
+    const out = (await Promise.all(msg.map((m) => handle(m)))).filter(Boolean);
+    return out.length ? out : null;
+  }
+  if (!msg || typeof msg !== 'object' || msg.jsonrpc !== '2.0' || typeof msg.method !== 'string') {
+    return msg && typeof msg === 'object' && msg.id !== undefined
+      ? { jsonrpc: '2.0', id: msg.id, error: { code: -32600, message: 'Invalid Request' } }
+      : null;
+  }
+  if (msg.method.startsWith('notifications/')) return null; // never reply to notifications
   if (msg.method === 'initialize') {
     const supported = ['2024-11-05', '2025-03-26', '2025-06-18'];
     const asked = msg.params?.protocolVersion;
@@ -753,7 +777,11 @@ rl.on('line', async (line) => {
   const trimmed = line.trim();
   if (!trimmed) return;
   let msg;
-  try { msg = JSON.parse(trimmed); } catch { return; }
+  try { msg = JSON.parse(trimmed); } catch {
+    process.stdout.write(JSON.stringify(
+      { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }) + '\n');
+    return;
+  }
   pending++;
   try {
     const res = await handle(msg);

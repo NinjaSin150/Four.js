@@ -5,7 +5,7 @@ fight-only; fighting is one flagship showcase of its skeletal animation. Creativ
 modifier stack, seeded procedural scatter, principled + procedural materials,
 collections/constraints/keyframes/drivers, quality + post controls. One ES module. VERSION = '2.0.0'.
 Import: `import { create } from 'four.js'` or `import * as FOUR from 'four.js'`.
-CDN: `https://unpkg.com/four.js@2.0.0/dist/four.js` (ESM) or `dist/four.global.js` (window.FOUR).
+Install: npm package not published yet; use `dist/four.js` (ESM) or `dist/four.global.js` (window.FOUR) from https://github.com/NinjaSin150/Four.js — live demos at https://ninjasin150.github.io/Four.js/examples/
 Lean entry: `import { create } from 'four.js/core'` (dist/four.core.js) — same creative engine
 (renderer/scene/materials/modifiers/procedural/collections/constraints/physics/particles/audio)
 without demos/editor/glTF/animation/combat/fighter/rig, no window.FOUR global install,

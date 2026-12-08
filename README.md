@@ -16,13 +16,20 @@ drivers**, and explicit **quality + post-processing controls** — the modelling
 vocabulary creators expect, reimplemented clean-room for the web (see
 [Blender concepts, licensing](#blender-concepts-and-licensing)).
 
+Live showcases: https://ninjasin150.github.io/Four.js/examples/
+
+The npm package is not published yet — until the owner publishes it, use the
+built bundle straight from this repo (no build step, zero dependencies):
+(Code samples below write the bare `'four.js'` specifier — point it at
+`dist/four.js` with an import map or relative path until npm publish.)
+
 ```bash
-npm install four.js
+git clone https://github.com/NinjaSin150/Four.js.git
 ```
 
 ```html
 <script type="module">
-  import { create } from 'https://unpkg.com/four.js@2.0.0/dist/four.js';
+  import { create } from './Four.js/dist/four.js';
 
   const app = create('#stage', { demo: 'neon', quality: 'high' });
   app.onFrame((dt) => {
@@ -33,7 +40,7 @@ npm install four.js
 
 ```html
 <!-- Classic script, no build step -->
-<script src="https://cdn.jsdelivr.net/npm/four.js@2.0.0/dist/four.global.js"></script>
+<script src="./Four.js/dist/four.global.js"></script>
 <script>
   const app = FOUR.create('#stage', { demo: 'arena' });
 </script>
@@ -80,11 +87,11 @@ environment-specific and low-sample; see JSON warnings):**
 | SHOWDOWN load-to-ready (fair, median of 3) | 897 ms | 3,980 ms | Four |
 | Console errors | 0 | 0 | Tie |
 
-Current `dist/` after the latest rebuild is 818,758 B (216,674 gzip) for
-`four.js` and 501,588 B (172,016 gzip) for `four.min.js` — larger than the build
+Current `dist/` after the latest rebuild is 878,039 B (229,900 gzip) for
+`four.js` and 535,853 B (182,212 gzip) for `four.min.js` — larger than the build
 the benchmark JSON weighed (editor, creative tools, embedded Rust/WASM core), so
-the table keeps the measured numbers. The lean `four.js/core` entry is 490,153 B /
-318,664 B minified. No minified Three.js build is vendored, so no
+the table keeps the measured numbers. The lean `four.js/core` entry is 507,379 B /
+328,726 B minified. No minified Three.js build is vendored, so no
 minified-vs-minified claim is made. Since that benchmark, full-PBR instanced
 batching cut measured draw calls to ~60 (fair) / ~78 (showcase) in the same
 scenes vs Three's 94/104; the JSON will be re-measured at the next proof freeze.

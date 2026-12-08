@@ -964,6 +964,7 @@ uniform float uShadowEnabled;
 uniform sampler2D uShadowMap;
 uniform mat4 uShadowVP;
 uniform float uShadowTexel;
+uniform float uShadowQuality;
 uniform int uNumPoints;
 uniform vec3 uPointPos[8];
 uniform vec3 uPointColor[8];
@@ -976,6 +977,7 @@ uniform vec3 uSkyCol, uGroundCol;
 uniform float uFogDensity;
 uniform vec3 uFogColor;
 uniform float uGIStrength;
+uniform float uShadeQuality; // 1 = shed (skip env/rim), 0/unset = full
 uniform float uTime;
 // --- Principled-style extended material uniforms ---------------------------
 // Every one is safe unset (GLSL default 0 = legacy look exactly):
@@ -996,6 +998,12 @@ uniform int uProcType;
 uniform vec4 uProcParams;
 uniform vec3 uProcColorA, uProcColorB;
 uniform float uProcContrast;
+// Extra procedural controls, forwarded by the renderer's generic uProc*
+// upload from material.procedural.{flat,wave,horizon}; all default 0 = off.
+//   flat:    derivative face normal blend (true flat shading, any geometry)
+//   wave:    animated water normal perturbation + crest lightening
+//   horizon: distance haze fade for ground planes (lawn/sea to the horizon)
+uniform float uProcFlat, uProcWave, uProcHorizon;
 
 // --- procedural pattern helpers (original GLSL) ----------------------------
 float procHash(vec3 p){
@@ -1116,6 +1124,16 @@ float shadowFactor(vec3 n){
   // their contact shadow instead of peter-panning away from the caster.
   float ndl = clamp(dot(n, normalize(uSunDir)), 0.0, 1.0);
   float bias = 0.0009 + 0.0032 * (1.0 - ndl);
+  // Under dynamic-resolution shed the renderer sets uShadowQuality=1:
+  // one centre tap instead of 9 (texture taps dominate fragment cost on
+  // software GPUs). Unset/0 keeps the full 9-tap PCF.
+  if(uShadowQuality > 0.5 && uShadowQuality < 1.5){
+    float d = texture(uShadowMap, p.xy).r;
+    float one = (p.z - bias) > d ? 0.0 : 1.0;
+    vec2 edge1 = smoothstep(vec2(0.0), vec2(0.07), p.xy)
+               * smoothstep(vec2(0.0), vec2(0.07), 1.0 - p.xy);
+    return mix(1.0, one, edge1.x * edge1.y);
+  }
   float s = 0.0;
   // Same 9 taps, spread 1.4 texels: softer penumbra, no extra cost.
   for(int x=-1;x<=1;x++) for(int y=-1;y<=1;y++){
@@ -1127,7 +1145,7 @@ float shadowFactor(vec3 n){
             * smoothstep(vec2(0.0), vec2(0.07), 1.0 - p.xy);
   return mix(1.0, s / 9.0, edge.x * edge.y);
 }
-vec3 fresnelSchlick(float c, vec3 f0){ return f0 + (1.0 - f0) * pow(clamp(1.0 - c, 0.0, 1.0), 5.0); }
+vec3 fresnelSchlick(float c, vec3 f0){ float x = clamp(1.0 - c, 0.0, 1.0); float x2 = x * x; return f0 + (1.0 - f0) * (x2 * x2 * x); }
 float distributionGGX(float ndoth, float a){
   float a2 = a * a;
   float d = ndoth * ndoth * (a2 - 1.0) + 1.0;
@@ -1225,6 +1243,44 @@ void main(){
     nm.xy *= uNormalScale;
     N = normalize(mat3(T, B, N) * nm);
   }
+  if(uProcFlat > 0.001){
+    vec3 fn = cross(dFdx(vWorld), dFdy(vWorld));
+    float fl = length(fn);
+    if(fl > 1e-7){
+      fn /= fl;
+      if(dot(fn, N) < 0.0) fn = -fn;
+      N = normalize(mix(N, fn, clamp(uProcFlat, 0.0, 1.0)));
+    }
+  }
+  if(uProcWave > 0.001){
+    // Three directional waves, analytic gradient: cheap animated normals
+    // so a sea/pool breaks into sun glitter instead of one flat mirror.
+    vec2 wp = vWorld.xz;
+    float wt = uTime;
+    vec2 grad = vec2(0.0);
+    float crest = 0.0;
+    grad += vec2(0.80, 0.60) * cos(dot(wp, vec2(0.80, 0.60)) * 0.85 + wt * 1.15) * 0.075;
+    crest += sin(dot(wp, vec2(0.80, 0.60)) * 0.85 + wt * 1.15);
+    grad += vec2(-0.45, 0.89) * cos(dot(wp, vec2(-0.45, 0.89)) * 1.65 - wt * 1.5) * 0.05;
+    crest += sin(dot(wp, vec2(-0.45, 0.89)) * 1.65 - wt * 1.5) * 0.7;
+    grad += vec2(0.97, -0.24) * cos(dot(wp, vec2(0.97, -0.24)) * 3.1 + wt * 2.2) * 0.028;
+    crest += sin(dot(wp, vec2(0.97, -0.24)) * 3.1 + wt * 2.2) * 0.45;
+    float wAmt = clamp(uProcWave, 0.0, 2.0);
+    // Fade with distance: far water is a smooth mirror, near water glitters.
+    // (Full-strength coherent waves at grazing angles zebra-stripe.)
+    float wFade = 1.0 - smoothstep(16.0, 46.0, length(uCamPos - vWorld));
+    N = normalize(N + vec3(grad.x, 0.0, grad.y) * wAmt * 0.85 * (0.25 + 0.75 * wFade));
+    albedo += vec3(0.75, 0.85, 0.9) * smoothstep(1.5, 2.05, crest) * 0.025 * wAmt * wFade;
+  }
+  if(uProcHorizon > 0.001){
+    // Ground planes melt into haze with distance instead of ending as a
+    // saturated slab against the sky.
+    float dist = length(uCamPos - vWorld);
+    float fade = smoothstep(13.0, 52.0, dist) * clamp(uProcHorizon, 0.0, 1.0);
+    float lum = dot(albedo, vec3(0.2126, 0.7152, 0.0722));
+    vec3 haze = mix(albedo, vec3(lum), 0.55) * 1.3 + uGroundCol * 0.4 + uSkyCol * 0.25;
+    albedo = mix(albedo, haze, fade);
+  }
   vec3 V = normalize(uCamPos - vWorld);
   float rough = clamp(uRoughness, 0.04, 1.0);
   // Specular anti-aliasing: widen the GGX lobe where the normal field varies
@@ -1273,8 +1329,10 @@ void main(){
     float dist = max(length(ld), 0.001);
     vec3 ldn = ld / dist;
     float range = max(uPointParam[i].y, 0.001);
-    float att = pow(clamp(1.0 - dist / range, 0.0, 1.0), 2.0) * (uPointParam[i].x / max(dist * dist, 0.05));
-    color += brdf(N, V, ldn, surf) * uPointColor[i] * att;
+    float fall = clamp(1.0 - dist / range, 0.0, 1.0);
+    float att = fall * fall * (uPointParam[i].x / max(dist * dist, 0.05));
+    // Out-of-range lights contribute exactly 0 \u2014 skip the full BRDF.
+    if(att > 0.0001) color += brdf(N, V, ldn, surf) * uPointColor[i] * att;
   }
   // Lumen-style indirect bounce from irradiance probes (low frequency, diffuse only)
   vec3 gi = vec3(0.0);
@@ -1282,9 +1340,9 @@ void main(){
     if(i >= uNumProbes) break;
     vec3 pd = uProbePos[i] - vWorld;
     float dist = max(length(pd), 0.001);
-    float att = pow(clamp(1.0 - dist / max(uProbeRadius[i], 0.01), 0.0, 1.0), 2.0);
-    float ndl = max(dot(N, pd / dist), 0.0);
-    gi += uProbeColor[i] * att * ndl;
+    float fall = clamp(1.0 - dist / max(uProbeRadius[i], 0.01), 0.0, 1.0);
+    float att = fall * fall;
+    if(att > 0.0001) gi += uProbeColor[i] * att * max(dot(N, pd / dist), 0.0);
   }
   // Contact grounding: hemisphere/GI are sky light, so a sun-shadowed
   // crevice must lose part of them too \u2014 otherwise shadows read as pale
@@ -1296,11 +1354,13 @@ void main(){
   // Environment reflection with roughness-aware Schlick fresnel (Lagarde):
   // grazing angles pick up the sky/ground gradient, metals tint it by albedo.
   float ndotv = clamp(dot(N, V), 0.0, 1.0);
-  float fres = pow(1.0 - ndotv, 5.0);
+  float fresX = 1.0 - ndotv; float fresX2 = fresX * fresX; float fres = fresX2 * fresX2 * fresX;
   vec3 refl = reflect(-V, N);
   vec3 envCol = mix(uGroundCol, uSkyCol, pow(refl.y * 0.5 + 0.5, 1.35));
-  vec3 envF = surf.f0 + (max(vec3(1.0 - rough), surf.f0) - surf.f0) * fres;
-  color += envCol * envF * (1.0 - rough * 0.75) * 0.3 * mix(0.72, 1.0, sh);
+  if(uShadeQuality < 0.5){
+    vec3 envF = surf.f0 + (max(vec3(1.0 - rough), surf.f0) - surf.f0) * fres;
+    color += envCol * envF * (1.0 - rough * 0.75) * 0.3 * mix(0.72, 1.0, sh);
+  }
   // Clearcoat picks up its own sharp sky reflection.
   if(surf.clearcoat > 0.001){
     float ccFres = 0.04 + 0.96 * fres;
@@ -1314,10 +1374,13 @@ void main(){
     color = mix(color, through, transmission * 0.85);
   }
   // Soft sun rim: wrap-lit fresnel edge so silhouettes read against the sky.
-  float rim = pow(1.0 - ndotv, 3.0)
-            * pow(clamp(dot(N, normalize(uSunDir)) * 0.5 + 0.5, 0.0, 1.0), 2.0);
-  color += uSunColor * mix(albedo, vec3(1.0), uMetallic) * rim * sh
-         * (0.10 + 0.25 * uMetallic) * (1.0 - rough * 0.5);
+  if(uShadeQuality < 0.5){
+    float rimX = 1.0 - ndotv;
+    float rimY = clamp(dot(N, normalize(uSunDir)) * 0.5 + 0.5, 0.0, 1.0);
+    float rim = rimX * rimX * rimX * rimY * rimY;
+    color += uSunColor * mix(albedo, vec3(1.0), uMetallic) * rim * sh
+           * (0.10 + 0.25 * uMetallic) * (1.0 - rough * 0.5);
+  }
   // Barely-there emissive breathing so glowing materials feel alive, not flat.
   color += uEmissive * uEmissiveI * (0.95 + 0.05 * sin(uTime * 2.4));
   // Real alpha for the transparent pass (blend is SRC_ALPHA; post passes
@@ -1368,6 +1431,7 @@ uniform float uShadowEnabled;
 uniform sampler2D uShadowMap;
 uniform mat4 uShadowVP;
 uniform float uShadowTexel;
+uniform float uShadowQuality;
 uniform int uNumPoints;
 uniform vec3 uPointPos[8];
 uniform vec3 uPointColor[8];
@@ -1378,6 +1442,7 @@ uniform vec3 uProbeColor[8];
 uniform float uProbeRadius[8];
 uniform vec3 uSkyCol, uGroundCol;
 uniform float uGIStrength;
+uniform float uShadeQuality; // 1 = shed (skip env/rim), 0/unset = full
 float shadowFactor(vec3 n){
   if(uShadowEnabled < 0.5) return 1.0;
   vec4 lp = uShadowVP * vec4(vWorld + n * 0.04, 1.0);
@@ -1385,6 +1450,13 @@ float shadowFactor(vec3 n){
   if(p.z > 1.0 || p.x < 0.0 || p.x > 1.0 || p.y < 0.0 || p.y > 1.0) return 1.0;
   float ndl = clamp(dot(n, normalize(uSunDir)), 0.0, 1.0);
   float bias = 0.0009 + 0.0032 * (1.0 - ndl);
+  if(uShadowQuality > 0.5 && uShadowQuality < 1.5){
+    float d = texture(uShadowMap, p.xy).r;
+    float one = (p.z - bias) > d ? 0.0 : 1.0;
+    vec2 edge1 = smoothstep(vec2(0.0), vec2(0.07), p.xy)
+               * smoothstep(vec2(0.0), vec2(0.07), 1.0 - p.xy);
+    return mix(1.0, one, edge1.x * edge1.y);
+  }
   float s = 0.0;
   for(int x=-1;x<=1;x++) for(int y=-1;y<=1;y++){
     float d = texture(uShadowMap, p.xy + vec2(float(x),float(y)) * uShadowTexel * 1.4).r;
@@ -1394,7 +1466,7 @@ float shadowFactor(vec3 n){
             * smoothstep(vec2(0.0), vec2(0.07), 1.0 - p.xy);
   return mix(1.0, s / 9.0, edge.x * edge.y);
 }
-vec3 fresnelSchlick(float c, vec3 f0){ return f0 + (1.0 - f0) * pow(clamp(1.0 - c, 0.0, 1.0), 5.0); }
+vec3 fresnelSchlick(float c, vec3 f0){ float x = clamp(1.0 - c, 0.0, 1.0); float x2 = x * x; return f0 + (1.0 - f0) * (x2 * x2 * x); }
 float distributionGGX(float ndoth, float a){
   float a2 = a * a;
   float d = ndoth * ndoth * (a2 - 1.0) + 1.0;
@@ -1432,35 +1504,50 @@ void main(){
     vec3 ld = uPointPos[i] - vWorld;
     float dist = max(length(ld), 0.001);
     float range = max(uPointParam[i].y, 0.001);
-    float att = pow(clamp(1.0 - dist / range, 0.0, 1.0), 2.0) * (uPointParam[i].x / max(dist * dist, 0.05));
-    color += brdf(N, V, ld / dist, albedo, uMetallic, rough) * uPointColor[i] * att;
+    float fall = clamp(1.0 - dist / range, 0.0, 1.0);
+    float att = fall * fall * (uPointParam[i].x / max(dist * dist, 0.05));
+    if(att > 0.0001) color += brdf(N, V, ld / dist, albedo, uMetallic, rough) * uPointColor[i] * att;
   }
   vec3 gi = vec3(0.0);
   for(int i = 0; i < 8; i++){
     if(i >= uNumProbes) break;
     vec3 pd = uProbePos[i] - vWorld;
     float dist = max(length(pd), 0.001);
-    float att = pow(clamp(1.0 - dist / max(uProbeRadius[i], 0.01), 0.0, 1.0), 2.0);
-    gi += uProbeColor[i] * att * max(dot(N, pd / dist), 0.0);
+    float fall = clamp(1.0 - dist / max(uProbeRadius[i], 0.01), 0.0, 1.0);
+    float att = fall * fall;
+    if(att > 0.0001) gi += uProbeColor[i] * att * max(dot(N, pd / dist), 0.0);
   }
   float skyOcc = mix(0.58, 1.0, sh); // contact grounding, as FS_MESH
   color += gi * albedo * (1.0 - uMetallic) * uGIStrength * skyOcc;
   color += mix(uGroundCol, uSkyCol, N.y * 0.5 + 0.5) * albedo * (1.0 - uMetallic * 0.75) * 0.36 * skyOcc;
   float ndotv = clamp(dot(N, V), 0.0, 1.0);
-  float fres = pow(1.0 - ndotv, 5.0);
+  float fresX = 1.0 - ndotv; float fresX2 = fresX * fresX; float fres = fresX2 * fresX2 * fresX;
   vec3 refl = reflect(-V, N);
-  vec3 envCol = mix(uGroundCol, uSkyCol, pow(refl.y * 0.5 + 0.5, 1.35));
-  vec3 f0 = mix(vec3(0.04), albedo, uMetallic);
-  vec3 envF = f0 + (max(vec3(1.0 - rough), f0) - f0) * fres;
-  color += envCol * envF * (1.0 - rough * 0.75) * 0.3 * mix(0.72, 1.0, sh);
-  float rim = pow(1.0 - ndotv, 3.0)
-            * pow(clamp(dot(N, normalize(uSunDir)) * 0.5 + 0.5, 0.0, 1.0), 2.0);
-  color += uSunColor * mix(albedo, vec3(1.0), uMetallic) * rim * sh
-         * (0.10 + 0.25 * uMetallic) * (1.0 - rough * 0.5);
+  if(uShadeQuality < 0.5){
+    vec3 envCol = mix(uGroundCol, uSkyCol, pow(refl.y * 0.5 + 0.5, 1.35));
+    vec3 f0 = mix(vec3(0.04), albedo, uMetallic);
+    vec3 envF = f0 + (max(vec3(1.0 - rough), f0) - f0) * fres;
+    color += envCol * envF * (1.0 - rough * 0.75) * 0.3 * mix(0.72, 1.0, sh);
+  }
+  if(uShadeQuality < 0.5){
+    float rimX = 1.0 - ndotv;
+    float rimY = clamp(dot(N, normalize(uSunDir)) * 0.5 + 0.5, 0.0, 1.0);
+    float rim = rimX * rimX * rimX * rimY * rimY;
+    color += uSunColor * mix(albedo, vec3(1.0), uMetallic) * rim * sh
+           * (0.10 + 0.25 * uMetallic) * (1.0 - rough * 0.5);
+  }
   color += uEmissive * uEmissiveI;
   outColor = vec4(max(color, vec3(0.0)), clamp(uMetallic, 0.0, 1.0));
   outNormal = vec4(normalize(mat3(uView) * N) * 0.5 + 0.5, clamp(uRoughness, 0.0, 1.0));
 }`;
+var FS_FAST = (() => {
+  const decl = "in vec3 vWorld; in vec3 vNormal; in vec2 vUV; in vec3 vColor;";
+  const albedo = "vec3 albedo = vColor;";
+  const emissive = "color += uEmissive * uEmissiveI;";
+  const alpha = "outColor = vec4(max(color, vec3(0.0)), clamp(uMetallic, 0.0, 1.0));";
+  if (!FS_INST.includes(decl) || !FS_INST.includes(albedo) || !FS_INST.includes(emissive) || !FS_INST.includes(alpha)) return null;
+  return FS_INST.replace(decl, "in vec3 vWorld; in vec3 vNormal; in vec2 vUV;\nuniform vec3 uMatColor;\nuniform float uOpacity, uTime;").replace(albedo, "vec3 albedo = uMatColor;").replace(emissive, "color += uEmissive * uEmissiveI * (0.95 + 0.05 * sin(uTime * 2.4));").replace(alpha, "outColor = vec4(max(color, vec3(0.0)), clamp(uOpacity, 0.0, 1.0));");
+})();
 var VS_DEPTH = `#version 300 es
 layout(location=0) in vec3 aPos;
 ${SKIN_GLSL}
@@ -1508,6 +1595,7 @@ in vec2 vUV;
 out vec4 frag;
 uniform vec3 uSkyTop, uSkyBot, uSunColor, uSunDir;
 uniform float uSunI, uStars, uTime;
+uniform float uSkyQuality; // 1 = shed (skip stars/wide scatter), 0/unset = full
 uniform mat4 uInvVP;
 float hash13(vec3 p){
   p = fract(p * 0.1031);
@@ -1522,16 +1610,27 @@ void main(){
   // zenith. (The old rd.y*0.5+0.5 mapping put the horizon halfway to the
   // zenith color, so authored sunsets never showed.) Below the horizon
   // the sky falls off toward a darkened ground haze instead of mirroring.
-  vec3 c = rd.y >= 0.0
-    ? mix(uSkyBot, uSkyTop, pow(clamp(rd.y, 0.0, 1.0), 0.22))
-    : mix(uSkyBot, uSkyBot * 0.3 + uSkyTop * 0.22, pow(clamp(-rd.y * 2.4, 0.0, 1.0), 0.65));
+  vec3 above = mix(uSkyBot, uSkyTop, pow(clamp(rd.y, 0.0, 1.0), 0.34));
+  vec3 below = mix(uSkyBot, uSkyBot * 0.48 + uSkyTop * 0.34,
+                   pow(clamp(-rd.y * 1.7, 0.0, 1.0), 0.6));
+  vec3 c = mix(below, above, smoothstep(-0.04, 0.04, rd.y));
   float sd = max(dot(rd, normalize(uSunDir)), 0.0);
   // Thin warm haze band hugging the horizon, strongest toward the sun.
-  c += uSunColor * uSunI * 0.045 * pow(1.0 - abs(rd.y), 9.0) * (0.35 + 0.65 * sd);
-  c += uSunColor * uSunI * pow(sd, 1600.0) * 7.0;   // disc (blooms)
-  c += uSunColor * uSunI * pow(sd, 220.0) * 0.35;    // inner glow
-  c += uSunColor * uSunI * pow(sd, 9.0) * 0.07;     // wide forward scatter
-  if(uStars > 0.01 && rd.y > 0.02){
+  c += uSunColor * uSunI * 0.035 * pow(1.0 - abs(rd.y), 6.0) * (0.35 + 0.65 * sd);
+  if(uSkyQuality > 0.5){
+    // Shed: smoothstep disc/glow instead of two pow() per pixel.
+    c += uSunColor * uSunI * smoothstep(0.99925, 0.99965, sd) * 7.0;
+    float glow = smoothstep(0.965, 1.0, sd);
+    c += uSunColor * uSunI * glow * glow * 0.35;
+  } else {
+    c += uSunColor * uSunI * pow(sd, 1600.0) * 7.0;   // disc (blooms)
+    c += uSunColor * uSunI * pow(sd, 220.0) * 0.35;    // inner glow
+  }
+  if(uSkyQuality < 0.5){
+    float sd2 = sd * sd;
+    c += uSunColor * uSunI * sd2 * sd2 * sd2 * sd2 * sd * 0.07; // wide scatter
+  }
+  if(uSkyQuality < 0.5 && uStars > 0.01 && rd.y > 0.02){
     vec3 g = rd * 130.0;
     vec3 id = floor(g);
     float hh = hash13(id);
@@ -1687,11 +1786,12 @@ uniform mat4 uInvVP;
 uniform vec3 uCamPos, uSunDir, uSunColor, uFogColor;
 uniform float uBloomStrength, uSSAOStrength, uSSRStrength, uVolumetric;
 uniform float uFogDensity, uVignette, uGrain, uTime, uExposure, uChromatic;
+uniform float uCompositeQuality; // 1 = shed, 0/unset = full
 vec3 aces(vec3 x){ return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0); }
 void main(){
   vec2 uv = vUV;
   vec3 c;
-  if(uChromatic > 0.0001){
+  if(uChromatic > 0.0001 && uCompositeQuality < 0.5){
     vec2 dir = (uv - vec2(0.5)) * uChromatic;
     c.r = texture(uScene, uv + dir).r;
     c.g = texture(uScene, uv).g;
@@ -1700,11 +1800,12 @@ void main(){
     c = texture(uScene, uv).rgb;
   }
   // AO darkens the scene itself, not the bloom/SSR added on top of it.
-  float ao = texture(uSSAO, uv).r;
-  c *= mix(1.0, ao, uSSAOStrength);
-  c += texture(uBloom, uv).rgb * uBloomStrength;
-  vec3 ssr = texture(uSSR, uv).rgb;
-  c += ssr * uSSRStrength;
+  // Disabled passes (strength 0) are not sampled at all \u2014 on software /
+  // weak GPUs three full-screen HDR taps for a zero contribution is the
+  // difference between playable and a slideshow.
+  if(uSSAOStrength > 0.0) c *= mix(1.0, texture(uSSAO, uv).r, uSSAOStrength);
+  if(uBloomStrength > 0.0) c += texture(uBloom, uv).rgb * uBloomStrength;
+  if(uSSRStrength > 0.0) c += texture(uSSR, uv).rgb * uSSRStrength;
 
   if(uVolumetric > 0.001){
     float d = texture(uDepth, uv).x;
@@ -1722,7 +1823,7 @@ void main(){
     // geometry still melts into it.
     float isSky = step(0.9999, d);
     float fogF = 1.0 - exp(-dist * uFogDensity * (0.35 + 0.65 * height));
-    float haze = pow(1.0 - abs(vd.y), 6.0) * 0.32;
+    float haze = pow(1.0 - abs(vd.y), 5.0) * 0.2;
     float amt = mix(clamp(fogF * uVolumetric, 0.0, 0.96),
                     clamp(haze * uVolumetric, 0.0, 0.5), isSky);
     c = mix(c, fogCol, amt);
@@ -1731,7 +1832,7 @@ void main(){
   // Gentle saturation lift in linear HDR so ACES keeps its filmic rolloff
   // without the slightly washed-out look.
   float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
-  c = max(mix(vec3(lum), c, 1.18), vec3(0.0));
+  c = max(mix(vec3(lum), c, 1.1), vec3(0.0));
   c = aces(c);
   // Gentle filmic contrast: blend toward a smoothstep S-curve so midtones
   // keep detail while blacks/whites gain a little punch (pre-gamma).
@@ -1739,7 +1840,9 @@ void main(){
   c = pow(c, vec3(1.0 / 2.2));
   float dd = distance(uv, vec2(0.5));
   c *= 1.0 - uVignette * smoothstep(0.42, 0.98, dd);
-  float n = fract(sin(dot(uv * (uTime + 13.37), vec2(12.9898, 78.233))) * 43758.5453);
+  float n = uCompositeQuality > 0.5
+    ? fract(dot(gl_FragCoord.xy + uTime * 60.0, vec2(0.1031, 0.1030)) * 43758.5453)
+    : fract(sin(dot(uv * (uTime + 13.37), vec2(12.9898, 78.233))) * 43758.5453);
   // Animated grain plus a static interleaved-gradient 1-LSB dither floor:
   // kills gradient banding even at grain 0, without temporal shimmer.
   float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
@@ -1821,7 +1924,8 @@ __export(geometry_exports, {
   tube: () => tube,
   tubeGeometry: () => tubeGeometry,
   uvSphere: () => uvSphere,
-  withComputedNormals: () => withComputedNormals
+  withComputedNormals: () => withComputedNormals,
+  withFlatNormals: () => withFlatNormals
 });
 var MAX_SKIN_BONES = 64;
 var dim = (v, def) => Math.abs(num(v, def));
@@ -1935,6 +2039,62 @@ function withComputedNormals(g) {
     g.uvs,
     g.indices,
     hasSkin(g) ? { skinIndices: g.skinIndices, skinWeights: g.skinWeights } : null
+  );
+}
+function withFlatNormals(g) {
+  if (!g || !g.positions) throw new TypeError("withFlatNormals: geometry with positions is required");
+  const P = g.positions, N = g.normals || [], U = g.uvs || [], I = g.indices || [];
+  const vCount = Math.floor(P.length / 3);
+  const skinned = hasSkin(g);
+  const positions = [], normals = [], uvs = [], indices = [];
+  const skinIndices = skinned ? [] : null, skinWeights = skinned ? [] : null;
+  for (let i = 0; i + 2 < I.length; i += 3) {
+    const a = I[i], b = I[i + 1], c = I[i + 2];
+    if (![a, b, c].every((v) => Number.isInteger(v) && v >= 0 && v < vCount)) continue;
+    if (a === b || b === c || a === c) continue;
+    const ax = num(P[a * 3]), ay = num(P[a * 3 + 1]), az = num(P[a * 3 + 2]);
+    const ux = num(P[b * 3]) - ax, uy = num(P[b * 3 + 1]) - ay, uz = num(P[b * 3 + 2]) - az;
+    const vx = num(P[c * 3]) - ax, vy = num(P[c * 3 + 1]) - ay, vz = num(P[c * 3 + 2]) - az;
+    let nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+    const nl = Math.hypot(nx, ny, nz);
+    if (nl < 1e-12) {
+      nx = num(N[a * 3]) + num(N[b * 3]) + num(N[c * 3]);
+      ny = num(N[a * 3 + 1]) + num(N[b * 3 + 1]) + num(N[c * 3 + 1]);
+      nz = num(N[a * 3 + 2]) + num(N[b * 3 + 2]) + num(N[c * 3 + 2]);
+      const fl = Math.hypot(nx, ny, nz);
+      if (fl < 1e-12) {
+        nx = 0;
+        ny = 1;
+        nz = 0;
+      } else {
+        nx /= fl;
+        ny /= fl;
+        nz /= fl;
+      }
+    } else {
+      nx /= nl;
+      ny /= nl;
+      nz /= nl;
+    }
+    for (const v of [a, b, c]) {
+      indices.push(positions.length / 3);
+      positions.push(num(P[v * 3]), num(P[v * 3 + 1]), num(P[v * 3 + 2]));
+      normals.push(nx, ny, nz);
+      uvs.push(num(U[v * 2]), num(U[v * 2 + 1]));
+      if (skinned) {
+        for (let k = 0; k < 4; k++) {
+          skinIndices.push(g.skinIndices[v * 4 + k]);
+          skinWeights.push(g.skinWeights[v * 4 + k]);
+        }
+      }
+    }
+  }
+  return geo(
+    positions,
+    normals,
+    uvs,
+    indices,
+    skinned ? { skinIndices, skinWeights } : null
   );
 }
 function skinGeometry(g, skinIndices, skinWeights) {
@@ -2656,7 +2816,17 @@ function transformGeo(g, m) {
     n2[o + 1] = nm[1] * nx + nm[5] * ny + nm[9] * nz;
     n2[o + 2] = nm[2] * nx + nm[6] * ny + nm[10] * nz;
   }
-  return geo(p, n2, g.uvs, g.indices, hasSkin(g) ? { skinIndices: g.skinIndices, skinWeights: g.skinWeights } : null);
+  let indices = g.indices;
+  const det = mat[0] * (mat[5] * mat[10] - mat[6] * mat[9]) - mat[4] * (mat[1] * mat[10] - mat[2] * mat[9]) + mat[8] * (mat[1] * mat[6] - mat[2] * mat[5]);
+  if (det < 0 && indices) {
+    indices = Array.from(indices);
+    for (let i = 0; i + 2 < indices.length; i += 3) {
+      const tmp = indices[i + 1];
+      indices[i + 1] = indices[i + 2];
+      indices[i + 2] = tmp;
+    }
+  }
+  return geo(p, n2, g.uvs, indices, hasSkin(g) ? { skinIndices: g.skinIndices, skinWeights: g.skinWeights } : null);
 }
 function edgesFromIndices(indices) {
   const set = /* @__PURE__ */ new Set();
@@ -2676,1707 +2846,6 @@ function edgesFromIndices(indices) {
     push(I[i + 2], I[i]);
   }
   return new Uint32Array(out);
-}
-
-// src/renderer.js
-var MAX_LIGHTS = 8;
-var MAX_PROBES = 8;
-var GEO_ID = 1;
-var VS_INST_FULL = `#version 300 es
-layout(location=0) in vec3 aPos;
-layout(location=1) in vec3 aNormal;
-layout(location=2) in vec2 aUV;
-layout(location=3) in vec4 iM0;
-layout(location=4) in vec4 iM1;
-layout(location=5) in vec4 iM2;
-layout(location=6) in vec4 iM3;
-layout(location=7) in vec3 iColor;
-uniform mat4 uView, uProj;
-out vec3 vWorld; out vec3 vNormal; out vec2 vUV; out vec3 vColor;
-void main(){
-  mat4 model = mat4(iM0, iM1, iM2, iM3);
-  // Inverse-transpose normal matrix via cofactors (direction only; the
-  // fragment stage normalizes). Matches the unbatched uNormalMat, unlike
-  // a raw mat3(model), which skews normals under non-uniform scale.
-  mat3 m = mat3(model);
-  mat3 cof = mat3(
-    m[1][1]*m[2][2]-m[1][2]*m[2][1], m[1][2]*m[2][0]-m[1][0]*m[2][2], m[1][0]*m[2][1]-m[1][1]*m[2][0],
-    m[2][1]*m[0][2]-m[2][2]*m[0][1], m[2][2]*m[0][0]-m[2][0]*m[0][2], m[2][0]*m[0][1]-m[2][1]*m[0][0],
-    m[0][1]*m[1][2]-m[0][2]*m[1][1], m[0][2]*m[1][0]-m[0][0]*m[1][2], m[0][0]*m[1][1]-m[0][1]*m[1][0]);
-  float det = m[0][0]*cof[0][0] + m[0][1]*cof[1][0] + m[0][2]*cof[2][0];
-  vec4 w = model * vec4(aPos, 1.0);
-  vWorld = w.xyz;
-  vNormal = (cof / (abs(det) < 1e-12 ? 1.0 : det)) * aNormal;
-  vUV = aUV;
-  vColor = iColor;
-  gl_Position = uProj * uView * w;
-}`;
-var FS_INST_FULL = (() => {
-  const decl = "in vec3 vWorld; in vec3 vNormal; in vec2 vUV;";
-  const albedo = "vec3 albedo = uMatColor;";
-  if (!FS_MESH.includes(decl) || !FS_MESH.includes(albedo)) return null;
-  return FS_MESH.replace(decl, "in vec3 vWorld; in vec3 vNormal; in vec2 vUV; in vec3 vColor;").replace(albedo, "vec3 albedo = vColor;");
-})();
-var VS_INST_DEPTH = `#version 300 es
-layout(location=0) in vec3 aPos;
-layout(location=3) in vec4 iM0;
-layout(location=4) in vec4 iM1;
-layout(location=5) in vec4 iM2;
-layout(location=6) in vec4 iM3;
-uniform mat4 uLightVP;
-void main(){
-  gl_Position = uLightVP * mat4(iM0, iM1, iM2, iM3) * vec4(aPos, 1.0);
-}`;
-function compileRaw(gl, vsSrc, fsSrc, name) {
-  const make = (type, src) => {
-    const sh = gl.createShader(type);
-    gl.shaderSource(sh, src);
-    gl.compileShader(sh);
-    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
-      const log = gl.getShaderInfoLog(sh) || "unknown error";
-      gl.deleteShader(sh);
-      throw new Error(`${name}: ${log.slice(0, 400)}`);
-    }
-    return sh;
-  };
-  const p = gl.createProgram();
-  const vs = make(gl.VERTEX_SHADER, vsSrc);
-  const fs = make(gl.FRAGMENT_SHADER, fsSrc);
-  gl.attachShader(p, vs);
-  gl.attachShader(p, fs);
-  gl.linkProgram(p);
-  gl.deleteShader(vs);
-  gl.deleteShader(fs);
-  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
-    const log = gl.getProgramInfoLog(p) || "link failed";
-    gl.deleteProgram(p);
-    throw new Error(`${name} link: ${log.slice(0, 400)}`);
-  }
-  return p;
-}
-var Renderer = class {
-  constructor(canvas, opts = {}) {
-    this.canvas = canvas;
-    this.opts = opts;
-    this._lost = false;
-    this.shaderFailures = [];
-    this.stats = { drawCalls: 0, tris: 0, instances: 0, particles: 0, lods: 0, culled: 0 };
-    this._onLost = (e) => {
-      e.preventDefault();
-      this._lost = true;
-      if (this.onContextLost) this.onContextLost();
-    };
-    this._onRestored = () => {
-      this._lost = false;
-      this._initGL();
-      if (this.onContextRestored) this.onContextRestored();
-    };
-    canvas.addEventListener("webglcontextlost", this._onLost, false);
-    canvas.addEventListener("webglcontextrestored", this._onRestored, false);
-    this._initGL();
-  }
-  _initGL() {
-    const gl = this.canvas.getContext("webgl2", {
-      antialias: false,
-      alpha: false,
-      depth: true,
-      stencil: false,
-      powerPreference: "high-performance",
-      preserveDrawingBuffer: true,
-      failIfMajorPerformanceCaveat: false
-    });
-    if (!gl) {
-      this._noGL = true;
-      this._lost = true;
-      console.warn("Four.js: WebGL2 is not available in this browser. Four.js needs WebGL2 \u2014 try Chrome, Edge, Firefox or Safari 15+.");
-      return;
-    }
-    this._noGL = false;
-    this.gl = gl;
-    this._extFloat = !!gl.getExtension("EXT_color_buffer_float");
-    this._extFloatLinear = !!gl.getExtension("OES_texture_float_linear");
-    this.u = /* @__PURE__ */ new Map();
-    this._uVal = /* @__PURE__ */ new Map();
-    this._procCache = /* @__PURE__ */ new Map();
-    this._skinOn = /* @__PURE__ */ new Map();
-    this._kernelUploaded = /* @__PURE__ */ new Set();
-    this.vaoCache = /* @__PURE__ */ new Map();
-    this.texCache = /* @__PURE__ */ new Map();
-    this.batchCache = /* @__PURE__ */ new Map();
-    this.pInstFull = null;
-    this._instFullTried = false;
-    this.pInstDepth = null;
-    this._instDepthTried = false;
-    this._canonCache = /* @__PURE__ */ new WeakMap();
-    this._canonRegistry = /* @__PURE__ */ new Map();
-    this._canonSeq = 0;
-    this._texIds = /* @__PURE__ */ new WeakMap();
-    this._texSeq = 0;
-    this.partCache = /* @__PURE__ */ new Map();
-    this._postVAO = null;
-    this._corners = null;
-    this._lineVAO = null;
-    this._lineBuf = null;
-    this._lineCap = 0;
-    this._tw = 0;
-    this._th = 0;
-    this._sw = 0;
-    this._sh = 0;
-    this._targetKey = null;
-    this._shadowSize = 0;
-    this._giFrame = 0;
-    this.pMesh = this._compile(VS_MESH, FS_MESH, "pbr");
-    this.pFallback = null;
-    if (!this.pMesh) {
-      console.warn("Four.js: PBR shader unavailable \u2014 using the safe fallback material shader.");
-      this.pFallback = this._compile(VS_MESH_BASIC, FS_FALLBACK, "pbr-fallback");
-      this.pMesh = this.pFallback;
-      this._meshIsFallback = true;
-    } else this._meshIsFallback = false;
-    this.pInst = this._compile(VS_INST, FS_INST, "instanced-pbr");
-    this.pDepth = this._compile(VS_DEPTH, FS_DEPTH, "depth");
-    this.pBright = this._compile(VS_POST, FS_BRIGHT, "bloom-bright");
-    this.pBlur = this._compile(VS_POST, FS_BLUR, "bloom-blur");
-    this.pComposite = this._compile(VS_POST, FS_COMPOSITE, "composite");
-    this.pFXAA = null;
-    this.pSSAO = null;
-    this.pSSAOBlur = null;
-    this.pSSR = null;
-    this.pSky = null;
-    this.pLines = null;
-    this.pPart = null;
-    if (!this.pComposite) {
-      console.warn("Four.js: composite shader failed \u2014 direct fallback output enabled.");
-      this._directOnly = true;
-    } else this._directOnly = false;
-    this._initShadow();
-    this._buildCorners();
-    this._buildPostVAO();
-    this._targets = null;
-  }
-  _compile(vs, fs, name) {
-    try {
-      return compileRaw(this.gl, vs, fs, name);
-    } catch (err) {
-      this.shaderFailures.push({ name, error: err.message });
-      console.warn(`Four.js shader guard: "${name}" failed to compile \u2014 ${err.message}`);
-      return null;
-    }
-  }
-  get lost() {
-    return this._lost;
-  }
-  get noGL() {
-    return !!this._noGL;
-  }
-  _loc(prog, name) {
-    let m = this.u.get(prog);
-    if (!m) {
-      m = {};
-      this.u.set(prog, m);
-    }
-    if (!(name in m)) m[name] = this.gl.getUniformLocation(prog, name);
-    return m[name];
-  }
-  // Value-cached scalar/vector uploads: uniform state persists per program,
-  // so uploading the same value again (same material on the next entity,
-  // unchanged post state) is pure overhead. Matrices are NOT cached — their
-  // backing arrays are mutated in place. Cache is keyed by program object,
-  // so context-restore recompiles naturally start cold.
-  _ucached(prog, n2, vals) {
-    let m = this._uVal?.get(prog);
-    if (!m) {
-      m = {};
-      (this._uVal ?? (this._uVal = /* @__PURE__ */ new Map())).set(prog, m);
-    }
-    const prev = m[n2];
-    if (prev && prev.length === vals.length && prev.every((x, i) => x === vals[i])) return true;
-    m[n2] = [...vals];
-    return false;
-  }
-  _u1(prog, n2, v) {
-    const l = this._loc(prog, n2);
-    if (l && !this._ucached(prog, n2, [v])) this.gl.uniform1f(l, v);
-  }
-  _u2(prog, n2, v) {
-    const l = this._loc(prog, n2);
-    if (l && !this._ucached(prog, n2, [v[0], v[1]])) this.gl.uniform2f(l, v[0], v[1]);
-  }
-  _u3(prog, n2, v) {
-    const l = this._loc(prog, n2);
-    if (l && !this._ucached(prog, n2, [v[0], v[1], v[2]])) this.gl.uniform3f(l, v[0], v[1], v[2]);
-  }
-  _u4(prog, n2, v) {
-    const l = this._loc(prog, n2);
-    if (l && !this._ucached(prog, n2, [v[0], v[1], v[2], v[3]])) this.gl.uniform4f(l, v[0], v[1], v[2], v[3]);
-  }
-  _um4(prog, n2, v) {
-    const l = this._loc(prog, n2);
-    if (l) this.gl.uniformMatrix4fv(l, false, v);
-  }
-  _um3(prog, n2, v) {
-    const l = this._loc(prog, n2);
-    if (l) this.gl.uniformMatrix3fv(l, false, v);
-  }
-  _ui(prog, n2, v) {
-    const l = this._loc(prog, n2);
-    if (l && !this._ucached(prog, "i:" + n2, [v])) this.gl.uniform1i(l, v);
-  }
-  /** Active uniforms named uProc* in a program (procedural-material fields).
-   *  Introspected once per program; empty for shaders without them, so this
-   *  is a no-op until a shader actually declares procedural uniforms. */
-  _procUniforms(prog) {
-    if (!prog) return [];
-    let list = this._procCache?.get(prog);
-    if (list) return list;
-    list = [];
-    try {
-      const gl = this.gl;
-      const count = gl.getProgramParameter(prog, gl.ACTIVE_UNIFORMS) || 0;
-      for (let i = 0; i < count; i++) {
-        const info = gl.getActiveUniform(prog, i);
-        if (!info || !info.name.startsWith("uProc")) continue;
-        const name = info.name.replace(/\[0\]$/, "");
-        list.push({ name, suffix: name.slice(5), type: info.type, loc: gl.getUniformLocation(prog, name) });
-      }
-    } catch {
-      list = [];
-    }
-    (this._procCache ?? (this._procCache = /* @__PURE__ */ new Map())).set(prog, list);
-    return list;
-  }
-  /** Generic procedural-material upload: for every uProc<Name> uniform in the
-   *  program, read material.procedural.<name> (camelCase/lowercase variants,
-   *  or a flat material.procedural<Name> field) and upload by GLSL type.
-   *  Missing values upload as zero so a previous material's procedural state
-   *  never leaks into the next draw. Defensive throughout: unknown shapes
-   *  are ignored rather than throwing mid-frame. */
-  _uploadProcedural(prog, mat) {
-    const list = this._procUniforms(prog);
-    if (!list.length) return;
-    const gl = this.gl;
-    const src = mat && typeof mat.procedural === "object" && mat.procedural || null;
-    const PROC_TYPES2 = { none: 0, noise: 1, voronoi: 2, ramp: 3, checker: 4, brick: 5 };
-    for (const u of list) {
-      if (!u.loc) continue;
-      const camel = u.suffix.charAt(0).toLowerCase() + u.suffix.slice(1);
-      let v;
-      if (u.name === "uProcType") {
-        v = src ? PROC_TYPES2[String(src.type || "").toLowerCase()] ?? (Number.isFinite(src.type) ? src.type : 0) : 0;
-      } else if (u.name === "uProcParams") {
-        v = src ? [src.scale, src.strength, src.detail, src.seed] : [0, 0, 0, 0];
-      } else {
-        v = src ? src[camel] ?? src[u.suffix] ?? src[camel.toLowerCase()] : void 0;
-        if (v === void 0 && mat) v = mat["procedural" + u.suffix] ?? mat["proc" + u.suffix];
-      }
-      const numAt = (i) => {
-        const x = Array.isArray(v) || ArrayBuffer.isView(v) ? v[i] : i === 0 ? v : void 0;
-        return Number.isFinite(x) ? x : x === true ? 1 : 0;
-      };
-      switch (u.type) {
-        case gl.FLOAT:
-          gl.uniform1f(u.loc, numAt(0));
-          break;
-        case gl.FLOAT_VEC2:
-          gl.uniform2f(u.loc, numAt(0), numAt(1));
-          break;
-        case gl.FLOAT_VEC3:
-          gl.uniform3f(u.loc, numAt(0), numAt(1), numAt(2));
-          break;
-        case gl.FLOAT_VEC4:
-          gl.uniform4f(u.loc, numAt(0), numAt(1), numAt(2), numAt(3));
-          break;
-        case gl.INT:
-        case gl.BOOL:
-          gl.uniform1i(u.loc, Math.round(numAt(0)));
-          break;
-        case gl.INT_VEC2:
-        case gl.BOOL_VEC2:
-          gl.uniform2i(u.loc, Math.round(numAt(0)), Math.round(numAt(1)));
-          break;
-        case gl.INT_VEC3:
-        case gl.BOOL_VEC3:
-          gl.uniform3i(u.loc, Math.round(numAt(0)), Math.round(numAt(1)), Math.round(numAt(2)));
-          break;
-        case gl.INT_VEC4:
-        case gl.BOOL_VEC4:
-          gl.uniform4i(u.loc, Math.round(numAt(0)), Math.round(numAt(1)), Math.round(numAt(2)), Math.round(numAt(3)));
-          break;
-        default:
-          break;
-      }
-    }
-  }
-  _initShadow() {
-    const gl = this.gl;
-    if (this.shadowTex) {
-      gl.deleteTexture(this.shadowTex);
-      gl.deleteFramebuffer(this.shadowFbo);
-    }
-    const size = this._shadowSize || 1024;
-    const tex = gl.createTexture();
-    gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT24, size, size, 0, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    const fbo = gl.createFramebuffer();
-    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, tex, 0);
-    gl.drawBuffers([gl.NONE]);
-    const st = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
-    if (st !== gl.FRAMEBUFFER_COMPLETE) console.warn("Four.js: shadow framebuffer incomplete (0x" + st.toString(16) + ")");
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    this.shadowTex = tex;
-    this.shadowFbo = fbo;
-    this.shadowVP = new Float32Array(16);
-    this._shadowSize = size;
-  }
-  _buildCorners() {
-    const gl = this.gl;
-    this._corners = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, this._corners);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, -1, 0, 1, 1, 0, -1, 1, 0]), gl.STATIC_DRAW);
-  }
-  _buildPostVAO() {
-    const gl = this.gl;
-    this._postVAO = gl.createVertexArray();
-    gl.bindVertexArray(this._postVAO);
-    gl.bindVertexArray(null);
-  }
-  _mkTex(w, h, internal, format, type, filter = "linear", wrap2 = "clamp") {
-    const gl = this.gl;
-    const tex = gl.createTexture();
-    gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, internal, w, h, 0, format, type, null);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter === "nearest" ? gl.NEAREST : gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter === "nearest" ? gl.NEAREST : gl.LINEAR);
-    const wv = wrap2 === "repeat" ? gl.REPEAT : gl.CLAMP_TO_EDGE;
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wv);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wv);
-    gl.bindTexture(gl.TEXTURE_2D, null);
-    return tex;
-  }
-  _mkDepthTex(w, h) {
-    const gl = this.gl;
-    const tex = gl.createTexture();
-    gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT24, w, h, 0, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.bindTexture(gl.TEXTURE_2D, null);
-    return tex;
-  }
-  _mkTarget(w, h, { hdr = false, depth = false, normal = false } = {}) {
-    const gl = this.gl;
-    const useHdr = hdr && this._extFloat;
-    const internal = useHdr ? gl.RGBA16F : gl.RGBA8;
-    const type = useHdr ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE;
-    const tex = this._mkTex(w, h, internal, gl.RGBA, type, "linear");
-    const fbo = gl.createFramebuffer();
-    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
-    const draw = [gl.COLOR_ATTACHMENT0];
-    let normalTex = null, depthTex = null;
-    if (normal) {
-      normalTex = this._mkTex(w, h, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, "linear");
-      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, normalTex, 0);
-      draw.push(gl.COLOR_ATTACHMENT1);
-    }
-    if (depth) {
-      depthTex = this._mkDepthTex(w, h);
-      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, depthTex, 0);
-    }
-    gl.drawBuffers(draw);
-    const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    if (status !== gl.FRAMEBUFFER_COMPLETE) {
-      console.warn("Four.js: framebuffer incomplete (0x" + status.toString(16) + ") \u2014 retrying without HDR.");
-      gl.deleteFramebuffer(fbo);
-      gl.deleteTexture(tex);
-      if (normalTex) gl.deleteTexture(normalTex);
-      if (depthTex) gl.deleteTexture(depthTex);
-      return null;
-    }
-    return { fbo, tex, normal: normalTex, depth: depthTex, w, h };
-  }
-  _freeTarget(t) {
-    if (!t) return;
-    const gl = this.gl;
-    gl.deleteFramebuffer(t.fbo);
-    gl.deleteTexture(t.tex);
-    if (t.normal) gl.deleteTexture(t.normal);
-    if (t.depth) gl.deleteTexture(t.depth);
-  }
-  // needs = { bloom, ssao, ssr, ldr }: targets for disabled passes are not
-  // allocated at all (setPost({bloom:false}) frees the bloom chain). Toggling
-  // a pass rebuilds the set once; steady state is a key comparison.
-  _ensureTargets(RW, RH, W, H, needs = {}) {
-    const key = `${RW}x${RH}/${W}x${H}/${needs.bloom ? 1 : 0}${needs.ssao ? 1 : 0}${needs.ssr ? 1 : 0}${needs.ldr ? 1 : 0}`;
-    if (this._targets && this._targetKey === key) return;
-    if (this._targets) {
-      for (const k of Object.keys(this._targets)) this._freeTarget(this._targets[k]);
-    }
-    const halfW = Math.max(2, RW >> 1), halfH = Math.max(2, RH >> 1);
-    const scene = this._mkTarget(RW, RH, { hdr: true, depth: true, normal: true });
-    if (!scene) {
-      this._extFloat = false;
-      return this._ensureTargets(RW, RH, W, H, needs);
-    }
-    this._targets = {
-      scene,
-      bloomA: needs.bloom ? this._mkTarget(halfW, halfH, { hdr: true }) : null,
-      bloomB: needs.bloom ? this._mkTarget(halfW, halfH, { hdr: true }) : null,
-      ssao: needs.ssao ? this._mkTarget(halfW, halfH, {}) : null,
-      ssaoB: needs.ssao ? this._mkTarget(halfW, halfH, {}) : null,
-      ssr: needs.ssr ? this._mkTarget(halfW, halfH, { hdr: true }) : null,
-      ldr: needs.ldr ? this._mkTarget(W, H, {}) : null
-    };
-    this._tw = RW;
-    this._th = RH;
-    this._sw = W;
-    this._sh = H;
-    this._targetKey = key;
-  }
-  /** Forward Principled-style extended material fields (clearcoat, sheen,
-   *  subsurface, transmission, anisotropy, specular/IOR, opacity) when the
-   *  program declares them. Defaults match materials.js / the shader's
-   *  unset-uniform legacy look, so base materials are unchanged. */
-  _uploadExtendedMaterial(prog, mat) {
-    if (!mat) return;
-    this._u1(prog, "uSpecular", Math.max(num(mat.specular, 0.5, 0, 1), 1e-3));
-    this._u1(prog, "uIOR", num(mat.ior, 1.5, 1, 2.5));
-    this._u1(prog, "uTransmission", num(mat.transmission, 0, 0, 1));
-    this._u1(prog, "uClearcoat", num(mat.clearcoat, 0, 0, 1));
-    this._u1(prog, "uClearcoatRoughness", num(mat.clearcoatRoughness, 0.03, 0, 1));
-    this._u1(prog, "uSheen", num(mat.sheen, 0, 0, 1));
-    this._u1(prog, "uSheenRoughness", num(mat.sheenRoughness, 0.5, 0, 1));
-    this._u3(prog, "uSheenColor", mat.sheenColor || [1, 1, 1]);
-    this._u1(prog, "uSubsurface", num(mat.subsurface, 0, 0, 1));
-    this._u3(prog, "uSubsurfaceColor", mat.subsurfaceColor || [1, 0.35, 0.2]);
-    this._u1(prog, "uAnisotropy", num(mat.anisotropy, 0, 0, 1));
-    this._u1(prog, "uOpacity", Math.max(num(mat.opacity, 1, 0, 1), 1e-3));
-  }
-  // ---------- geometry ----------
-  _geoId(g) {
-    if (!g._id) g._id = GEO_ID++;
-    return g._id;
-  }
-  _geo(g) {
-    if (!g) return null;
-    let e = this.vaoCache.get(g);
-    if (e) return e;
-    this._geoId(g);
-    const gl = this.gl;
-    const vao = gl.createVertexArray();
-    gl.bindVertexArray(vao);
-    const mk = (data, loc, size) => {
-      const b = gl.createBuffer();
-      gl.bindBuffer(gl.ARRAY_BUFFER, b);
-      gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
-      gl.enableVertexAttribArray(loc);
-      gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0);
-      return b;
-    };
-    const b0 = mk(g.positions, 0, 3);
-    const b1 = mk(g.normals, 1, 3);
-    const b2 = mk(g.uvs, 2, 2);
-    const ib = gl.createBuffer();
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib);
-    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, g.indices, gl.STATIC_DRAW);
-    const bufs = [b0, b1, b2, ib];
-    const skinned = hasSkin(g);
-    if (skinned) {
-      const need = g.positions.length / 3 * 4;
-      const idxF = new Float32Array(need);
-      for (let i = 0; i < need; i++) {
-        const b = Math.round(g.skinIndices[i]) || 0;
-        idxF[i] = Math.min(MAX_SKIN_BONES - 1, Math.max(0, b));
-      }
-      const wgt = g.skinWeights instanceof Float32Array && g.skinWeights.length === need ? g.skinWeights : Float32Array.from({ length: need }, (_, i) => g.skinWeights[i] || 0);
-      bufs.push(mk(idxF, 3, 4), mk(wgt, 4, 4));
-    }
-    gl.bindVertexArray(null);
-    e = { vao, bufs, count: g.indices.length, skinned };
-    this.vaoCache.set(g, e);
-    return e;
-  }
-  releaseGeo(g) {
-    const gl = this.gl;
-    const batch = this.batchCache.get(g);
-    if (batch) {
-      gl.deleteVertexArray(batch.vao);
-      if (batch.depthVao) gl.deleteVertexArray(batch.depthVao);
-      gl.deleteBuffer(batch.buf);
-      gl.deleteBuffer(batch.cbuf);
-      this.batchCache.delete(g);
-    }
-    const e = this.vaoCache.get(g);
-    if (!e) return;
-    gl.deleteVertexArray(e.vao);
-    for (const b of e.bufs) gl.deleteBuffer(b);
-    this.vaoCache.delete(g);
-  }
-  /** Lazily compile the full-PBR instanced program (once). Null when the
-   *  mesh shader is the fallback or compilation fails — callers then use
-   *  the legacy instanced program with its material restrictions. */
-  _instFullProgram() {
-    if (!this._instFullTried) {
-      this._instFullTried = true;
-      if (!this._meshIsFallback && FS_INST_FULL) {
-        this.pInstFull = this._compile(VS_INST_FULL, FS_INST_FULL, "instanced-pbr-full");
-      }
-    }
-    return this.pInstFull;
-  }
-  _instDepthProgram() {
-    if (!this._instDepthTried) {
-      this._instDepthTried = true;
-      this.pInstDepth = this._compile(VS_INST_DEPTH, FS_DEPTH, "instanced-depth");
-    }
-    return this.pInstDepth;
-  }
-  /**
-   * Canonical form of a geometry for batching: geometries that are the
-   * same shape up to a per-axis scale + translation (icosphere(r) at many
-   * radii, cube(w,h,d) at many sizes, cylinder(r,h), repeated generator
-   * calls) share one representative geometry; `local` maps the
-   * representative into this geometry's local space, so the instance
-   * matrix is world * local and positions/normals land exactly where the
-   * unbatched draw put them. Candidates are verified element-by-element
-   * against the representative (normalized positions, normals, uvs,
-   * indices), so a hash collision can never merge different shapes.
-   * Skinned / oversized / malformed geometries keep their own identity.
-   * Result is cached per geometry object; geometry data is treated as
-   * immutable once drawn (same assumption as the VAO cache).
-   */
-  _canonical(g) {
-    let hit = this._canonCache.get(g);
-    if (hit) return hit;
-    const own = { geo: g, local: null, key: "g" + this._geoId(g) };
-    hit = own;
-    const pos = g.positions, nor = g.normals, uv = g.uvs, idx = g.indices;
-    const vCount = pos ? Math.floor(pos.length / 3) : 0;
-    if (!hasSkin(g) && vCount > 0 && vCount <= 8192 && idx?.length >= 3 && nor?.length >= vCount * 3 && uv?.length >= vCount * 2 && g.aabb) {
-      const lo = g.aabb[0], hi = g.aabb[1];
-      const center = [0, 1, 2].map((k) => (lo[k] + hi[k]) / 2);
-      const size = [0, 1, 2].map((k) => hi[k] - lo[k]);
-      if ([...center, ...size].every(Number.isFinite) && size.every((s) => s >= 0)) {
-        const norm2 = new Float32Array(vCount * 3);
-        for (let i = 0; i < vCount; i++) {
-          for (let k = 0; k < 3; k++) {
-            const s = size[k] > 1e-9 ? size[k] : 1;
-            norm2[i * 3 + k] = (pos[i * 3 + k] - center[k]) / s;
-          }
-        }
-        let h1 = 2166136261 >>> 0, h2 = 5381 >>> 0;
-        for (let i = 0; i < idx.length; i++) {
-          const q = idx[i] | 0;
-          h1 = Math.imul(h1 ^ q & 65535, 16777619) >>> 0;
-          h1 = Math.imul(h1 ^ q >> 16 & 65535, 16777619) >>> 0;
-          h2 = (Math.imul(h2, 33) ^ q) >>> 0;
-        }
-        const hash = `${vCount}/${idx.length}/${h1.toString(36)}.${h2.toString(36)}`;
-        let reps = this._canonRegistry.get(hash);
-        if (!reps) {
-          reps = [];
-          this._canonRegistry.set(hash, reps);
-        }
-        let rep = null;
-        for (const r of reps) {
-          if (r.geo.indices.length !== idx.length) continue;
-          let ok = [0, 1, 2].every((k) => size[k] > 1e-9 && r.size[k] > 1e-9 || Math.abs(size[k] - r.size[k]) <= 1e-9);
-          for (let i = 0; ok && i < norm2.length; i++) {
-            if (Math.abs(norm2[i] - r.norm[i]) > 2 / 1024) ok = false;
-          }
-          const ratio = [0, 1, 2].map((k) => size[k] > 1e-9 && r.size[k] > 1e-9 ? size[k] / r.size[k] : 1);
-          for (let i = 0; ok && i < vCount; i++) {
-            const rn = r.geo.normals;
-            let tx = rn[i * 3] / ratio[0], ty = rn[i * 3 + 1] / ratio[1], tz = rn[i * 3 + 2] / ratio[2];
-            const tl = Math.hypot(tx, ty, tz) || 1;
-            tx /= tl;
-            ty /= tl;
-            tz /= tl;
-            const nx = nor[i * 3], ny = nor[i * 3 + 1], nz = nor[i * 3 + 2];
-            const nl = Math.hypot(nx, ny, nz) || 1;
-            if (Math.abs(tx - nx / nl) > 1 / 64 || Math.abs(ty - ny / nl) > 1 / 64 || Math.abs(tz - nz / nl) > 1 / 64) ok = false;
-          }
-          for (let i = 0; ok && i < vCount * 2; i++) {
-            if (Math.abs(uv[i] - r.geo.uvs[i]) > 2 / 1024) ok = false;
-          }
-          for (let i = 0; ok && i < idx.length; i++) if (idx[i] !== r.geo.indices[i]) ok = false;
-          if (ok) {
-            rep = r;
-            break;
-          }
-        }
-        if (!rep && reps.length >= 24) {
-          this._canonCache.set(g, own);
-          return own;
-        }
-        if (!rep) {
-          rep = { geo: g, norm: norm2, center, size, key: "c" + ++this._canonSeq };
-          reps.push(rep);
-        }
-        if (rep.geo === g) {
-          hit = { geo: g, local: null, key: rep.key };
-        } else {
-          const local = new Float32Array(16);
-          for (let k = 0; k < 3; k++) {
-            const ratio = size[k] > 1e-9 && rep.size[k] > 1e-9 ? size[k] / rep.size[k] : 1;
-            local[k * 5] = ratio;
-            local[12 + k] = center[k] - ratio * rep.center[k];
-          }
-          local[15] = 1;
-          hit = { geo: rep.geo, local, key: rep.key };
-        }
-      }
-    }
-    this._canonCache.set(g, hit);
-    return hit;
-  }
-  _texId(tex) {
-    if (!tex) return 0;
-    if (typeof tex !== "object" && typeof tex !== "function") return "s:" + String(tex);
-    let id = this._texIds.get(tex);
-    if (!id) {
-      id = ++this._texSeq;
-      this._texIds.set(tex, id);
-    }
-    return id;
-  }
-  /**
-   * Batch key for a material, or null when it must not batch. Base colour
-   * is excluded (per-instance attribute); everything else the shader
-   * reads is included. With the full instanced program that covers the
-   * extended Principled fields, procedural spec and texture identity;
-   * the legacy program keeps its old exclusions.
-   */
-  _materialBatchKey(mat, full) {
-    let proc = "";
-    if (mat.procedural) {
-      try {
-        proc = JSON.stringify(mat.procedural);
-      } catch {
-        return null;
-      }
-    }
-    const arr = (v, d) => v ? `${v[0]},${v[1]},${v[2]}` : d;
-    let key = `${num(mat.metallic, 0, 0, 1)}|${num(mat.roughness, 0.55, 0.02, 1)}|${arr(mat.emissive, "0,0,0")}|${num(mat.emissiveIntensity, 1, 0, 64)}|${mat.flat ? 1 : 0}|${proc}`;
-    if (!full) {
-      const extended = (mat.clearcoat ?? 0) > 1e-3 || (mat.sheen ?? 0) > 1e-3 || (mat.subsurface ?? 0) > 1e-3 || (mat.transmission ?? 0) > 1e-3 || (mat.anisotropy ?? 0) > 1e-3 || Math.abs((mat.specular ?? 0.5) - 0.5) > 1e-3 || Math.abs((mat.ior ?? 1.5) - 1.5) > 1e-3 || (mat.opacity ?? 1) < 0.999;
-      if (extended || mat.tex || mat.normalMap) return null;
-      if (proc && !this._procUniforms(this.pInst).length) return null;
-      return key;
-    }
-    key += `|${num(mat.specular, 0.5, 0, 1)}|${num(mat.ior, 1.5, 1, 2.5)}|${num(mat.transmission, 0, 0, 1)}|${num(mat.clearcoat, 0, 0, 1)}|${num(mat.clearcoatRoughness, 0.03, 0, 1)}|${num(mat.sheen, 0, 0, 1)}|${num(mat.sheenRoughness, 0.5, 0, 1)}|${arr(mat.sheenColor, "1,1,1")}|${num(mat.subsurface, 0, 0, 1)}|${arr(mat.subsurfaceColor, "1,0.35,0.2")}|${num(mat.anisotropy, 0, 0, 1)}|${num(mat.opacity, 1, 0, 1)}|t${this._texId(mat.tex)}|n${this._texId(mat.normalMap)}|${num(mat.normalScale, 1, 0, 8)}`;
-    return key;
-  }
-  /** Geometry to draw for an entity: LOD pick shared by the per-entity
-   *  and batched paths so batching never changes triangle counts. */
-  _lodGeo(e, g, camPos, state) {
-    if (state.lod === false || !g.lods?.length) return g;
-    const wantSkin = hasSkin(g) && !!this._rigOf(e);
-    if (wantSkin && !g.lods.some(hasSkin)) return g;
-    const radius = Math.max(g.aabb[1][0] - g.aabb[0][0], g.aabb[1][1] - g.aabb[0][1], g.aabb[1][2] - g.aabb[0][2]) * 0.5 * Math.max(e.scale[0], e.scale[1], e.scale[2]);
-    const lod = pickLod(g, radius, Math.hypot(camPos[0] - e.world[12], camPos[1] - e.world[13], camPos[2] - e.world[14]));
-    if (lod && !(wantSkin && !hasSkin(lod))) {
-      this.stats.lods++;
-      return lod;
-    }
-    return g;
-  }
-  /** Instanced VAO for a (representative) geometry, cached. The depth
-   *  VAO shares the instance-matrix buffer but binds no colour/normal/uv
-   *  attributes, so the shadow pass fetches only positions + matrices. */
-  _batchVAO(geo2) {
-    let cached = this.batchCache.get(geo2);
-    if (cached) return cached;
-    const gl = this.gl;
-    const base = this._geo(geo2);
-    if (!base) return null;
-    const vao = gl.createVertexArray();
-    gl.bindVertexArray(vao);
-    const sizes = [3, 3, 2];
-    for (let i = 0; i < 3; i++) {
-      gl.bindBuffer(gl.ARRAY_BUFFER, base.bufs[i]);
-      gl.enableVertexAttribArray(i);
-      gl.vertexAttribPointer(i, sizes[i], gl.FLOAT, false, 0, 0);
-    }
-    const buf = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(16), gl.DYNAMIC_DRAW);
-    for (let i = 0; i < 4; i++) {
-      gl.enableVertexAttribArray(3 + i);
-      gl.vertexAttribPointer(3 + i, 4, gl.FLOAT, false, 64, i * 16);
-      gl.vertexAttribDivisor(3 + i, 1);
-    }
-    const cbuf = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, cbuf);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(3), gl.DYNAMIC_DRAW);
-    gl.enableVertexAttribArray(7);
-    gl.vertexAttribPointer(7, 3, gl.FLOAT, false, 12, 0);
-    gl.vertexAttribDivisor(7, 1);
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, base.bufs[3]);
-    gl.bindVertexArray(null);
-    const depthVao = gl.createVertexArray();
-    gl.bindVertexArray(depthVao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, base.bufs[0]);
-    gl.enableVertexAttribArray(0);
-    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
-    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-    for (let i = 0; i < 4; i++) {
-      gl.enableVertexAttribArray(3 + i);
-      gl.vertexAttribPointer(3 + i, 4, gl.FLOAT, false, 64, i * 16);
-      gl.vertexAttribDivisor(3 + i, 1);
-    }
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, base.bufs[3]);
-    gl.bindVertexArray(null);
-    cached = { vao, depthVao, buf, cbuf, bufCap: 16, cbufCap: 3 };
-    this.batchCache.set(geo2, cached);
-    return cached;
-  }
-  /** Fill grow-only scratch with instance matrices (+ colours when a
-   *  material is given) for batch items [{e, local}]. */
-  _fillInstances(items, mat) {
-    const needM = items.length * 16, needC = mat ? items.length * 3 : 0;
-    if (!this._batchScratch || this._batchScratch.m.length < needM || this._batchScratch.c.length < needC) {
-      this._batchScratch = {
-        m: new Float32Array(Math.max(needM, this._batchScratch?.m.length || 1024)),
-        c: new Float32Array(Math.max(needC, this._batchScratch?.c.length || 192))
-      };
-    }
-    const matrices = this._batchScratch.m.subarray(0, needM);
-    const colors = mat ? this._batchScratch.c.subarray(0, needC) : null;
-    const tmp = this._batchTmp ?? (this._batchTmp = new Float32Array(16));
-    for (let i = 0; i < items.length; i++) {
-      const { e, local } = items[i];
-      const base = items[i].color || mat?.color || [0.8, 0.8, 0.8];
-      if (local) {
-        m4.mul(tmp, e.world, local);
-        matrices.set(tmp, i * 16);
-      } else matrices.set(e.world, i * 16);
-      if (colors) {
-        const tint = e.userData?.tint;
-        if (Array.isArray(tint)) {
-          colors[i * 3] = base[0] * (tint[0] ?? 1);
-          colors[i * 3 + 1] = base[1] * (tint[1] ?? 1);
-          colors[i * 3 + 2] = base[2] * (tint[2] ?? 1);
-        } else {
-          const t = Number.isFinite(tint) ? tint : 1;
-          colors[i * 3] = base[0] * t;
-          colors[i * 3 + 1] = base[1] * t;
-          colors[i * 3 + 2] = base[2] * t;
-        }
-      }
-    }
-    return { matrices, colors };
-  }
-  /** Upload instance buffers, growing capacity only when needed
-   *  (bufferSubData in steady state instead of reallocating per batch). */
-  _uploadInstances(cached, matrices, colors) {
-    const gl = this.gl;
-    gl.bindBuffer(gl.ARRAY_BUFFER, cached.buf);
-    if (matrices.length > cached.bufCap) {
-      cached.bufCap = Math.max(matrices.length, cached.bufCap * 2);
-      gl.bufferData(gl.ARRAY_BUFFER, cached.bufCap * 4, gl.DYNAMIC_DRAW);
-    }
-    gl.bufferSubData(gl.ARRAY_BUFFER, 0, matrices);
-    if (colors) {
-      gl.bindBuffer(gl.ARRAY_BUFFER, cached.cbuf);
-      if (colors.length > cached.cbufCap) {
-        cached.cbufCap = Math.max(colors.length, cached.cbufCap * 2);
-        gl.bufferData(gl.ARRAY_BUFFER, cached.cbufCap * 4, gl.DYNAMIC_DRAW);
-      }
-      gl.bufferSubData(gl.ARRAY_BUFFER, 0, colors);
-    }
-  }
-  _indexType(g) {
-    return g.indices instanceof Uint16Array ? this.gl.UNSIGNED_SHORT : this.gl.UNSIGNED_INT;
-  }
-  // ---------- skinning / rigs ----------
-  _rigOf(e) {
-    const rig = e.rig || e.mesh?.rig || null;
-    return rig && rig.skinMatrices && rig.skinMatrices.length >= 16 ? rig : null;
-  }
-  /** Set uSkinEnabled/uBones for one draw. Bones beyond the rig's count (and
-   *  beyond the 64-bone cap) upload as identity, so a stray index can never
-   *  collapse a vertex to the origin. */
-  _setSkin(prog, e, g) {
-    const rig = hasSkin(g) ? this._rigOf(e) : null;
-    if (!rig) {
-      if (this._skinOn?.get(prog)) {
-        this._u1(prog, "uSkinEnabled", 0);
-        this._skinOn.set(prog, false);
-      } else if (!this._skinOn?.has(prog)) {
-        this._u1(prog, "uSkinEnabled", 0);
-        (this._skinOn ?? (this._skinOn = /* @__PURE__ */ new Map())).set(prog, false);
-      }
-      return false;
-    }
-    if (!this._boneBuf) {
-      this._boneBuf = new Float32Array(MAX_SKIN_BONES * 16);
-      this._boneIdentity = new Float32Array(MAX_SKIN_BONES * 16);
-      for (let i = 0; i < MAX_SKIN_BONES; i++) {
-        const o = i * 16;
-        this._boneIdentity[o] = this._boneIdentity[o + 5] = this._boneIdentity[o + 10] = this._boneIdentity[o + 15] = 1;
-      }
-    }
-    const src = rig.skinMatrices;
-    const n2 = Math.min(src.length - src.length % 16, MAX_SKIN_BONES * 16);
-    this._boneBuf.set(this._boneIdentity);
-    this._boneBuf.set(src.subarray ? src.subarray(0, n2) : src.slice(0, n2));
-    const loc = this._loc(prog, "uBones[0]");
-    if (loc) this.gl.uniformMatrix4fv(loc, false, this._boneBuf);
-    this._u1(prog, "uSkinEnabled", 1);
-    (this._skinOn ?? (this._skinOn = /* @__PURE__ */ new Map())).set(prog, true);
-    return true;
-  }
-  /** AABB for frustum culling, or null to skip culling. Animated rigs use
-   *  rig.bounds (posed bounds, transformed by the entity world matrix); a
-   *  skinned entity without bounds is never culled — its static bind-pose
-   *  AABB would falsely cull limbs swung outside it. */
-  _cullAABB(scene, e) {
-    const rig = e.rig || e.mesh?.rig || null;
-    const b = rig?.bounds;
-    if (b && b.min && b.max && [b.min[0], b.min[1], b.min[2], b.max[0], b.max[1], b.max[2]].every(Number.isFinite)) {
-      const out = [[Infinity, Infinity, Infinity], [-Infinity, -Infinity, -Infinity]];
-      for (let i = 0; i < 8; i++) {
-        const pt = m4.transformPoint(e.world, [
-          i & 1 ? b.max[0] : b.min[0],
-          i & 2 ? b.max[1] : b.min[1],
-          i & 4 ? b.max[2] : b.min[2]
-        ]);
-        for (let k = 0; k < 3; k++) {
-          if (pt[k] < out[0][k]) out[0][k] = pt[k];
-          if (pt[k] > out[1][k]) out[1][k] = pt[k];
-        }
-      }
-      return out;
-    }
-    if (rig && hasSkin(e.mesh?.geo)) return null;
-    return scene.worldAABB(e);
-  }
-  _texture(tex) {
-    if (!tex) return null;
-    const gl = this.gl;
-    let e = this.texCache.get(tex);
-    if (e && e.version === tex.version && e.tex) return e.tex;
-    if (!tex.ready || !tex.image) return null;
-    if (e) {
-      gl.deleteTexture(e.tex);
-    }
-    const t = gl.createTexture();
-    gl.bindTexture(gl.TEXTURE_2D, t);
-    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, tex.image);
-    gl.generateMipmap(gl.TEXTURE_2D);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    const wrap2 = tex.wrap === "repeat" ? gl.REPEAT : gl.CLAMP_TO_EDGE;
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrap2);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrap2);
-    this.texCache.set(tex, { tex: t, version: tex.version });
-    return t;
-  }
-  releaseTexture(tex) {
-    const e = this.texCache.get(tex);
-    if (!e) return;
-    this.gl.deleteTexture(e.tex);
-    this.texCache.delete(tex);
-  }
-  // ---------- lighting ----------
-  _collectLights(scene) {
-    const points = [];
-    let sun = null;
-    const ambient = [0, 0, 0];
-    for (const e of scene.entities.values()) {
-      if (!e.visible || !e.light) continue;
-      if (e.light.type === "sun") {
-        if (!sun) sun = e;
-      } else if (e.light.type === "point" || e.light.type === "spot") points.push(e);
-      else if (e.light.type === "ambient" || e.light.type === "hemisphere") {
-        ambient[0] += e.light.color[0] * e.light.intensity * 0.3;
-        ambient[1] += e.light.color[1] * e.light.intensity * 0.3;
-        ambient[2] += e.light.color[2] * e.light.intensity * 0.3;
-      }
-    }
-    points.sort((a, b) => b.light.intensity * (b.light.range || 1) - a.light.intensity * (a.light.range || 1));
-    return { sun, points: points.slice(0, MAX_LIGHTS), ambient };
-  }
-  _sun(scene, lights) {
-    if (lights.sun) {
-      const l = lights.sun.light;
-      const dir = m4.transformDir(lights.sun.world, l.direction);
-      return { dir: vnorm(dir), color: l.color, intensity: l.intensity, castShadow: l.castShadow };
-    }
-    return { dir: vnorm(scene.sky.sunDir || [-0.45, 0.85, 0.3]), color: scene.sky.sun || [1, 0.96, 0.88], intensity: scene.sky.sunIntensity ?? 2.2, castShadow: true };
-  }
-  _setLightUniforms(prog, scene, sun, points, state, ambient = [0, 0, 0]) {
-    const gl = this.gl;
-    this._u3(prog, "uSunDir", sun.dir);
-    this._u3(prog, "uSunColor", sun.color);
-    this._u1(prog, "uSunIntensity", sun.intensity);
-    const n2 = Math.min(points.length, MAX_LIGHTS);
-    const sc = this._lightScratch ?? (this._lightScratch = {
-      pos: new Float32Array(MAX_LIGHTS * 3),
-      col: new Float32Array(MAX_LIGHTS * 3),
-      par: new Float32Array(MAX_LIGHTS * 2),
-      pp: new Float32Array(MAX_PROBES * 3),
-      pc: new Float32Array(MAX_PROBES * 3),
-      pr: new Float32Array(MAX_PROBES)
-    });
-    const { pos, col, par } = sc;
-    pos.fill(0);
-    col.fill(0);
-    par.fill(0);
-    for (let i = 0; i < n2; i++) {
-      const e = points[i];
-      const p = m4.transformPoint(e.world, [0, 0, 0]);
-      pos[i * 3] = p[0];
-      pos[i * 3 + 1] = p[1];
-      pos[i * 3 + 2] = p[2];
-      const l = e.light;
-      col[i * 3] = l.color[0];
-      col[i * 3 + 1] = l.color[1];
-      col[i * 3 + 2] = l.color[2];
-      par[i * 2] = l.intensity;
-      par[i * 2 + 1] = l.range;
-    }
-    if (n2 > 0) {
-      let loc = this._loc(prog, "uPointPos[0]");
-      if (loc) gl.uniform3fv(loc, pos);
-      loc = this._loc(prog, "uPointColor[0]");
-      if (loc) gl.uniform3fv(loc, col);
-      loc = this._loc(prog, "uPointParam[0]");
-      if (loc) gl.uniform2fv(loc, par);
-    }
-    this._ui(prog, "uNumPoints", n2);
-    const probes = state.gi === false ? [] : scene._gi?.probes || [];
-    const pn = Math.min(probes.length, MAX_PROBES);
-    if (pn > 0) {
-      const { pp, pc, pr } = sc;
-      pp.fill(0);
-      pc.fill(0);
-      pr.fill(0);
-      for (let i = 0; i < pn; i++) {
-        pp[i * 3] = probes[i].pos[0];
-        pp[i * 3 + 1] = probes[i].pos[1];
-        pp[i * 3 + 2] = probes[i].pos[2];
-        pc[i * 3] = probes[i].color[0];
-        pc[i * 3 + 1] = probes[i].color[1];
-        pc[i * 3 + 2] = probes[i].color[2];
-        pr[i] = probes[i].radius;
-      }
-      let loc = this._loc(prog, "uProbePos[0]");
-      if (loc) gl.uniform3fv(loc, pp);
-      loc = this._loc(prog, "uProbeColor[0]");
-      if (loc) gl.uniform3fv(loc, pc);
-      loc = this._loc(prog, "uProbeRadius[0]");
-      if (loc) gl.uniform1fv(loc, pr);
-    }
-    this._ui(prog, "uNumProbes", pn);
-    this._u1(prog, "uGIStrength", state.giStrength ?? 0.85);
-    const amb = ambient;
-    this._u3(prog, "uSkyCol", [scene.sky.top[0] + amb[0], scene.sky.top[1] + amb[1], scene.sky.top[2] + amb[2]]);
-    this._u3(prog, "uGroundCol", [scene.sky.bottom[0] + amb[0] * 0.6, scene.sky.bottom[1] + amb[1] * 0.6, scene.sky.bottom[2] + amb[2] * 0.6]);
-  }
-  // ---------- shadow ----------
-  _renderShadow(scene, state, sun) {
-    const gl = this.gl;
-    if (!this.pDepth) return;
-    const size = state.shadowSize || 1024;
-    if (size !== this._shadowSize) {
-      this._shadowSize = size;
-      this._initShadow();
-    }
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.shadowFbo);
-    gl.viewport(0, 0, size, size);
-    gl.clear(gl.DEPTH_BUFFER_BIT);
-    gl.enable(gl.DEPTH_TEST);
-    gl.depthFunc(gl.LEQUAL);
-    gl.enable(gl.CULL_FACE);
-    gl.cullFace(gl.FRONT);
-    gl.useProgram(this.pDepth);
-    const center = this._shadowCenter || [0, 0, 0];
-    const ext = state.shadowExtent || 40;
-    const eye = [center[0] + sun.dir[0] * 70, center[1] + sun.dir[1] * 70, center[2] + sun.dir[2] * 70];
-    const view = M4(), proj = M4();
-    m4.lookAt(view, eye, center, [0, 1, 0]);
-    m4.ortho(proj, -ext, ext, -ext, ext, 1, 160);
-    m4.mul(this.shadowVP, proj, view);
-    this._um4(this.pDepth, "uLightVP", this.shadowVP);
-    const planes = frustumPlanes(this.shadowVP);
-    const instDepth = state.batching !== false ? this._instDepthProgram() : null;
-    const singles = [], groups = /* @__PURE__ */ new Map();
-    for (const e of scene.entities.values()) {
-      if (!e.visible || !e.mesh?.geo) continue;
-      if (e.mesh.material?.castShadow === false) continue;
-      const aabb = this._cullAABB(scene, e);
-      if (aabb && !aabbInFrustum(planes, aabb[0], aabb[1])) continue;
-      const skinnedRig = hasSkin(e.mesh.geo) && !!this._rigOf(e);
-      if (!instDepth || skinnedRig) {
-        singles.push(e);
-        continue;
-      }
-      const canon = this._canonical(e.mesh.geo);
-      let group = groups.get(canon.key);
-      if (!group) {
-        group = { geo: canon.geo, items: [] };
-        groups.set(canon.key, group);
-      }
-      group.items.push({ e, local: canon.local });
-    }
-    for (const [key, group] of groups) {
-      if (group.items.length < 2) {
-        singles.push(group.items[0].e);
-        groups.delete(key);
-      }
-    }
-    for (const e of singles) {
-      this._um4(this.pDepth, "uModel", e.world);
-      this._setSkin(this.pDepth, e, e.mesh.geo);
-      const entry = this._geo(e.mesh.geo);
-      if (!entry) continue;
-      gl.bindVertexArray(entry.vao);
-      gl.drawElements(gl.TRIANGLES, entry.count, this._indexType(e.mesh.geo), 0);
-      this.stats.drawCalls++;
-    }
-    if (groups.size) {
-      gl.useProgram(instDepth);
-      this._um4(instDepth, "uLightVP", this.shadowVP);
-      for (const group of groups.values()) {
-        const entry = this._geo(group.geo);
-        const cached = entry && this._batchVAO(group.geo);
-        if (!cached) continue;
-        const { matrices } = this._fillInstances(group.items, null);
-        gl.bindVertexArray(cached.depthVao);
-        this._uploadInstances(cached, matrices, null);
-        gl.drawElementsInstanced(gl.TRIANGLES, entry.count, this._indexType(group.geo), 0, group.items.length);
-        this.stats.drawCalls++;
-        this.stats.instances += group.items.length;
-      }
-    }
-    gl.bindVertexArray(null);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    gl.cullFace(gl.BACK);
-  }
-  // ---------- main ----------
-  render(scene, cam, state = {}) {
-    const gl = this.gl;
-    if (!gl || this._lost || this._noGL) return;
-    for (let i = 0; i < 6; i++) {
-      gl.activeTexture(gl.TEXTURE0 + i);
-      gl.bindTexture(gl.TEXTURE_2D, null);
-    }
-    gl.activeTexture(gl.TEXTURE0);
-    const canvas = this.canvas;
-    const W = canvas.width, H = canvas.height;
-    if (W < 2 || H < 2) return;
-    this.stats.drawCalls = 0;
-    this.stats.tris = 0;
-    this.stats.instances = 0;
-    this.stats.lods = 0;
-    this.stats.culled = 0;
-    scene.evaluate();
-    const scale = clamp(num(state.resolutionScale, 1, 0.3, 1), 0.3, 1);
-    const RW = Math.max(2, Math.floor(W * scale));
-    const RH = Math.max(2, Math.floor(H * scale));
-    this._ensureTargets(RW, RH, W, H, {
-      bloom: !!state.bloom,
-      ssao: !!state.ssao,
-      ssr: !!state.ssr,
-      ldr: !!state.fxaa
-    });
-    if (!this._targets) return;
-    for (let i = 0; i < 8; i++) {
-      gl.activeTexture(gl.TEXTURE0 + i);
-      gl.bindTexture(gl.TEXTURE_2D, null);
-    }
-    gl.activeTexture(gl.TEXTURE0);
-    const t = this._targets;
-    const lights = this._collectLights(scene);
-    const sun = this._sun(scene, lights);
-    if (state.gi !== false && (this._giFrame++ % (state.giEvery || 4) === 0 || !scene._gi.probes.length)) scene.buildGI();
-    if (state.shadows) this._renderShadow(scene, state, sun);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, t.scene.fbo);
-    const needNormal = !!(state.ssao || state.ssr);
-    gl.drawBuffers(needNormal ? [gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1] : [gl.COLOR_ATTACHMENT0, gl.NONE]);
-    gl.viewport(0, 0, RW, RH);
-    const bg = scene.background || [0.05, 0.06, 0.08];
-    gl.clearColor(bg[0], bg[1], bg[2], 1);
-    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-    gl.enable(gl.DEPTH_TEST);
-    gl.depthFunc(gl.LEQUAL);
-    gl.depthMask(true);
-    gl.disable(gl.BLEND);
-    gl.enable(gl.CULL_FACE);
-    gl.cullFace(gl.BACK);
-    gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.NONE]);
-    this._drawSky(scene, cam, sun, state, RW, RH);
-    gl.drawBuffers(needNormal ? [gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1] : [gl.COLOR_ATTACHMENT0, gl.NONE]);
-    this._drawMeshes(scene, cam, sun, lights, state);
-    gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.NONE]);
-    this._drawParticles(scene, cam, state);
-    this._drawLines(state.lines, cam);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    this._post(scene, cam, sun, state, t, RW, RH, W, H);
-  }
-  _drawSky(scene, cam, sun, state, W, H) {
-    if (!this.pSky) this.pSky = this._compile(VS_SKY, FS_SKY, "sky");
-    if (!this.pSky || state.sky === false) return;
-    const gl = this.gl;
-    gl.depthMask(false);
-    gl.disable(gl.CULL_FACE);
-    gl.useProgram(this.pSky);
-    this._um4(this.pSky, "uInvVP", this._invVP || m4.invert(M4(), m4.mul(M4(), cam.proj, cam.view)));
-    this._u3(this.pSky, "uSkyTop", scene.sky.top);
-    this._u3(this.pSky, "uSkyBot", scene.sky.bottom);
-    this._u3(this.pSky, "uSunColor", sun.color);
-    this._u3(this.pSky, "uSunDir", sun.dir);
-    this._u1(this.pSky, "uSunI", sun.intensity);
-    this._u1(this.pSky, "uStars", scene.sky.stars || 0);
-    this._u1(this.pSky, "uTime", state.time || 0);
-    gl.bindVertexArray(this._postVAO);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
-    gl.bindVertexArray(null);
-    gl.depthMask(true);
-    gl.enable(gl.CULL_FACE);
-    this.stats.drawCalls++;
-  }
-  _drawMeshes(scene, cam, sun, lights, state) {
-    const gl = this.gl;
-    const planes = frustumPlanes(m4.mul(M4(), cam.proj, cam.view));
-    const camPos = cam.pos;
-    const opaque = [], transparent = [], batchMap = /* @__PURE__ */ new Map();
-    const instProg = state.batching !== false ? this._instFullProgram() || this.pInst : null;
-    const instFull = !!instProg && instProg === this.pInstFull;
-    for (const e of scene.entities.values()) {
-      if (!e.visible || !e.mesh?.geo) continue;
-      const g = e.mesh.geo;
-      const aabb = this._cullAABB(scene, e);
-      if (aabb && state.culling !== false && !aabbInFrustum(planes, aabb[0], aabb[1])) {
-        this.stats.culled++;
-        continue;
-      }
-      const mat = e.mesh.material || {};
-      if (mat.transparent && mat.opacity < 0.999) {
-        transparent.push(e);
-        continue;
-      }
-      const skinnedRig = hasSkin(g) && !!this._rigOf(e);
-      const matKey = instProg && !skinnedRig ? this._materialBatchKey(mat, instFull) : null;
-      if (matKey !== null) {
-        const lodGeo = this._lodGeo(e, g, camPos, state);
-        const canon = this._canonical(lodGeo);
-        const key = canon.key + "|" + matKey;
-        let batch = batchMap.get(key);
-        if (!batch) {
-          batch = { geo: canon.geo, mat, items: [] };
-          batchMap.set(key, batch);
-        }
-        batch.items.push({ e, local: canon.local, color: mat.color, lod: lodGeo !== g });
-      } else opaque.push(e);
-    }
-    for (const [key, batch] of batchMap) {
-      if (batch.items.length < 2) {
-        if (batch.items[0].lod) this.stats.lods--;
-        opaque.push(batch.items[0].e);
-        batchMap.delete(key);
-      }
-    }
-    const prog = this._meshIsFallback ? this.pFallback : this.pMesh;
-    gl.useProgram(prog);
-    if (!this._meshIsFallback) {
-      this._um4(prog, "uView", cam.view);
-      this._um4(prog, "uProj", cam.proj);
-      this._u3(prog, "uCamPos", camPos);
-      this._u1(prog, "uShadowEnabled", state.shadows ? 1 : 0);
-      this._ui(prog, "uShadowMap", 0);
-      this._ui(prog, "uTex", 1);
-      this._ui(prog, "uNormalMap", 2);
-      this._um4(prog, "uShadowVP", this.shadowVP);
-      this._u1(prog, "uShadowTexel", 1 / (this._shadowSize || 1024));
-      this._u1(prog, "uTime", state.time || 0);
-      this._setLightUniforms(prog, scene, sun, lights.points, state, lights.ambient);
-      if (state.shadows) {
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, this.shadowTex);
-      }
-    } else {
-      this._um4(prog, "uView", cam.view);
-      this._um4(prog, "uProj", cam.proj);
-      this._u3(prog, "uSunDir", sun.dir);
-      this._u3(prog, "uSunColor", sun.color);
-      this._u1(prog, "uSunIntensity", sun.intensity);
-      this._u3(prog, "uSkyCol", scene.sky.top);
-      this._u3(prog, "uGroundCol", scene.sky.bottom);
-    }
-    let boundTex = void 0, boundNmap = void 0, cullOff = false;
-    const nmScratch = this._nmScratch ?? (this._nmScratch = new Float32Array(9));
-    const drawEntity = (e) => {
-      const mesh = e.mesh, mat = mesh.material || {};
-      const g = this._lodGeo(e, mesh.geo, camPos, state);
-      const entry = this._geo(g);
-      if (!entry) return;
-      if (!this._meshIsFallback) {
-        this._um4(prog, "uModel", e.world);
-        this._setSkin(prog, e, g);
-        normalMatrix(e.world, nmScratch);
-        this._um3(prog, "uNormalMat", nmScratch);
-        this._u3(prog, "uMatColor", mat.color || [0.8, 0.8, 0.8]);
-        this._u1(prog, "uMetallic", num(mat.metallic, 0, 0, 1));
-        this._u1(prog, "uRoughness", num(mat.roughness, 0.55, 0.02, 1));
-        this._u3(prog, "uEmissive", mat.emissive || [0, 0, 0]);
-        this._u1(prog, "uEmissiveI", num(mat.emissiveIntensity, 1, 0, 64));
-        this._uploadProcedural(prog, mat);
-        this._uploadExtendedMaterial(prog, mat);
-        gl.activeTexture(gl.TEXTURE1);
-        const tex = this._texture(mat.tex);
-        this._u1(prog, "uTexEnabled", tex ? 1 : 0);
-        if (tex !== boundTex) {
-          gl.bindTexture(gl.TEXTURE_2D, tex);
-          boundTex = tex;
-        }
-        gl.activeTexture(gl.TEXTURE2);
-        const nmap = this._texture(mat.normalMap);
-        this._u1(prog, "uNormalEnabled", nmap ? 1 : 0);
-        this._u1(prog, "uNormalScale", num(mat.normalScale, 1, 0, 8));
-        if (nmap !== boundNmap) {
-          gl.bindTexture(gl.TEXTURE_2D, nmap);
-          boundNmap = nmap;
-        }
-        const wantCullOff = !!mat.flat;
-        if (wantCullOff !== cullOff) {
-          if (wantCullOff) gl.disable(gl.CULL_FACE);
-          else gl.enable(gl.CULL_FACE);
-          cullOff = wantCullOff;
-        }
-        gl.bindVertexArray(entry.vao);
-        gl.drawElements(gl.TRIANGLES, entry.count, this._indexType(g), 0);
-        this.stats.drawCalls++;
-        this.stats.tris += entry.count / 3;
-      } else {
-        this._um4(prog, "uModel", e.world);
-        this._setSkin(prog, e, g);
-        this._u3(prog, "uMatColor", mat.color || [0.8, 0.8, 0.8]);
-        this._uploadProcedural(prog, mat);
-        gl.bindVertexArray(entry.vao);
-        gl.drawElements(gl.TRIANGLES, entry.count, this._indexType(g), 0);
-        this.stats.drawCalls++;
-        this.stats.tris += entry.count / 3;
-      }
-    };
-    for (const e of opaque) drawEntity(e);
-    if (batchMap.size) this._drawBatches(batchMap, scene, cam, sun, lights, state, instProg, instFull);
-    if (transparent.length) {
-      gl.useProgram(prog);
-      gl.enable(gl.BLEND);
-      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-      gl.depthMask(false);
-      gl.disable(gl.CULL_FACE);
-      cullOff = true;
-      for (const e of transparent) drawEntity(e);
-      gl.depthMask(true);
-      gl.disable(gl.BLEND);
-      gl.enable(gl.CULL_FACE);
-    }
-    gl.bindVertexArray(null);
-    gl.activeTexture(gl.TEXTURE0);
-  }
-  _drawBatches(batchMap, scene, cam, sun, lights, state, prog, full) {
-    const gl = this.gl;
-    if (!prog || !batchMap.size) return;
-    gl.useProgram(prog);
-    this._um4(prog, "uView", cam.view);
-    this._um4(prog, "uProj", cam.proj);
-    this._u3(prog, "uCamPos", cam.pos);
-    this._u1(prog, "uShadowEnabled", state.shadows ? 1 : 0);
-    this._um4(prog, "uShadowVP", this.shadowVP);
-    this._u1(prog, "uShadowTexel", 1 / (this._shadowSize || 1024));
-    this._ui(prog, "uShadowMap", 0);
-    if (full) {
-      this._ui(prog, "uTex", 1);
-      this._ui(prog, "uNormalMap", 2);
-      this._u1(prog, "uTime", state.time || 0);
-    }
-    if (state.shadows) {
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, this.shadowTex);
-    }
-    this._setLightUniforms(prog, scene, sun, lights.points, state, lights.ambient);
-    let cullOff = false;
-    for (const batch of batchMap.values()) {
-      const items = batch.items;
-      if (!items.length) continue;
-      const entry = this._geo(batch.geo);
-      const cached = entry && this._batchVAO(batch.geo);
-      if (!cached) continue;
-      const mat = batch.mat;
-      this._u1(prog, "uMetallic", num(mat.metallic, 0, 0, 1));
-      this._u1(prog, "uRoughness", num(mat.roughness, 0.55, 0.02, 1));
-      this._u3(prog, "uEmissive", mat.emissive || [0, 0, 0]);
-      this._u1(prog, "uEmissiveI", num(mat.emissiveIntensity, 1, 0, 64));
-      this._uploadProcedural(prog, mat);
-      if (full) {
-        this._uploadExtendedMaterial(prog, mat);
-        gl.activeTexture(gl.TEXTURE1);
-        const tex = this._texture(mat.tex);
-        this._u1(prog, "uTexEnabled", tex ? 1 : 0);
-        gl.bindTexture(gl.TEXTURE_2D, tex);
-        gl.activeTexture(gl.TEXTURE2);
-        const nmap = this._texture(mat.normalMap);
-        this._u1(prog, "uNormalEnabled", nmap ? 1 : 0);
-        this._u1(prog, "uNormalScale", num(mat.normalScale, 1, 0, 8));
-        gl.bindTexture(gl.TEXTURE_2D, nmap);
-      }
-      const wantCullOff = !!mat.flat;
-      if (wantCullOff !== cullOff) {
-        if (wantCullOff) gl.disable(gl.CULL_FACE);
-        else gl.enable(gl.CULL_FACE);
-        cullOff = wantCullOff;
-      }
-      const { matrices, colors } = this._fillInstances(items, mat);
-      gl.bindVertexArray(cached.vao);
-      this._uploadInstances(cached, matrices, colors);
-      gl.drawElementsInstanced(gl.TRIANGLES, entry.count, this._indexType(batch.geo), 0, items.length);
-      this.stats.drawCalls++;
-      this.stats.instances += items.length;
-      this.stats.tris += entry.count / 3 * items.length;
-    }
-    if (cullOff) gl.enable(gl.CULL_FACE);
-    gl.bindVertexArray(null);
-    gl.activeTexture(gl.TEXTURE0);
-  }
-  _drawParticles(scene, cam, state) {
-    const gl = this.gl;
-    const systems = scene.particleSystems || [];
-    if (!systems.some((sys) => sys.alive)) {
-      this.stats.particles = 0;
-      return;
-    }
-    if (!this.pPart) this.pPart = this._compile(VS_PART, FS_PART, "particles");
-    if (!this.pPart) return;
-    let total = 0;
-    gl.enable(gl.BLEND);
-    gl.blendFunc(gl.ONE, gl.ONE);
-    gl.depthMask(false);
-    gl.disable(gl.CULL_FACE);
-    for (const sys of systems) {
-      if (!sys.alive) continue;
-      let e = this.partCache.get(sys);
-      if (!e) {
-        const vao = gl.createVertexArray();
-        gl.bindVertexArray(vao);
-        gl.bindBuffer(gl.ARRAY_BUFFER, this._corners);
-        gl.enableVertexAttribArray(0);
-        gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
-        const buf = gl.createBuffer();
-        gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-        gl.bufferData(gl.ARRAY_BUFFER, sys.data, gl.DYNAMIC_DRAW);
-        gl.enableVertexAttribArray(1);
-        gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 32, 0);
-        gl.vertexAttribDivisor(1, 1);
-        gl.enableVertexAttribArray(2);
-        gl.vertexAttribPointer(2, 4, gl.FLOAT, false, 32, 12);
-        gl.vertexAttribDivisor(2, 1);
-        gl.enableVertexAttribArray(3);
-        gl.vertexAttribPointer(3, 1, gl.FLOAT, false, 32, 28);
-        gl.vertexAttribDivisor(3, 1);
-        gl.bindVertexArray(null);
-        e = { vao, buf };
-        this.partCache.set(sys, e);
-      }
-      gl.useProgram(this.pPart);
-      this._um4(this.pPart, "uView", cam.view);
-      this._um4(this.pPart, "uProj", cam.proj);
-      const right = [cam.view[0], cam.view[4], cam.view[8]];
-      const up = [cam.view[1], cam.view[5], cam.view[9]];
-      this._u3(this.pPart, "uRight", right);
-      this._u3(this.pPart, "uUp", up);
-      gl.bindVertexArray(e.vao);
-      gl.bindBuffer(gl.ARRAY_BUFFER, e.buf);
-      gl.bufferData(gl.ARRAY_BUFFER, sys.data.subarray(0, sys.alive * 8), gl.DYNAMIC_DRAW);
-      gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, sys.alive);
-      gl.bindVertexArray(null);
-      total += sys.alive;
-      this.stats.drawCalls++;
-    }
-    gl.depthMask(true);
-    gl.disable(gl.BLEND);
-    this.stats.particles = total;
-  }
-  _drawLines(flat, cam) {
-    if (!flat || flat.length < 10) return;
-    if (!this.pLines) this.pLines = this._compile(VS_LINES, FS_LINES, "lines");
-    if (!this.pLines) return;
-    const gl = this.gl;
-    const verts = flat.length / 10;
-    if (!this._lineVAO) {
-      this._lineVAO = gl.createVertexArray();
-      this._lineBuf = gl.createBuffer();
-      gl.bindVertexArray(this._lineVAO);
-      gl.bindBuffer(gl.ARRAY_BUFFER, this._lineBuf);
-      gl.enableVertexAttribArray(0);
-      gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 40, 0);
-      gl.enableVertexAttribArray(1);
-      gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 40, 12);
-      gl.bindVertexArray(null);
-    }
-    gl.bindBuffer(gl.ARRAY_BUFFER, this._lineBuf);
-    const bytes = flat.length * 4;
-    if (bytes > this._lineCap) {
-      gl.bufferData(gl.ARRAY_BUFFER, bytes, gl.DYNAMIC_DRAW);
-      this._lineCap = bytes;
-    }
-    gl.bufferSubData(gl.ARRAY_BUFFER, 0, flat);
-    gl.useProgram(this.pLines);
-    this._um4(this.pLines, "uView", cam.view);
-    this._um4(this.pLines, "uProj", cam.proj);
-    gl.enable(gl.BLEND);
-    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-    gl.bindVertexArray(this._lineVAO);
-    gl.drawArrays(gl.LINES, 0, verts);
-    gl.bindVertexArray(null);
-    gl.disable(gl.BLEND);
-    this.stats.drawCalls++;
-  }
-  // ---------- post ----------
-  _post(scene, cam, sun, state, t, RW, RH, W, H) {
-    const gl = this.gl;
-    gl.disable(gl.DEPTH_TEST);
-    gl.disable(gl.BLEND);
-    gl.disable(gl.CULL_FACE);
-    gl.depthMask(false);
-    if (!this.pComposite) {
-      try {
-        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, t.scene.fbo);
-        gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
-        gl.blitFramebuffer(0, 0, RW, RH, 0, 0, W, H, gl.COLOR_BUFFER_BIT, gl.NEAREST);
-        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
-        gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
-      } catch {
-      }
-      gl.depthMask(true);
-      return;
-    }
-    const quad = () => {
-      gl.bindVertexArray(this._postVAO);
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
-      this.stats.drawCalls++;
-    };
-    let bloomTex = null;
-    if (state.bloom && this.pBright && this.pBlur && t.bloomA && t.bloomB) {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, t.bloomA.fbo);
-      gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
-      gl.viewport(0, 0, t.bloomA.w, t.bloomA.h);
-      gl.useProgram(this.pBright);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, t.scene.tex);
-      this._ui(this.pBright, "uTex", 0);
-      this._u1(this.pBright, "uThreshold", state.bloomThreshold ?? 0.75);
-      quad();
-      const blur = (src, dst, dx, dy) => {
-        gl.bindFramebuffer(gl.FRAMEBUFFER, dst.fbo);
-        gl.viewport(0, 0, dst.w, dst.h);
-        gl.useProgram(this.pBlur);
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, src.tex);
-        this._ui(this.pBlur, "uTex", 0);
-        this._u2(this.pBlur, "uDir", [dx / src.w, dy / src.h]);
-        quad();
-      };
-      blur(t.bloomA, t.bloomB, 1, 0);
-      blur(t.bloomB, t.bloomA, 0, 1);
-      blur(t.bloomA, t.bloomB, 1.5, 0);
-      blur(t.bloomB, t.bloomA, 0, 1.5);
-      bloomTex = t.bloomA.tex;
-    }
-    let ssaoTex = null;
-    if (state.ssao) {
-      if (!this.pSSAO) this.pSSAO = this._compile(VS_POST, FS_SSAO, "ssao");
-      if (!this.pSSAOBlur) this.pSSAOBlur = this._compile(VS_POST, FS_SSAO_BLUR, "ssao-blur");
-    }
-    if (state.ssao && this.pSSAO && this.pSSAOBlur && t.ssao && t.ssaoB && t.scene.normal) {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, t.ssao.fbo);
-      gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
-      gl.viewport(0, 0, t.ssao.w, t.ssao.h);
-      gl.useProgram(this.pSSAO);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, t.scene.depth);
-      this._ui(this.pSSAO, "uDepth", 0);
-      gl.activeTexture(gl.TEXTURE1);
-      gl.bindTexture(gl.TEXTURE_2D, t.scene.normal);
-      this._ui(this.pSSAO, "uNormal", 1);
-      this._um4(this.pSSAO, "uInvProj", this._invProj || m4.invert(M4(), cam.proj));
-      this._u2(this.pSSAO, "uTexel", [1 / t.ssao.w, 1 / t.ssao.h]);
-      this._u1(this.pSSAO, "uRadius", state.ssaoRadius ?? 1.4);
-      if (!this._kernelUploaded?.has(this.pSSAO)) {
-        const kernel = this._ssaoKernel || (this._ssaoKernel = makeSSAOKernel());
-        const kl = this._loc(this.pSSAO, "uKernel[0]");
-        if (kl) gl.uniform3fv(kl, kernel);
-        (this._kernelUploaded ?? (this._kernelUploaded = /* @__PURE__ */ new Set())).add(this.pSSAO);
-      }
-      quad();
-      gl.bindFramebuffer(gl.FRAMEBUFFER, t.ssaoB.fbo);
-      gl.viewport(0, 0, t.ssaoB.w, t.ssaoB.h);
-      gl.useProgram(this.pSSAOBlur);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, t.ssao.tex);
-      this._ui(this.pSSAOBlur, "uTex", 0);
-      this._u2(this.pSSAOBlur, "uTexel", [1 / t.ssaoB.w, 1 / t.ssaoB.h]);
-      quad();
-      ssaoTex = t.ssaoB.tex;
-    }
-    let ssrTex = null;
-    if (state.ssr && !this.pSSR) this.pSSR = this._compile(VS_POST, FS_SSR, "ssr");
-    if (state.ssr && this.pSSR && t.ssr && t.scene.normal) {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, t.ssr.fbo);
-      gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
-      gl.viewport(0, 0, t.ssr.w, t.ssr.h);
-      gl.useProgram(this.pSSR);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, t.scene.tex);
-      this._ui(this.pSSR, "uScene", 0);
-      gl.activeTexture(gl.TEXTURE1);
-      gl.bindTexture(gl.TEXTURE_2D, t.scene.depth);
-      this._ui(this.pSSR, "uDepth", 1);
-      gl.activeTexture(gl.TEXTURE2);
-      gl.bindTexture(gl.TEXTURE_2D, t.scene.normal);
-      this._ui(this.pSSR, "uNormal", 2);
-      this._um4(this.pSSR, "uProj", cam.proj);
-      this._um4(this.pSSR, "uInvProj", this._invProj || m4.invert(M4(), cam.proj));
-      this._u3(this.pSSR, "uCamPos", cam.pos);
-      this._u1(this.pSSR, "uMaxDist", state.ssrDistance ?? 22);
-      this._u1(this.pSSR, "uTime", state.time || 0);
-      quad();
-      ssrTex = t.ssr.tex;
-    }
-    if (state.fxaa && !this.pFXAA) this.pFXAA = this._compile(VS_POST, FS_FXAA, "fxaa");
-    const useFxaa = !!(state.fxaa && this.pFXAA && t.ldr);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, useFxaa ? t.ldr.fbo : null);
-    if (useFxaa) gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
-    gl.viewport(0, 0, W, H);
-    gl.useProgram(this.pComposite);
-    const bind = (unit, tex, name) => {
-      gl.activeTexture(gl.TEXTURE0 + unit);
-      gl.bindTexture(gl.TEXTURE_2D, tex);
-      this._ui(this.pComposite, name, unit);
-    };
-    bind(0, t.scene.tex, "uScene");
-    bind(1, t.scene.depth, "uDepth");
-    bind(2, bloomTex || t.scene.tex, "uBloom");
-    bind(3, ssaoTex || t.scene.tex, "uSSAO");
-    bind(4, ssrTex || t.scene.tex, "uSSR");
-    const vp = m4.mul(M4(), cam.proj, cam.view);
-    const invVP = m4.invert(M4(), vp);
-    this._invVP = invVP;
-    this._um4(this.pComposite, "uInvVP", invVP);
-    this._u3(this.pComposite, "uCamPos", cam.pos);
-    this._u3(this.pComposite, "uSunDir", sun.dir);
-    this._u3(this.pComposite, "uSunColor", sun.color);
-    this._u3(this.pComposite, "uFogColor", scene.fog.color);
-    this._u1(this.pComposite, "uFogDensity", num(scene.fog.density, 6e-3, 0, 1) * (state.fogScale ?? 1));
-    this._u1(this.pComposite, "uBloomStrength", bloomTex ? num(state.bloomStrength, 0.85, 0, 4) : 0);
-    this._u1(this.pComposite, "uSSAOStrength", ssaoTex ? num(state.ssaoStrength, 0.7, 0, 1) : 0);
-    this._u1(this.pComposite, "uSSRStrength", ssrTex ? num(state.ssrStrength, 0.5, 0, 2) : 0);
-    this._u1(this.pComposite, "uVolumetric", state.volumetric ? num(state.volumetricStrength, 1, 0, 2) : 0);
-    this._u1(this.pComposite, "uVignette", num(state.vignette, 0.28, 0, 1));
-    this._u1(this.pComposite, "uGrain", num(state.grain, 0.015, 0, 0.2));
-    this._u1(this.pComposite, "uChromatic", num(state.chromatic, 0, 0, 0.02));
-    this._u1(this.pComposite, "uExposure", num(state.exposure, 1, 0.1, 4));
-    this._u1(this.pComposite, "uTime", state.time || 0);
-    quad();
-    if (useFxaa) {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      gl.viewport(0, 0, W, H);
-      gl.useProgram(this.pFXAA);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, t.ldr.tex);
-      this._ui(this.pFXAA, "uTex", 0);
-      this._u2(this.pFXAA, "uTexel", [1 / W, 1 / H]);
-      quad();
-    }
-    gl.bindVertexArray(null);
-    gl.depthMask(true);
-  }
-  dispose() {
-    const gl = this.gl;
-    if (!gl) return;
-    this.canvas.removeEventListener("webglcontextlost", this._onLost);
-    this.canvas.removeEventListener("webglcontextrestored", this._onRestored);
-    for (const e of this.vaoCache.values()) {
-      gl.deleteVertexArray(e.vao);
-      for (const b of e.bufs) gl.deleteBuffer(b);
-    }
-    for (const e of this.texCache.values()) gl.deleteTexture(e.tex);
-    for (const e of this.batchCache.values()) {
-      gl.deleteVertexArray(e.vao);
-      if (e.depthVao) gl.deleteVertexArray(e.depthVao);
-      gl.deleteBuffer(e.buf);
-      gl.deleteBuffer(e.cbuf);
-    }
-    for (const e of this.partCache.values()) {
-      gl.deleteVertexArray(e.vao);
-      gl.deleteBuffer(e.buf);
-    }
-    for (const p of [this.pMesh, this.pFallback, this.pInst, this.pInstFull, this.pDepth, this.pInstDepth, this.pPart, this.pSky, this.pLines, this.pBright, this.pBlur, this.pSSAO, this.pSSAOBlur, this.pSSR, this.pComposite, this.pFXAA]) {
-      if (p) gl.deleteProgram(p);
-    }
-    if (this._targets) for (const k of Object.keys(this._targets)) this._freeTarget(this._targets[k]);
-    if (this.shadowTex) gl.deleteTexture(this.shadowTex);
-    if (this.shadowFbo) gl.deleteFramebuffer(this.shadowFbo);
-    if (this._postVAO) gl.deleteVertexArray(this._postVAO);
-    if (this._corners) gl.deleteBuffer(this._corners);
-    if (this._lineVAO) gl.deleteVertexArray(this._lineVAO);
-    if (this._lineBuf) gl.deleteBuffer(this._lineBuf);
-    this.vaoCache.clear();
-    this.texCache.clear();
-    this.batchCache.clear();
-    this.partCache.clear();
-    this._lost = true;
-  }
-};
-function vnorm(v) {
-  const l = Math.hypot(v[0], v[1], v[2]) || 1;
-  return [v[0] / l, v[1] / l, v[2] / l];
-}
-function normalMatrix(m, out) {
-  const a = m[0], b = m[1], c = m[2];
-  const d = m[4], e = m[5], f = m[6];
-  const g = m[8], h = m[9], i = m[10];
-  const A = e * i - f * h, B = f * g - d * i, C = d * h - e * g;
-  let det = a * A + b * B + c * C;
-  if (Math.abs(det) < 1e-9) det = 1;
-  const id = 1 / det;
-  out[0] = A * id;
-  out[1] = (c * h - b * i) * id;
-  out[2] = (b * f - c * e) * id;
-  out[3] = B * id;
-  out[4] = (a * i - c * g) * id;
-  out[5] = (c * d - a * f) * id;
-  out[6] = C * id;
-  out[7] = (b * g - a * h) * id;
-  out[8] = (a * e - b * d) * id;
-  return out;
-}
-function makeSSAOKernel() {
-  const k = new Float32Array(16 * 3);
-  for (let i = 0; i < 16; i++) {
-    let x = Math.random() * 2 - 1, y = Math.random() * 2 - 1, z = Math.random();
-    const l = Math.hypot(x, y, z) || 1;
-    x /= l;
-    y /= l;
-    z /= l;
-    const scale = i < 4 ? 0.15 : 0.35 + Math.random() * 0.65;
-    k[i * 3] = x * scale;
-    k[i * 3 + 1] = y * scale;
-    k[i * 3 + 2] = z * scale;
-  }
-  return k;
 }
 
 // src/materials.js
@@ -4458,6 +2927,11 @@ function normalizeProcedural(spec, baseColor = [0.8, 0.8, 0.82]) {
     detail: num(o.detail, 3, 1, 5),
     seed: num(o.seed, 0, -1e3, 1e3),
     contrast: num(o.contrast, 1, 0.1, 4),
+    // Extra shader controls (uProcFlat/uProcWave/uProcHorizon): flat
+    // shading, animated water normals, ground-plane horizon haze.
+    flat: num(o.flat, 0, 0, 1),
+    wave: num(o.wave, 0, 0, 2),
+    horizon: num(o.horizon, 0, 0, 1),
     colorA,
     colorB,
     colors: [colorA, colorB]
@@ -4775,9 +3249,10 @@ var MAT = {
     procedural: {
       type: "voronoi",
       scale: 2.2,
-      strength: 0.45,
+      strength: 0.5,
       detail: 3,
-      colors: [[0.18, 0.19, 0.22], [0.45, 0.46, 0.5]]
+      flat: 1,
+      colors: [[0.15, 0.16, 0.19], [0.47, 0.48, 0.52]]
     },
     ...presetOpts(o)
   }),
@@ -4925,14 +3400,23 @@ var MAT = {
   }),
   copper: (arg) => principled({ color: [0.95, 0.45, 0.28], metallic: 1, roughness: 0.28, anisotropy: 0.25, ...presetOpts(arg) }),
   water: (arg) => principled({
-    color: [0.01, 0.13, 0.22],
-    metallic: 0.1,
-    roughness: 0.05,
-    opacity: 0.82,
-    transmission: 0.5,
+    color: [8e-3, 0.11, 0.19],
+    metallic: 0.05,
+    roughness: 0.06,
+    opacity: 0.86,
+    transmission: 0.45,
     ior: 1.33,
-    clearcoat: 0.6,
-    clearcoatRoughness: 0.04,
+    clearcoat: 0.7,
+    clearcoatRoughness: 0.05,
+    procedural: {
+      type: "noise",
+      scale: 0.4,
+      strength: 0.45,
+      detail: 3,
+      wave: 0.7,
+      horizon: 0.55,
+      colors: [[3e-3, 0.05, 0.11], [0.02, 0.19, 0.25]]
+    },
     ...presetOpts(arg)
   }),
   /** Foliage: subsurface backlight so leaves glow against the sun + sheen. */
@@ -5000,6 +3484,2288 @@ var MAT = {
     });
   }
 };
+
+// src/renderer.js
+var MAX_LIGHTS = 8;
+var MAX_PROBES = 8;
+var GEO_ID = 1;
+function isMirrored(m) {
+  return m[0] * (m[5] * m[10] - m[6] * m[9]) - m[4] * (m[1] * m[10] - m[2] * m[9]) + m[8] * (m[1] * m[6] - m[2] * m[5]) < 0;
+}
+function isDoubleSided(mat) {
+  const s = mat?.side;
+  return s === "double" || s === "both" || s === 2;
+}
+var VS_INST_FULL = `#version 300 es
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNormal;
+layout(location=2) in vec2 aUV;
+layout(location=3) in vec4 iM0;
+layout(location=4) in vec4 iM1;
+layout(location=5) in vec4 iM2;
+layout(location=6) in vec4 iM3;
+layout(location=7) in vec3 iColor;
+uniform mat4 uView, uProj;
+out vec3 vWorld; out vec3 vNormal; out vec2 vUV; out vec3 vColor;
+void main(){
+  mat4 model = mat4(iM0, iM1, iM2, iM3);
+  // Inverse-transpose normal matrix via cofactors (direction only; the
+  // fragment stage normalizes). Matches the unbatched uNormalMat, unlike
+  // a raw mat3(model), which skews normals under non-uniform scale.
+  mat3 m = mat3(model);
+  mat3 cof = mat3(
+    m[1][1]*m[2][2]-m[1][2]*m[2][1], m[1][2]*m[2][0]-m[1][0]*m[2][2], m[1][0]*m[2][1]-m[1][1]*m[2][0],
+    m[2][1]*m[0][2]-m[2][2]*m[0][1], m[2][2]*m[0][0]-m[2][0]*m[0][2], m[2][0]*m[0][1]-m[2][1]*m[0][0],
+    m[0][1]*m[1][2]-m[0][2]*m[1][1], m[0][2]*m[1][0]-m[0][0]*m[1][2], m[0][0]*m[1][1]-m[0][1]*m[1][0]);
+  float det = m[0][0]*cof[0][0] + m[0][1]*cof[1][0] + m[0][2]*cof[2][0];
+  vec4 w = model * vec4(aPos, 1.0);
+  vWorld = w.xyz;
+  vNormal = (cof / (abs(det) < 1e-12 ? 1.0 : det)) * aNormal;
+  vUV = aUV;
+  vColor = iColor;
+  gl_Position = uProj * uView * w;
+}`;
+var FS_INST_FULL = (() => {
+  const decl = "in vec3 vWorld; in vec3 vNormal; in vec2 vUV;";
+  const albedo = "vec3 albedo = uMatColor;";
+  if (!FS_MESH.includes(decl) || !FS_MESH.includes(albedo)) return null;
+  return FS_MESH.replace(decl, "in vec3 vWorld; in vec3 vNormal; in vec2 vUV; in vec3 vColor;").replace(albedo, "vec3 albedo = vColor;");
+})();
+var VS_INST_DEPTH = `#version 300 es
+layout(location=0) in vec3 aPos;
+layout(location=3) in vec4 iM0;
+layout(location=4) in vec4 iM1;
+layout(location=5) in vec4 iM2;
+layout(location=6) in vec4 iM3;
+uniform mat4 uLightVP;
+void main(){
+  gl_Position = uLightVP * mat4(iM0, iM1, iM2, iM3) * vec4(aPos, 1.0);
+}`;
+function compileRaw(gl, vsSrc, fsSrc, name) {
+  const make = (type, src) => {
+    const sh = gl.createShader(type);
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+      const log = gl.getShaderInfoLog(sh) || "unknown error";
+      gl.deleteShader(sh);
+      throw new Error(`${name}: ${log.slice(0, 400)}`);
+    }
+    return sh;
+  };
+  const p = gl.createProgram();
+  const vs = make(gl.VERTEX_SHADER, vsSrc);
+  const fs = make(gl.FRAGMENT_SHADER, fsSrc);
+  gl.attachShader(p, vs);
+  gl.attachShader(p, fs);
+  gl.linkProgram(p);
+  gl.deleteShader(vs);
+  gl.deleteShader(fs);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+    const log = gl.getProgramInfoLog(p) || "link failed";
+    gl.deleteProgram(p);
+    throw new Error(`${name} link: ${log.slice(0, 400)}`);
+  }
+  return p;
+}
+var Renderer = class {
+  constructor(canvas, opts = {}) {
+    this.canvas = canvas;
+    this.opts = opts;
+    this._lost = false;
+    this.shaderFailures = [];
+    this.stats = { drawCalls: 0, tris: 0, instances: 0, particles: 0, lods: 0, culled: 0 };
+    this._onLost = (e) => {
+      e.preventDefault();
+      this._lost = true;
+      if (this.onContextLost) this.onContextLost();
+    };
+    this._onRestored = () => {
+      this._lost = false;
+      this._initGL();
+      if (this.onContextRestored) this.onContextRestored();
+    };
+    canvas.addEventListener("webglcontextlost", this._onLost, false);
+    canvas.addEventListener("webglcontextrestored", this._onRestored, false);
+    this._initGL();
+  }
+  _initGL() {
+    const gl = this.canvas.getContext("webgl2", {
+      antialias: false,
+      alpha: false,
+      depth: true,
+      stencil: false,
+      // preserveDrawingBuffer stays off: it forces a full-canvas copy on
+      // every present (very costly on software GPUs). captureFrame()
+      // renders then reads back synchronously, which works without it.
+      powerPreference: "high-performance",
+      preserveDrawingBuffer: false,
+      failIfMajorPerformanceCaveat: false
+    });
+    if (!gl) {
+      this._noGL = true;
+      this._lost = true;
+      console.warn("Four.js: WebGL2 is not available in this browser. Four.js needs WebGL2 \u2014 try Chrome, Edge, Firefox or Safari 15+.");
+      return;
+    }
+    this._noGL = false;
+    this.gl = gl;
+    this._extFloat = !!gl.getExtension("EXT_color_buffer_float");
+    this._extFloatLinear = !!gl.getExtension("OES_texture_float_linear");
+    this.u = /* @__PURE__ */ new Map();
+    this._uVal = /* @__PURE__ */ new Map();
+    this._procCache = /* @__PURE__ */ new Map();
+    this._skinOn = /* @__PURE__ */ new Map();
+    this._kernelUploaded = /* @__PURE__ */ new Set();
+    this.vaoCache = /* @__PURE__ */ new Map();
+    this.texCache = /* @__PURE__ */ new Map();
+    this.batchCache = /* @__PURE__ */ new Map();
+    this.pInstFull = null;
+    this._instFullTried = false;
+    this.pFast = null;
+    this._fastTried = false;
+    this._shadowValid = false;
+    this._shadowFrame = 0;
+    this.pInstDepth = null;
+    this._instDepthTried = false;
+    this._canonCache = /* @__PURE__ */ new WeakMap();
+    this._canonRegistry = /* @__PURE__ */ new Map();
+    this._canonSeq = 0;
+    this._texIds = /* @__PURE__ */ new WeakMap();
+    this._texSeq = 0;
+    this.partCache = /* @__PURE__ */ new Map();
+    this._matKeyCache = /* @__PURE__ */ new WeakMap();
+    this._matKeyIds = /* @__PURE__ */ new Map();
+    this._matKeySeq = 0;
+    if (!this._flatCache) this._flatCache = /* @__PURE__ */ new WeakMap();
+    if (!this._shedGeoCache) this._shedGeoCache = /* @__PURE__ */ new WeakMap();
+    this.shadowTex = null;
+    this.shadowFbo = null;
+    this._postVAO = null;
+    this._corners = null;
+    this._lineVAO = null;
+    this._lineBuf = null;
+    this._lineCap = 0;
+    this._tw = 0;
+    this._th = 0;
+    this._sw = 0;
+    this._sh = 0;
+    this._targetKey = null;
+    this._shadowSize = 0;
+    this._giFrame = 0;
+    this.pMesh = this._compile(VS_MESH, FS_MESH, "pbr");
+    this.pFallback = null;
+    if (!this.pMesh) {
+      console.warn("Four.js: PBR shader unavailable \u2014 using the safe fallback material shader.");
+      this.pFallback = this._compile(VS_MESH_BASIC, FS_FALLBACK, "pbr-fallback");
+      this.pMesh = this.pFallback;
+      this._meshIsFallback = true;
+    } else this._meshIsFallback = false;
+    this.pInst = this._compile(VS_INST, FS_INST, "instanced-pbr");
+    this.pDepth = this._compile(VS_DEPTH, FS_DEPTH, "depth");
+    this.pBright = this._compile(VS_POST, FS_BRIGHT, "bloom-bright");
+    this.pBlur = this._compile(VS_POST, FS_BLUR, "bloom-blur");
+    this.pComposite = this._compile(VS_POST, FS_COMPOSITE, "composite");
+    this.pFXAA = null;
+    this.pSSAO = null;
+    this.pSSAOBlur = null;
+    this.pSSR = null;
+    this.pSky = null;
+    this.pLines = null;
+    this.pPart = null;
+    if (!this.pComposite) {
+      console.warn("Four.js: composite shader failed \u2014 direct fallback output enabled.");
+      this._directOnly = true;
+    } else this._directOnly = false;
+    this.pSky = this._compile(VS_SKY, FS_SKY, "sky");
+    this.pFXAA = this._compile(VS_POST, FS_FXAA, "fxaa");
+    this._fastProgram();
+    this._instDepthProgram();
+    this._initShadow();
+    this._buildCorners();
+    this._buildPostVAO();
+    this._targets = null;
+  }
+  _compile(vs, fs, name) {
+    try {
+      return compileRaw(this.gl, vs, fs, name);
+    } catch (err) {
+      this.shaderFailures.push({ name, error: err.message });
+      console.warn(`Four.js shader guard: "${name}" failed to compile \u2014 ${err.message}`);
+      return null;
+    }
+  }
+  get lost() {
+    return this._lost;
+  }
+  get noGL() {
+    return !!this._noGL;
+  }
+  _loc(prog, name) {
+    let m = this.u.get(prog);
+    if (!m) {
+      m = {};
+      this.u.set(prog, m);
+    }
+    if (!(name in m)) m[name] = this.gl.getUniformLocation(prog, name);
+    return m[name];
+  }
+  // Value-cached scalar/vector uploads: uniform state persists per program,
+  // so uploading the same value again (same material on the next entity,
+  // unchanged post state) is pure overhead. Matrices are NOT cached — their
+  // backing arrays are mutated in place. Cache is keyed by program object,
+  // so context-restore recompiles naturally start cold.
+  _ucached(prog, n2, vals) {
+    let m = this._uVal?.get(prog);
+    if (!m) {
+      m = {};
+      (this._uVal ?? (this._uVal = /* @__PURE__ */ new Map())).set(prog, m);
+    }
+    const prev = m[n2];
+    if (prev && prev.length === vals.length && prev.every((x, i) => x === vals[i])) return true;
+    m[n2] = [...vals];
+    return false;
+  }
+  _u1(prog, n2, v) {
+    const l = this._loc(prog, n2);
+    if (l && !this._ucached(prog, n2, [v])) this.gl.uniform1f(l, v);
+  }
+  _u2(prog, n2, v) {
+    const l = this._loc(prog, n2);
+    if (l && !this._ucached(prog, n2, [v[0], v[1]])) this.gl.uniform2f(l, v[0], v[1]);
+  }
+  _u3(prog, n2, v) {
+    const l = this._loc(prog, n2);
+    if (l && !this._ucached(prog, n2, [v[0], v[1], v[2]])) this.gl.uniform3f(l, v[0], v[1], v[2]);
+  }
+  _u4(prog, n2, v) {
+    const l = this._loc(prog, n2);
+    if (l && !this._ucached(prog, n2, [v[0], v[1], v[2], v[3]])) this.gl.uniform4f(l, v[0], v[1], v[2], v[3]);
+  }
+  _um4(prog, n2, v) {
+    const l = this._loc(prog, n2);
+    if (l) this.gl.uniformMatrix4fv(l, false, v);
+  }
+  _um3(prog, n2, v) {
+    const l = this._loc(prog, n2);
+    if (l) this.gl.uniformMatrix3fv(l, false, v);
+  }
+  _ui(prog, n2, v) {
+    const l = this._loc(prog, n2);
+    if (l && !this._ucached(prog, "i:" + n2, [v])) this.gl.uniform1i(l, v);
+  }
+  /** Active uniforms named uProc* in a program (procedural-material fields).
+   *  Introspected once per program; empty for shaders without them, so this
+   *  is a no-op until a shader actually declares procedural uniforms. */
+  _procUniforms(prog) {
+    if (!prog) return [];
+    let list = this._procCache?.get(prog);
+    if (list) return list;
+    list = [];
+    try {
+      const gl = this.gl;
+      const count = gl.getProgramParameter(prog, gl.ACTIVE_UNIFORMS) || 0;
+      for (let i = 0; i < count; i++) {
+        const info = gl.getActiveUniform(prog, i);
+        if (!info || !info.name.startsWith("uProc")) continue;
+        const name = info.name.replace(/\[0\]$/, "");
+        list.push({ name, suffix: name.slice(5), type: info.type, loc: gl.getUniformLocation(prog, name) });
+      }
+    } catch {
+      list = [];
+    }
+    (this._procCache ?? (this._procCache = /* @__PURE__ */ new Map())).set(prog, list);
+    return list;
+  }
+  /** Generic procedural-material upload: for every uProc<Name> uniform in the
+   *  program, read material.procedural.<name> (camelCase/lowercase variants,
+   *  or a flat material.procedural<Name> field) and upload by GLSL type.
+   *  Missing values upload as zero so a previous material's procedural state
+   *  never leaks into the next draw. Defensive throughout: unknown shapes
+   *  are ignored rather than throwing mid-frame. */
+  _uploadProcedural(prog, mat) {
+    const list = this._procUniforms(prog);
+    if (!list.length) return;
+    const gl = this.gl;
+    const src = mat && typeof mat.procedural === "object" && mat.procedural || null;
+    const PROC_TYPES2 = { none: 0, noise: 1, voronoi: 2, ramp: 3, checker: 4, brick: 5 };
+    for (const u of list) {
+      if (!u.loc) continue;
+      const camel = u.suffix.charAt(0).toLowerCase() + u.suffix.slice(1);
+      let v;
+      if (u.name === "uProcType") {
+        v = src ? PROC_TYPES2[String(src.type || "").toLowerCase()] ?? (Number.isFinite(src.type) ? src.type : 0) : 0;
+      } else if (u.name === "uProcParams") {
+        v = src ? [src.scale, src.strength, src.detail, src.seed] : [0, 0, 0, 0];
+      } else {
+        v = src ? src[camel] ?? src[u.suffix] ?? src[camel.toLowerCase()] : void 0;
+        if (v === void 0 && mat) v = mat["procedural" + u.suffix] ?? mat["proc" + u.suffix];
+      }
+      const numAt = (i) => {
+        const x = Array.isArray(v) || ArrayBuffer.isView(v) ? v[i] : i === 0 ? v : void 0;
+        return Number.isFinite(x) ? x : x === true ? 1 : 0;
+      };
+      switch (u.type) {
+        case gl.FLOAT:
+          gl.uniform1f(u.loc, numAt(0));
+          break;
+        case gl.FLOAT_VEC2:
+          gl.uniform2f(u.loc, numAt(0), numAt(1));
+          break;
+        case gl.FLOAT_VEC3:
+          gl.uniform3f(u.loc, numAt(0), numAt(1), numAt(2));
+          break;
+        case gl.FLOAT_VEC4:
+          gl.uniform4f(u.loc, numAt(0), numAt(1), numAt(2), numAt(3));
+          break;
+        case gl.INT:
+        case gl.BOOL:
+          gl.uniform1i(u.loc, Math.round(numAt(0)));
+          break;
+        case gl.INT_VEC2:
+        case gl.BOOL_VEC2:
+          gl.uniform2i(u.loc, Math.round(numAt(0)), Math.round(numAt(1)));
+          break;
+        case gl.INT_VEC3:
+        case gl.BOOL_VEC3:
+          gl.uniform3i(u.loc, Math.round(numAt(0)), Math.round(numAt(1)), Math.round(numAt(2)));
+          break;
+        case gl.INT_VEC4:
+        case gl.BOOL_VEC4:
+          gl.uniform4i(u.loc, Math.round(numAt(0)), Math.round(numAt(1)), Math.round(numAt(2)), Math.round(numAt(3)));
+          break;
+        default:
+          break;
+      }
+    }
+  }
+  _initShadow() {
+    const gl = this.gl;
+    if (this.shadowTex) {
+      gl.deleteTexture(this.shadowTex);
+      gl.deleteFramebuffer(this.shadowFbo);
+    }
+    const size = this._shadowSize || 1024;
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT24, size, size, 0, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    const fbo = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, tex, 0);
+    gl.drawBuffers([gl.NONE]);
+    const st = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+    if (st !== gl.FRAMEBUFFER_COMPLETE) console.warn("Four.js: shadow framebuffer incomplete (0x" + st.toString(16) + ")");
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    this.shadowTex = tex;
+    this.shadowFbo = fbo;
+    this._shadowValid = false;
+    this.shadowVP = new Float32Array(16);
+    this._shadowSize = size;
+  }
+  _buildCorners() {
+    const gl = this.gl;
+    this._corners = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, this._corners);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, -1, 0, 1, 1, 0, -1, 1, 0]), gl.STATIC_DRAW);
+  }
+  _buildPostVAO() {
+    const gl = this.gl;
+    this._postVAO = gl.createVertexArray();
+    gl.bindVertexArray(this._postVAO);
+    gl.bindVertexArray(null);
+  }
+  _mkTex(w, h, internal, format, type, filter = "linear", wrap2 = "clamp") {
+    const gl = this.gl;
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, internal, w, h, 0, format, type, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter === "nearest" ? gl.NEAREST : gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter === "nearest" ? gl.NEAREST : gl.LINEAR);
+    const wv = wrap2 === "repeat" ? gl.REPEAT : gl.CLAMP_TO_EDGE;
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wv);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wv);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    return tex;
+  }
+  _mkDepthTex(w, h) {
+    const gl = this.gl;
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT24, w, h, 0, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    return tex;
+  }
+  _mkTarget(w, h, { hdr = false, depth = false, normal = false } = {}) {
+    const gl = this.gl;
+    const useHdr = hdr && this._extFloat;
+    const internal = useHdr ? gl.RGBA16F : gl.RGBA8;
+    const type = useHdr ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE;
+    const tex = this._mkTex(w, h, internal, gl.RGBA, type, "linear");
+    const fbo = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    const draw = [gl.COLOR_ATTACHMENT0];
+    let normalTex = null, depthTex = null;
+    if (normal) {
+      normalTex = this._mkTex(w, h, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, "linear");
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, normalTex, 0);
+      draw.push(gl.COLOR_ATTACHMENT1);
+    }
+    if (depth) {
+      depthTex = this._mkDepthTex(w, h);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, depthTex, 0);
+    }
+    gl.drawBuffers(draw);
+    const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    if (status !== gl.FRAMEBUFFER_COMPLETE) {
+      console.warn("Four.js: framebuffer incomplete (0x" + status.toString(16) + ") \u2014 retrying without HDR.");
+      gl.deleteFramebuffer(fbo);
+      gl.deleteTexture(tex);
+      if (normalTex) gl.deleteTexture(normalTex);
+      if (depthTex) gl.deleteTexture(depthTex);
+      return null;
+    }
+    return { fbo, tex, normal: normalTex, depth: depthTex, w, h };
+  }
+  _freeTarget(t) {
+    if (!t) return;
+    const gl = this.gl;
+    gl.deleteFramebuffer(t.fbo);
+    gl.deleteTexture(t.tex);
+    if (t.normal) gl.deleteTexture(t.normal);
+    if (t.depth) gl.deleteTexture(t.depth);
+  }
+  // needs = { bloom, ssao, ssr, ldr }: targets for disabled passes are not
+  // allocated at all (setPost({bloom:false}) frees the bloom chain). Toggling
+  // a pass rebuilds the set once; steady state is a key comparison.
+  _ensureTargets(RW, RH, W, H, needs = {}) {
+    const key = `${RW}x${RH}/${W}x${H}/${needs.bloom ? 1 : 0}${needs.ssao ? 1 : 0}${needs.ssr ? 1 : 0}${needs.ldr ? 1 : 0}${needs.fxaa ? 1 : 0}${needs.hdr === false ? 0 : 1}`;
+    if (this._targets && this._targetKey === key) return;
+    if (this._targets) {
+      for (const k of Object.keys(this._targets)) this._freeTarget(this._targets[k]);
+    }
+    const halfW = Math.max(2, RW >> 1), halfH = Math.max(2, RH >> 1);
+    const scene = this._mkTarget(RW, RH, { hdr: needs.hdr !== false, depth: true, normal: true });
+    if (!scene) {
+      if (!this._extFloat) {
+        this._targets = null;
+        this._targetKey = null;
+        return;
+      }
+      this._extFloat = false;
+      return this._ensureTargets(RW, RH, W, H, needs);
+    }
+    this._targets = {
+      scene,
+      bloomA: needs.bloom ? this._mkTarget(halfW, halfH, { hdr: true }) : null,
+      bloomB: needs.bloom ? this._mkTarget(halfW, halfH, { hdr: true }) : null,
+      ssao: needs.ssao ? this._mkTarget(halfW, halfH, {}) : null,
+      ssaoB: needs.ssao ? this._mkTarget(halfW, halfH, {}) : null,
+      ssr: needs.ssr ? this._mkTarget(halfW, halfH, { hdr: true }) : null,
+      // LDR intermediate is render-resolution (== canvas at scale 1): the
+      // composite runs at RW x RH and the present step upscales.
+      ldr: needs.ldr ? this._mkTarget(RW, RH, {}) : null,
+      fxaa: needs.fxaa ? this._mkTarget(RW, RH, {}) : null
+    };
+    this._tw = RW;
+    this._th = RH;
+    this._sw = W;
+    this._sh = H;
+    this._targetKey = key;
+  }
+  /** Forward Principled-style extended material fields (clearcoat, sheen,
+   *  subsurface, transmission, anisotropy, specular/IOR, opacity) when the
+   *  program declares them. Defaults match materials.js / the shader's
+   *  unset-uniform legacy look, so base materials are unchanged. */
+  _uploadExtendedMaterial(prog, mat) {
+    if (!mat) return;
+    this._u1(prog, "uSpecular", Math.max(num(mat.specular, 0.5, 0, 1), 1e-3));
+    this._u1(prog, "uIOR", num(mat.ior, 1.5, 1, 2.5));
+    this._u1(prog, "uTransmission", num(mat.transmission, 0, 0, 1));
+    this._u1(prog, "uClearcoat", num(mat.clearcoat, 0, 0, 1));
+    this._u1(prog, "uClearcoatRoughness", num(mat.clearcoatRoughness, 0.03, 0, 1));
+    this._u1(prog, "uSheen", num(mat.sheen, 0, 0, 1));
+    this._u1(prog, "uSheenRoughness", num(mat.sheenRoughness, 0.5, 0, 1));
+    this._u3(prog, "uSheenColor", mat.sheenColor || [1, 1, 1]);
+    this._u1(prog, "uSubsurface", num(mat.subsurface, 0, 0, 1));
+    this._u3(prog, "uSubsurfaceColor", mat.subsurfaceColor || [1, 0.35, 0.2]);
+    this._u1(prog, "uAnisotropy", num(mat.anisotropy, 0, 0, 1));
+    this._u1(prog, "uOpacity", Math.max(num(mat.opacity, 1, 0, 1), 1e-3));
+  }
+  // ---------- geometry ----------
+  _geoId(g) {
+    if (!g._id) g._id = GEO_ID++;
+    return g._id;
+  }
+  _geo(g) {
+    if (!g) return null;
+    let e = this.vaoCache.get(g);
+    if (e) return e;
+    this._geoId(g);
+    const gl = this.gl;
+    const vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
+    const mk = (data, loc, size) => {
+      const b = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, b);
+      gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(loc);
+      gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0);
+      return b;
+    };
+    const b0 = mk(g.positions, 0, 3);
+    const b1 = mk(g.normals, 1, 3);
+    const b2 = mk(g.uvs, 2, 2);
+    const ib = gl.createBuffer();
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, g.indices, gl.STATIC_DRAW);
+    const bufs = [b0, b1, b2, ib];
+    const skinned = hasSkin(g);
+    if (skinned) {
+      const need = g.positions.length / 3 * 4;
+      const idxF = new Float32Array(need);
+      for (let i = 0; i < need; i++) {
+        const b = Math.round(g.skinIndices[i]) || 0;
+        idxF[i] = Math.min(MAX_SKIN_BONES - 1, Math.max(0, b));
+      }
+      const wgt = g.skinWeights instanceof Float32Array && g.skinWeights.length === need ? g.skinWeights : Float32Array.from({ length: need }, (_, i) => g.skinWeights[i] || 0);
+      bufs.push(mk(idxF, 3, 4), mk(wgt, 4, 4));
+    }
+    gl.bindVertexArray(null);
+    e = { vao, bufs, count: g.indices.length, skinned };
+    this.vaoCache.set(g, e);
+    return e;
+  }
+  /**
+   * Flat-shaded variant of g (de-indexed, face normals), cached per
+   * source geometry. This is what material.flat actually does: the mesh
+   * shader interpolates vertex normals, so faceting must come from the
+   * geometry — previously flat only disabled culling and asteroids
+   * shaded smooth. Returns g itself when expansion is impossible.
+   */
+  _flatGeo(g) {
+    if (!g) return g;
+    let flat = this._flatCache?.get(g);
+    if (flat) return flat;
+    try {
+      flat = withFlatNormals(g);
+    } catch {
+      flat = g;
+    }
+    if (!flat?.indices?.length) flat = g;
+    (this._flatCache ?? (this._flatCache = /* @__PURE__ */ new WeakMap())).set(g, flat);
+    return flat;
+  }
+  releaseGeo(g) {
+    const gl = this.gl;
+    if (!gl || !g) return;
+    const flat = this._flatCache?.get(g);
+    if (flat && flat !== g) {
+      this._flatCache.delete(g);
+      this.releaseGeo(flat);
+    }
+    const shedVariants = this._shedGeoCache?.get(g);
+    if (shedVariants) {
+      this._shedGeoCache.delete(g);
+      for (const v of Object.values(shedVariants)) {
+        if (v && v !== g) this.releaseGeo(v);
+      }
+    }
+    const batch = this.batchCache.get(g);
+    if (batch) {
+      gl.deleteVertexArray(batch.vao);
+      if (batch.depthVao) gl.deleteVertexArray(batch.depthVao);
+      gl.deleteBuffer(batch.buf);
+      gl.deleteBuffer(batch.cbuf);
+      this.batchCache.delete(g);
+    }
+    const e = this.vaoCache.get(g);
+    if (e) {
+      gl.deleteVertexArray(e.vao);
+      for (const b of e.bufs) gl.deleteBuffer(b);
+      this.vaoCache.delete(g);
+    }
+    if (this._canonRegistry) {
+      for (const [hash, reps] of this._canonRegistry) {
+        const kept = reps.filter((r) => r.geo !== g);
+        if (kept.length !== reps.length) {
+          if (kept.length) this._canonRegistry.set(hash, kept);
+          else this._canonRegistry.delete(hash);
+        }
+      }
+    }
+  }
+  /** Lazily compile the full-PBR instanced program (once). Null when the
+   *  mesh shader is the fallback or compilation fails — callers then use
+   *  the legacy instanced program with its material restrictions. */
+  _instFullProgram() {
+    if (!this._instFullTried) {
+      this._instFullTried = true;
+      if (!this._meshIsFallback && FS_INST_FULL) {
+        this.pInstFull = this._compile(VS_INST_FULL, FS_INST_FULL, "instanced-pbr-full");
+      }
+    }
+    return this.pInstFull;
+  }
+  _instDepthProgram() {
+    if (!this._instDepthTried) {
+      this._instDepthTried = true;
+      this.pInstDepth = this._compile(VS_INST_DEPTH, FS_DEPTH, "instanced-depth");
+    }
+    return this.pInstDepth;
+  }
+  /**
+   * Canonical form of a geometry for batching: geometries that are the
+   * same shape up to a per-axis scale + translation (icosphere(r) at many
+   * radii, cube(w,h,d) at many sizes, cylinder(r,h), repeated generator
+   * calls) share one representative geometry; `local` maps the
+   * representative into this geometry's local space, so the instance
+   * matrix is world * local and positions/normals land exactly where the
+   * unbatched draw put them. Candidates are verified element-by-element
+   * against the representative (normalized positions, normals, uvs,
+   * indices), so a hash collision can never merge different shapes.
+   * Skinned / oversized / malformed geometries keep their own identity.
+   * Result is cached per geometry object; geometry data is treated as
+   * immutable once drawn (same assumption as the VAO cache).
+   */
+  _canonical(g) {
+    let hit = this._canonCache.get(g);
+    if (hit) return hit;
+    const own = { geo: g, local: null, key: "g" + this._geoId(g) };
+    hit = own;
+    const pos = g.positions, nor = g.normals, uv = g.uvs, idx = g.indices;
+    const vCount = pos ? Math.floor(pos.length / 3) : 0;
+    if (!hasSkin(g) && vCount > 0 && vCount <= 8192 && idx?.length >= 3 && nor?.length >= vCount * 3 && uv?.length >= vCount * 2 && g.aabb) {
+      const lo = g.aabb[0], hi = g.aabb[1];
+      const center = [0, 1, 2].map((k) => (lo[k] + hi[k]) / 2);
+      const size = [0, 1, 2].map((k) => hi[k] - lo[k]);
+      if ([...center, ...size].every(Number.isFinite) && size.every((s) => s >= 0)) {
+        const norm2 = new Float32Array(vCount * 3);
+        for (let i = 0; i < vCount; i++) {
+          for (let k = 0; k < 3; k++) {
+            const s = size[k] > 1e-9 ? size[k] : 1;
+            norm2[i * 3 + k] = (pos[i * 3 + k] - center[k]) / s;
+          }
+        }
+        let h1 = 2166136261 >>> 0, h2 = 5381 >>> 0;
+        for (let i = 0; i < idx.length; i++) {
+          const q = idx[i] | 0;
+          h1 = Math.imul(h1 ^ q & 65535, 16777619) >>> 0;
+          h1 = Math.imul(h1 ^ q >> 16 & 65535, 16777619) >>> 0;
+          h2 = (Math.imul(h2, 33) ^ q) >>> 0;
+        }
+        const hash = `${vCount}/${idx.length}/${h1.toString(36)}.${h2.toString(36)}`;
+        let reps = this._canonRegistry.get(hash);
+        if (!reps) {
+          reps = [];
+          this._canonRegistry.set(hash, reps);
+        }
+        let rep = null;
+        for (const r of reps) {
+          if (r.geo.indices.length !== idx.length) continue;
+          let ok = [0, 1, 2].every((k) => size[k] > 1e-9 && r.size[k] > 1e-9 || Math.abs(size[k] - r.size[k]) <= 1e-9);
+          for (let i = 0; ok && i < norm2.length; i++) {
+            if (Math.abs(norm2[i] - r.norm[i]) > 2 / 1024) ok = false;
+          }
+          const ratio = [0, 1, 2].map((k) => size[k] > 1e-9 && r.size[k] > 1e-9 ? size[k] / r.size[k] : 1);
+          for (let i = 0; ok && i < vCount; i++) {
+            const rn = r.geo.normals;
+            let tx = rn[i * 3] / ratio[0], ty = rn[i * 3 + 1] / ratio[1], tz = rn[i * 3 + 2] / ratio[2];
+            const tl = Math.hypot(tx, ty, tz) || 1;
+            tx /= tl;
+            ty /= tl;
+            tz /= tl;
+            const nx = nor[i * 3], ny = nor[i * 3 + 1], nz = nor[i * 3 + 2];
+            const nl = Math.hypot(nx, ny, nz) || 1;
+            if (Math.abs(tx - nx / nl) > 1 / 64 || Math.abs(ty - ny / nl) > 1 / 64 || Math.abs(tz - nz / nl) > 1 / 64) ok = false;
+          }
+          for (let i = 0; ok && i < vCount * 2; i++) {
+            if (Math.abs(uv[i] - r.geo.uvs[i]) > 2 / 1024) ok = false;
+          }
+          for (let i = 0; ok && i < idx.length; i++) if (idx[i] !== r.geo.indices[i]) ok = false;
+          if (ok) {
+            rep = r;
+            break;
+          }
+        }
+        if (!rep && reps.length >= 24) {
+          this._canonCache.set(g, own);
+          return own;
+        }
+        if (!rep) {
+          rep = { geo: g, norm: norm2, center, size, key: "c" + ++this._canonSeq };
+          reps.push(rep);
+        }
+        if (rep.geo === g) {
+          hit = { geo: g, local: null, key: rep.key };
+        } else {
+          const local = new Float32Array(16);
+          for (let k = 0; k < 3; k++) {
+            const ratio = size[k] > 1e-9 && rep.size[k] > 1e-9 ? size[k] / rep.size[k] : 1;
+            local[k * 5] = ratio;
+            local[12 + k] = center[k] - ratio * rep.center[k];
+          }
+          local[15] = 1;
+          hit = { geo: rep.geo, local, key: rep.key };
+        }
+      }
+    }
+    this._canonCache.set(g, hit);
+    return hit;
+  }
+  _texId(tex) {
+    if (!tex) return 0;
+    if (typeof tex !== "object" && typeof tex !== "function") return "s:" + String(tex);
+    let id = this._texIds.get(tex);
+    if (!id) {
+      id = ++this._texSeq;
+      this._texIds.set(tex, id);
+    }
+    return id;
+  }
+  /**
+   * Batch key for a material, or null when it must not batch. Base colour
+   * is excluded (per-instance attribute); everything else the shader
+   * reads is included. With the full instanced program that covers the
+   * extended Principled fields, procedural spec and texture identity;
+   * the legacy program keeps its old exclusions.
+   */
+  /**
+   * Fingerprint of every material field the batch key (and therefore the
+   * batched shader state) depends on. Base colour is excluded on purpose
+   * (per-instance attribute), so colour edits never invalidate the key.
+   * Procedural fields are the ones _uploadProcedural actually forwards
+   * (type/params/colorA/colorB/contrast) — irrelevant spec fields no
+   * longer split batches. Array fields are read element-wise, so in-place
+   * mutation (mat.emissive[0] = …, mat.procedural.scale = …) is seen even
+   * though it bypasses Material._version.
+   */
+  _matFingerprint(mat) {
+    const p = mat.procedural && typeof mat.procedural === "object" ? mat.procedural : null;
+    const e = mat.emissive, sc = mat.sheenColor, ss = mat.subsurfaceColor;
+    const pa = p?.colorA, pb = p?.colorB;
+    return [
+      mat.metallic,
+      mat.roughness,
+      e?.[0],
+      e?.[1],
+      e?.[2],
+      mat.emissiveIntensity,
+      mat.flat ? 1 : 0,
+      isDoubleSided(mat) ? 1 : 0,
+      mat.specular,
+      mat.ior,
+      mat.transmission,
+      mat.clearcoat,
+      mat.clearcoatRoughness,
+      mat.sheen,
+      mat.sheenRoughness,
+      sc?.[0],
+      sc?.[1],
+      sc?.[2],
+      mat.subsurface,
+      ss?.[0],
+      ss?.[1],
+      ss?.[2],
+      mat.anisotropy,
+      mat.opacity,
+      mat.normalScale,
+      mat.tex || null,
+      mat.normalMap || null,
+      p ? 1 : 0,
+      p?.type,
+      p?.scale,
+      p?.strength,
+      p?.detail,
+      p?.seed,
+      p?.contrast,
+      pa?.[0],
+      pa?.[1],
+      pa?.[2],
+      pb?.[0],
+      pb?.[1],
+      pb?.[2]
+    ];
+  }
+  /** Nested (array/object) part of the fingerprint: the fields an
+   *  in-place edit can change without bumping Material._version. */
+  _matNestedFingerprint(mat) {
+    const p = mat.procedural && typeof mat.procedural === "object" ? mat.procedural : null;
+    const e = mat.emissive, sc = mat.sheenColor, ss = mat.subsurfaceColor;
+    const pa = p?.colorA, pb = p?.colorB;
+    return [
+      e || null,
+      e?.[0],
+      e?.[1],
+      e?.[2],
+      sc || null,
+      sc?.[0],
+      sc?.[1],
+      sc?.[2],
+      ss || null,
+      ss?.[0],
+      ss?.[1],
+      ss?.[2],
+      mat.tex || null,
+      mat.normalMap || null,
+      p,
+      p?.type,
+      p?.scale,
+      p?.strength,
+      p?.detail,
+      p?.seed,
+      p?.contrast,
+      pa || null,
+      pa?.[0],
+      pa?.[1],
+      pa?.[2],
+      pb || null,
+      pb?.[0],
+      pb?.[1],
+      pb?.[2]
+    ];
+  }
+  /** Compare the nested fingerprint fields in place (no array alloc):
+   *  this runs per visible entity per frame on the batching path. */
+  _nestedMatches(mat, n2) {
+    const p = mat.procedural && typeof mat.procedural === "object" ? mat.procedural : null;
+    const e = mat.emissive, sc = mat.sheenColor, ss = mat.subsurfaceColor;
+    const pa = p?.colorA, pb = p?.colorB;
+    const eq = (a, b) => a === b || a !== a && b !== b;
+    return eq(e || null, n2[0]) && eq(e?.[0], n2[1]) && eq(e?.[1], n2[2]) && eq(e?.[2], n2[3]) && eq(sc || null, n2[4]) && eq(sc?.[0], n2[5]) && eq(sc?.[1], n2[6]) && eq(sc?.[2], n2[7]) && eq(ss || null, n2[8]) && eq(ss?.[0], n2[9]) && eq(ss?.[1], n2[10]) && eq(ss?.[2], n2[11]) && eq(mat.tex || null, n2[12]) && eq(mat.normalMap || null, n2[13]) && eq(p, n2[14]) && eq(p?.type, n2[15]) && eq(p?.scale, n2[16]) && eq(p?.strength, n2[17]) && eq(p?.detail, n2[18]) && eq(p?.seed, n2[19]) && eq(p?.contrast, n2[20]) && eq(pa || null, n2[21]) && eq(pa?.[0], n2[22]) && eq(pa?.[1], n2[23]) && eq(pa?.[2], n2[24]) && eq(pb || null, n2[25]) && eq(pb?.[0], n2[26]) && eq(pb?.[1], n2[27]) && eq(pb?.[2], n2[28]);
+  }
+  /** True when FS_FAST shades this material identically to FS_MESH:
+   *  no texture/normal-map/procedural and every extended Principled
+   *  field at its default (specular 0.5 / ior 1.5 give F0 = 0.04). */
+  _isSimpleMaterial(mat) {
+    return !mat.tex && !mat.normalMap && !mat.procedural && (mat.clearcoat ?? 0) <= 1e-3 && (mat.sheen ?? 0) <= 1e-3 && (mat.subsurface ?? 0) <= 1e-3 && (mat.transmission ?? 0) <= 1e-3 && (mat.anisotropy ?? 0) <= 1e-3 && Math.abs((mat.specular ?? 0.5) - 0.5) <= 1e-3 && Math.abs((mat.ior ?? 1.5) - 1.5) <= 1e-3;
+  }
+  /** Lazily compile the fast simple-material program (once). */
+  _fastProgram() {
+    if (!this._fastTried) {
+      this._fastTried = true;
+      if (!this._meshIsFallback && FS_FAST) {
+        this.pFast = this._compile(VS_MESH_BASIC, FS_FAST, "pbr-fast");
+      }
+    }
+    return this.pFast;
+  }
+  /** Short stable id for a batch-key string: batchMap keys stay tiny
+   *  (hashing a 200-char material key per entity per frame adds up). */
+  _matKeyId(key, entry, slot) {
+    if (key === null) {
+      if (entry) entry[slot] = null;
+      return null;
+    }
+    let id = this._matKeyIds?.get(key);
+    if (!id) {
+      id = "m" + ++this._matKeySeq;
+      (this._matKeyIds ?? (this._matKeyIds = /* @__PURE__ */ new Map())).set(key, id);
+    }
+    if (entry) entry[slot] = id;
+    return id;
+  }
+  _materialBatchKey(mat, full) {
+    const cacheable = mat && (typeof mat === "object" || typeof mat === "function");
+    let entry = null;
+    if (cacheable) {
+      entry = (this._matKeyCache ?? (this._matKeyCache = /* @__PURE__ */ new WeakMap())).get(mat);
+      const sameFp = (a, b) => a.length === b.length && a.every((v, i) => v === b[i] || v !== v && b[i] !== b[i]);
+      if (entry) {
+        const version = mat._version;
+        const trusted = entry.trusted && typeof version === "number" && version === entry.version;
+        if (trusted && this._nestedMatches(mat, entry.nested)) {
+          const hit = full ? entry.full : entry.legacy;
+          if (hit !== void 0) return hit;
+        } else if (!trusted && sameFp(entry.fp, this._matFingerprint(mat))) {
+          entry.version = version;
+          entry.nested = this._matNestedFingerprint(mat);
+          const hit = full ? entry.full : entry.legacy;
+          if (hit !== void 0) return hit;
+        } else {
+          entry = null;
+        }
+      }
+      if (!entry) {
+        entry = {
+          fp: this._matFingerprint(mat),
+          nested: this._matNestedFingerprint(mat),
+          version: mat._version,
+          // instanceof, not __fourMaterial: a spread clone carries the
+          // flag but its assignments never bump _version.
+          trusted: mat instanceof Material,
+          full: void 0,
+          legacy: void 0
+        };
+        this._matKeyCache.set(mat, entry);
+      }
+    }
+    const p = mat.procedural && typeof mat.procedural === "object" ? mat.procedural : null;
+    let proc = "";
+    if (p) {
+      const pa = p.colorA, pb = p.colorB;
+      proc = `${p.type}|${p.scale}|${p.strength}|${p.detail}|${p.seed}|${p.contrast}|${pa?.[0]},${pa?.[1]},${pa?.[2]}|${pb?.[0]},${pb?.[1]},${pb?.[2]}`;
+    } else if (mat.procedural) {
+      proc = "x";
+    }
+    const arr = (v, d) => v ? `${v[0]},${v[1]},${v[2]}` : d;
+    let key = `${num(mat.metallic, 0, 0, 1)}|${num(mat.roughness, 0.55, 0.02, 1)}|${arr(mat.emissive, "0,0,0")}|${num(mat.emissiveIntensity, 1, 0, 64)}|${mat.flat ? 1 : 0}|${isDoubleSided(mat) ? 1 : 0}|${proc}`;
+    if (!full) {
+      const extended = (mat.clearcoat ?? 0) > 1e-3 || (mat.sheen ?? 0) > 1e-3 || (mat.subsurface ?? 0) > 1e-3 || (mat.transmission ?? 0) > 1e-3 || (mat.anisotropy ?? 0) > 1e-3 || Math.abs((mat.specular ?? 0.5) - 0.5) > 1e-3 || Math.abs((mat.ior ?? 1.5) - 1.5) > 1e-3 || (mat.opacity ?? 1) < 0.999;
+      if (extended || mat.tex || mat.normalMap || proc && !this._procUniforms(this.pInst).length) key = null;
+      return this._matKeyId(key, entry, "legacy");
+    }
+    key += `|${num(mat.specular, 0.5, 0, 1)}|${num(mat.ior, 1.5, 1, 2.5)}|${num(mat.transmission, 0, 0, 1)}|${num(mat.clearcoat, 0, 0, 1)}|${num(mat.clearcoatRoughness, 0.03, 0, 1)}|${num(mat.sheen, 0, 0, 1)}|${num(mat.sheenRoughness, 0.5, 0, 1)}|${arr(mat.sheenColor, "1,1,1")}|${num(mat.subsurface, 0, 0, 1)}|${arr(mat.subsurfaceColor, "1,0.35,0.2")}|${num(mat.anisotropy, 0, 0, 1)}|${num(mat.opacity, 1, 0, 1)}|t${this._texId(mat.tex)}|n${this._texId(mat.normalMap)}|${num(mat.normalScale, 1, 0, 8)}`;
+    return this._matKeyId(key, entry, "full");
+  }
+  /** Decimated variant for dynamic-resolution shed, cached per source
+   *  geometry. Only used for small-on-screen geometry (see _lodGeo), so
+   *  the chunkier silhouette is sub-pixel at shed resolution. Returns
+   *  null when decimation gains nothing. */
+  _shedGeo(g, segs) {
+    let entry = (this._shedGeoCache ?? (this._shedGeoCache = /* @__PURE__ */ new WeakMap())).get(g);
+    if (!entry) {
+      entry = {};
+      this._shedGeoCache.set(g, entry);
+    }
+    if (entry[segs] === void 0) {
+      let d = null;
+      try {
+        d = decimate(g, segs);
+      } catch {
+        d = null;
+      }
+      entry[segs] = d && d.indices.length < g.indices.length * 0.75 ? d : null;
+    }
+    return entry[segs];
+  }
+  /** Weld-by-position variant (cube 24 verts -> 8, averaged normals):
+   *  vertex fetch dominates software rasterizers, and at shed
+   *  resolution small-on-screen geometry reads the same. Cached;
+   *  null when welding gains nothing. */
+  _weldGeo(g) {
+    let entry = (this._shedGeoCache ?? (this._shedGeoCache = /* @__PURE__ */ new WeakMap())).get(g);
+    if (!entry) {
+      entry = {};
+      this._shedGeoCache.set(g, entry);
+    }
+    if (entry.weld === void 0) {
+      entry.weld = null;
+      const pos = g.positions, nor = g.normals, uv = g.uvs;
+      const vCount = Math.floor(pos.length / 3);
+      if (vCount > 8 && nor?.length >= vCount * 3 && uv?.length >= vCount * 2) {
+        const map = /* @__PURE__ */ new Map();
+        const P = [], N = [], U = [], counts = [];
+        const remap2 = new Int32Array(vCount);
+        for (let i = 0; i < vCount; i++) {
+          const o = i * 3;
+          const key = Math.round(pos[o] * 4096) + "," + Math.round(pos[o + 1] * 4096) + "," + Math.round(pos[o + 2] * 4096);
+          let id = map.get(key);
+          if (id === void 0) {
+            id = counts.length;
+            map.set(key, id);
+            P.push(pos[o], pos[o + 1], pos[o + 2]);
+            N.push(nor[o], nor[o + 1], nor[o + 2]);
+            U.push(uv[i * 2], uv[i * 2 + 1]);
+            counts.push(1);
+          } else {
+            N[id * 3] += nor[o];
+            N[id * 3 + 1] += nor[o + 1];
+            N[id * 3 + 2] += nor[o + 2];
+            U[id * 2] += uv[i * 2];
+            U[id * 2 + 1] += uv[i * 2 + 1];
+            counts[id]++;
+          }
+          remap2[i] = id;
+        }
+        if (counts.length < vCount * 0.75) {
+          for (let i = 0; i < counts.length; i++) {
+            const l = Math.hypot(N[i * 3], N[i * 3 + 1], N[i * 3 + 2]) || 1;
+            N[i * 3] /= l;
+            N[i * 3 + 1] /= l;
+            N[i * 3 + 2] /= l;
+            U[i * 2] /= counts[i];
+            U[i * 2 + 1] /= counts[i];
+          }
+          const idx = [];
+          for (let i = 0; i + 2 < g.indices.length; i += 3) {
+            const a = remap2[g.indices[i]], b = remap2[g.indices[i + 1]], c = remap2[g.indices[i + 2]];
+            if (a !== b && b !== c && a !== c) idx.push(a, b, c);
+          }
+          if (idx.length >= 12) {
+            entry.weld = {
+              positions: new Float32Array(P),
+              normals: new Float32Array(N),
+              uvs: new Float32Array(U),
+              indices: counts.length > 65535 ? new Uint32Array(idx) : new Uint16Array(idx),
+              aabb: g.aabb
+            };
+          }
+        }
+      }
+    }
+    return entry.weld;
+  }
+  /** Geometry to draw for an entity: LOD pick shared by the per-entity
+   *  and batched paths so batching never changes triangle counts. */
+  _lodGeo(e, g, camPos, state) {
+    const scale = state.resolutionScale ?? 1;
+    if (scale <= 0.62 && state.lod !== false && g.indices?.length >= 36 && !(g.skinIndices && hasSkin(g) && this._rigOf(e)) && g.aabb) {
+      const radius2 = Math.max(g.aabb[1][0] - g.aabb[0][0], g.aabb[1][1] - g.aabb[0][1], g.aabb[1][2] - g.aabb[0][2]) * 0.5 * Math.max(Math.abs(e.scale[0]), Math.abs(e.scale[1]), Math.abs(e.scale[2]));
+      const dx = camPos[0] - e.world[12], dy = camPos[1] - e.world[13], dz = camPos[2] - e.world[14];
+      const far = radius2 * 3.968;
+      if (dx * dx + dy * dy + dz * dz > far * far) {
+        const shed = g.indices.length > 72 ? this._shedGeo(g, scale <= 0.35 ? 2 : scale <= 0.45 ? 3 : 4) : scale <= 0.45 ? this._weldGeo(g) : null;
+        if (shed) {
+          this.stats.lods++;
+          return shed;
+        }
+      }
+    }
+    if (state.lod === false || !g.lods?.length) return g;
+    const wantSkin = hasSkin(g) && !!this._rigOf(e);
+    if (wantSkin && !g.lods.some(hasSkin)) return g;
+    const radius = Math.max(g.aabb[1][0] - g.aabb[0][0], g.aabb[1][1] - g.aabb[0][1], g.aabb[1][2] - g.aabb[0][2]) * 0.5 * Math.max(Math.abs(e.scale[0]), Math.abs(e.scale[1]), Math.abs(e.scale[2]));
+    const lod = pickLod(g, radius, Math.hypot(camPos[0] - e.world[12], camPos[1] - e.world[13], camPos[2] - e.world[14]));
+    if (lod && !(wantSkin && !hasSkin(lod))) {
+      this.stats.lods++;
+      return lod;
+    }
+    return g;
+  }
+  /** Instanced VAO for a (representative) geometry, cached. The depth
+   *  VAO shares the instance-matrix buffer but binds no colour/normal/uv
+   *  attributes, so the shadow pass fetches only positions + matrices. */
+  _batchVAO(geo2) {
+    let cached = this.batchCache.get(geo2);
+    if (cached) return cached;
+    const gl = this.gl;
+    const base = this._geo(geo2);
+    if (!base) return null;
+    const vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
+    const sizes = [3, 3, 2];
+    for (let i = 0; i < 3; i++) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, base.bufs[i]);
+      gl.enableVertexAttribArray(i);
+      gl.vertexAttribPointer(i, sizes[i], gl.FLOAT, false, 0, 0);
+    }
+    const buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(16), gl.DYNAMIC_DRAW);
+    for (let i = 0; i < 4; i++) {
+      gl.enableVertexAttribArray(3 + i);
+      gl.vertexAttribPointer(3 + i, 4, gl.FLOAT, false, 64, i * 16);
+      gl.vertexAttribDivisor(3 + i, 1);
+    }
+    const cbuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, cbuf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(3), gl.DYNAMIC_DRAW);
+    gl.enableVertexAttribArray(7);
+    gl.vertexAttribPointer(7, 3, gl.FLOAT, false, 12, 0);
+    gl.vertexAttribDivisor(7, 1);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, base.bufs[3]);
+    gl.bindVertexArray(null);
+    const depthVao = gl.createVertexArray();
+    gl.bindVertexArray(depthVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, base.bufs[0]);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    for (let i = 0; i < 4; i++) {
+      gl.enableVertexAttribArray(3 + i);
+      gl.vertexAttribPointer(3 + i, 4, gl.FLOAT, false, 64, i * 16);
+      gl.vertexAttribDivisor(3 + i, 1);
+    }
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, base.bufs[3]);
+    gl.bindVertexArray(null);
+    cached = { vao, depthVao, buf, cbuf, bufCap: 16, cbufCap: 3 };
+    this.batchCache.set(geo2, cached);
+    return cached;
+  }
+  /** Fill grow-only scratch with instance matrices (+ colours when a
+   *  material is given) for batch items [{e, local}]. */
+  _fillInstances(items, mat) {
+    const needM = items.length * 16, needC = mat ? items.length * 3 : 0;
+    if (!this._batchScratch || this._batchScratch.m.length < needM || this._batchScratch.c.length < needC) {
+      this._batchScratch = {
+        m: new Float32Array(Math.max(needM, this._batchScratch?.m.length || 1024)),
+        c: new Float32Array(Math.max(needC, this._batchScratch?.c.length || 192))
+      };
+    }
+    const matrices = this._batchScratch.m.subarray(0, needM);
+    const colors = mat ? this._batchScratch.c.subarray(0, needC) : null;
+    const tmp = this._batchTmp ?? (this._batchTmp = new Float32Array(16));
+    for (let i = 0; i < items.length; i++) {
+      const { e, local } = items[i];
+      const base = items[i].color || mat?.color || [0.8, 0.8, 0.8];
+      if (local) {
+        m4.mul(tmp, e.world, local);
+        matrices.set(tmp, i * 16);
+      } else matrices.set(e.world, i * 16);
+      if (colors) {
+        const tint = e.userData?.tint;
+        if (Array.isArray(tint)) {
+          colors[i * 3] = base[0] * (tint[0] ?? 1);
+          colors[i * 3 + 1] = base[1] * (tint[1] ?? 1);
+          colors[i * 3 + 2] = base[2] * (tint[2] ?? 1);
+        } else {
+          const t = Number.isFinite(tint) ? tint : 1;
+          colors[i * 3] = base[0] * t;
+          colors[i * 3 + 1] = base[1] * t;
+          colors[i * 3 + 2] = base[2] * t;
+        }
+      }
+    }
+    return { matrices, colors };
+  }
+  /** Upload instance buffers, growing capacity only when needed
+   *  (bufferSubData in steady state instead of reallocating per batch). */
+  _uploadInstances(cached, matrices, colors) {
+    const gl = this.gl;
+    gl.bindBuffer(gl.ARRAY_BUFFER, cached.buf);
+    if (matrices.length > cached.bufCap) {
+      cached.bufCap = Math.max(matrices.length, cached.bufCap * 2);
+      gl.bufferData(gl.ARRAY_BUFFER, cached.bufCap * 4, gl.DYNAMIC_DRAW);
+    }
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, matrices);
+    if (colors) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, cached.cbuf);
+      if (colors.length > cached.cbufCap) {
+        cached.cbufCap = Math.max(colors.length, cached.cbufCap * 2);
+        gl.bufferData(gl.ARRAY_BUFFER, cached.cbufCap * 4, gl.DYNAMIC_DRAW);
+      }
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, colors);
+    }
+  }
+  _indexType(g) {
+    return g.indices instanceof Uint16Array ? this.gl.UNSIGNED_SHORT : this.gl.UNSIGNED_INT;
+  }
+  // ---------- skinning / rigs ----------
+  _rigOf(e) {
+    const rig = e.rig || e.mesh?.rig || null;
+    return rig && rig.skinMatrices && rig.skinMatrices.length >= 16 ? rig : null;
+  }
+  /** Set uSkinEnabled/uBones for one draw. Bones beyond the rig's count (and
+   *  beyond the 64-bone cap) upload as identity, so a stray index can never
+   *  collapse a vertex to the origin. */
+  _setSkin(prog, e, g) {
+    const rig = hasSkin(g) ? this._rigOf(e) : null;
+    if (!rig) {
+      if (this._skinOn?.get(prog)) {
+        this._u1(prog, "uSkinEnabled", 0);
+        this._skinOn.set(prog, false);
+      } else if (!this._skinOn?.has(prog)) {
+        this._u1(prog, "uSkinEnabled", 0);
+        (this._skinOn ?? (this._skinOn = /* @__PURE__ */ new Map())).set(prog, false);
+      }
+      return false;
+    }
+    if (!this._boneBuf) {
+      this._boneBuf = new Float32Array(MAX_SKIN_BONES * 16);
+      this._boneIdentity = new Float32Array(MAX_SKIN_BONES * 16);
+      for (let i = 0; i < MAX_SKIN_BONES; i++) {
+        const o = i * 16;
+        this._boneIdentity[o] = this._boneIdentity[o + 5] = this._boneIdentity[o + 10] = this._boneIdentity[o + 15] = 1;
+      }
+    }
+    const src = rig.skinMatrices;
+    const n2 = Math.min(src.length - src.length % 16, MAX_SKIN_BONES * 16);
+    this._boneBuf.set(this._boneIdentity);
+    this._boneBuf.set(src.subarray ? src.subarray(0, n2) : src.slice(0, n2));
+    const loc = this._loc(prog, "uBones[0]");
+    if (loc) this.gl.uniformMatrix4fv(loc, false, this._boneBuf);
+    this._u1(prog, "uSkinEnabled", 1);
+    (this._skinOn ?? (this._skinOn = /* @__PURE__ */ new Map())).set(prog, true);
+    return true;
+  }
+  /** AABB for frustum culling, or null to skip culling. Animated rigs use
+   *  rig.bounds (posed bounds, transformed by the entity world matrix); a
+   *  skinned entity without bounds is never culled — its static bind-pose
+   *  AABB would falsely cull limbs swung outside it. */
+  _cullAABB(scene, e) {
+    const rig = e.rig || e.mesh?.rig || null;
+    const b = rig?.bounds;
+    let lo, hi;
+    if (b && b.min && b.max && [b.min[0], b.min[1], b.min[2], b.max[0], b.max[1], b.max[2]].every(Number.isFinite)) {
+      lo = b.min;
+      hi = b.max;
+    } else if (rig && hasSkin(e.mesh?.geo)) {
+      return null;
+    } else {
+      const g = e.mesh?.geo;
+      if (!g?.aabb) return null;
+      lo = g.aabb[0];
+      hi = g.aabb[1];
+    }
+    const out = this._cullScratch ?? (this._cullScratch = [[0, 0, 0], [0, 0, 0]]);
+    const m = e.world;
+    const cx = (lo[0] + hi[0]) * 0.5, cy = (lo[1] + hi[1]) * 0.5, cz = (lo[2] + hi[2]) * 0.5;
+    const hx = (hi[0] - lo[0]) * 0.5, hy = (hi[1] - lo[1]) * 0.5, hz = (hi[2] - lo[2]) * 0.5;
+    const wx = m[0] * cx + m[4] * cy + m[8] * cz + m[12];
+    const wy = m[1] * cx + m[5] * cy + m[9] * cz + m[13];
+    const wz = m[2] * cx + m[6] * cy + m[10] * cz + m[14];
+    const ex = Math.abs(m[0]) * hx + Math.abs(m[4]) * hy + Math.abs(m[8]) * hz;
+    const ey = Math.abs(m[1]) * hx + Math.abs(m[5]) * hy + Math.abs(m[9]) * hz;
+    const ez = Math.abs(m[2]) * hx + Math.abs(m[6]) * hy + Math.abs(m[10]) * hz;
+    out[0][0] = wx - ex;
+    out[0][1] = wy - ey;
+    out[0][2] = wz - ez;
+    out[1][0] = wx + ex;
+    out[1][1] = wy + ey;
+    out[1][2] = wz + ez;
+    return out;
+  }
+  _texture(tex) {
+    if (!tex) return null;
+    const gl = this.gl;
+    let e = this.texCache.get(tex);
+    if (e && e.version === tex.version && e.tex) return e.tex;
+    if (!tex.ready || !tex.image) return null;
+    if (e) {
+      gl.deleteTexture(e.tex);
+    }
+    const t = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, tex.image);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    const wrap2 = tex.wrap === "repeat" ? gl.REPEAT : gl.CLAMP_TO_EDGE;
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrap2);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrap2);
+    this.texCache.set(tex, { tex: t, version: tex.version });
+    return t;
+  }
+  releaseTexture(tex) {
+    const e = this.texCache.get(tex);
+    if (!e) return;
+    this.gl.deleteTexture(e.tex);
+    this.texCache.delete(tex);
+  }
+  // ---------- lighting ----------
+  _collectLights(scene) {
+    const points = [];
+    let sun = null;
+    const ambient = [0, 0, 0];
+    for (const e of scene.entities.values()) {
+      if (!e.visible || !e.light) continue;
+      if (e.light.type === "sun") {
+        if (!sun) sun = e;
+      } else if (e.light.type === "point" || e.light.type === "spot") points.push(e);
+      else if (e.light.type === "ambient" || e.light.type === "hemisphere") {
+        ambient[0] += e.light.color[0] * e.light.intensity * 0.3;
+        ambient[1] += e.light.color[1] * e.light.intensity * 0.3;
+        ambient[2] += e.light.color[2] * e.light.intensity * 0.3;
+      }
+    }
+    points.sort((a, b) => b.light.intensity * (b.light.range || 1) - a.light.intensity * (a.light.range || 1));
+    return { sun, points: points.slice(0, MAX_LIGHTS), ambient };
+  }
+  _sun(scene, lights) {
+    if (lights.sun) {
+      const l = lights.sun.light;
+      const dir = m4.transformDir(lights.sun.world, l.direction);
+      return { dir: vnorm(dir), color: l.color, intensity: l.intensity, castShadow: l.castShadow };
+    }
+    return { dir: vnorm(scene.sky.sunDir || [-0.45, 0.85, 0.3]), color: scene.sky.sun || [1, 0.96, 0.88], intensity: scene.sky.sunIntensity ?? 2.2, castShadow: true };
+  }
+  _setLightUniforms(prog, scene, sun, points, state, ambient = [0, 0, 0]) {
+    const gl = this.gl;
+    this._u3(prog, "uSunDir", sun.dir);
+    this._u3(prog, "uSunColor", sun.color);
+    this._u1(prog, "uSunIntensity", sun.intensity);
+    const shed = (state.resolutionScale ?? 1) <= 0.62;
+    const deepShed = (state.resolutionScale ?? 1) <= 0.35;
+    const n2 = Math.min(points.length, deepShed ? 2 : shed ? 4 : MAX_LIGHTS);
+    const sc = this._lightScratch ?? (this._lightScratch = {
+      pos: new Float32Array(MAX_LIGHTS * 3),
+      col: new Float32Array(MAX_LIGHTS * 3),
+      par: new Float32Array(MAX_LIGHTS * 2),
+      pp: new Float32Array(MAX_PROBES * 3),
+      pc: new Float32Array(MAX_PROBES * 3),
+      pr: new Float32Array(MAX_PROBES)
+    });
+    const { pos, col, par } = sc;
+    pos.fill(0);
+    col.fill(0);
+    par.fill(0);
+    for (let i = 0; i < n2; i++) {
+      const e = points[i];
+      const p = m4.transformPoint(e.world, [0, 0, 0]);
+      pos[i * 3] = p[0];
+      pos[i * 3 + 1] = p[1];
+      pos[i * 3 + 2] = p[2];
+      const l = e.light;
+      col[i * 3] = l.color[0];
+      col[i * 3 + 1] = l.color[1];
+      col[i * 3 + 2] = l.color[2];
+      par[i * 2] = l.intensity;
+      par[i * 2 + 1] = l.range;
+    }
+    if (n2 > 0) {
+      let loc = this._loc(prog, "uPointPos[0]");
+      if (loc) gl.uniform3fv(loc, pos);
+      loc = this._loc(prog, "uPointColor[0]");
+      if (loc) gl.uniform3fv(loc, col);
+      loc = this._loc(prog, "uPointParam[0]");
+      if (loc) gl.uniform2fv(loc, par);
+    }
+    this._ui(prog, "uNumPoints", n2);
+    const probes = state.gi === false ? [] : scene._gi?.probes || [];
+    const pn = Math.min(probes.length, deepShed ? 2 : shed ? 4 : MAX_PROBES);
+    if (pn > 0) {
+      const { pp, pc, pr } = sc;
+      pp.fill(0);
+      pc.fill(0);
+      pr.fill(0);
+      for (let i = 0; i < pn; i++) {
+        pp[i * 3] = probes[i].pos[0];
+        pp[i * 3 + 1] = probes[i].pos[1];
+        pp[i * 3 + 2] = probes[i].pos[2];
+        pc[i * 3] = probes[i].color[0];
+        pc[i * 3 + 1] = probes[i].color[1];
+        pc[i * 3 + 2] = probes[i].color[2];
+        pr[i] = probes[i].radius;
+      }
+      let loc = this._loc(prog, "uProbePos[0]");
+      if (loc) gl.uniform3fv(loc, pp);
+      loc = this._loc(prog, "uProbeColor[0]");
+      if (loc) gl.uniform3fv(loc, pc);
+      loc = this._loc(prog, "uProbeRadius[0]");
+      if (loc) gl.uniform1fv(loc, pr);
+    }
+    this._ui(prog, "uNumProbes", pn);
+    this._u1(prog, "uGIStrength", state.giStrength ?? 0.85);
+    const amb = ambient;
+    this._u3(prog, "uSkyCol", [scene.sky.top[0] + amb[0], scene.sky.top[1] + amb[1], scene.sky.top[2] + amb[2]]);
+    this._u3(prog, "uGroundCol", [scene.sky.bottom[0] + amb[0] * 0.6, scene.sky.bottom[1] + amb[1] * 0.6, scene.sky.bottom[2] + amb[2] * 0.6]);
+  }
+  // ---------- shadow ----------
+  _renderShadow(scene, state, sun, camPos = [0, 0, 0]) {
+    const gl = this.gl;
+    if (!this.pDepth) return;
+    const size = state.shadowSize || 1024;
+    if (size !== this._shadowSize) {
+      this._shadowSize = size;
+      this._initShadow();
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.shadowFbo);
+    gl.viewport(0, 0, size, size);
+    gl.clear(gl.DEPTH_BUFFER_BIT);
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.LEQUAL);
+    gl.enable(gl.CULL_FACE);
+    gl.cullFace(gl.FRONT);
+    gl.useProgram(this.pDepth);
+    const center = this._shadowCenter || [0, 0, 0];
+    const ext = state.shadowExtent || 40;
+    const eye = [center[0] + sun.dir[0] * 70, center[1] + sun.dir[1] * 70, center[2] + sun.dir[2] * 70];
+    const view = M4(), proj = M4();
+    m4.lookAt(view, eye, center, [0, 1, 0]);
+    m4.ortho(proj, -ext, ext, -ext, ext, 1, 160);
+    m4.mul(this.shadowVP, proj, view);
+    this._um4(this.pDepth, "uLightVP", this.shadowVP);
+    const planes = frustumPlanes(this.shadowVP);
+    const instDepth = state.batching !== false ? this._instDepthProgram() : null;
+    const singles = [], groups = /* @__PURE__ */ new Map();
+    const canonMemo = /* @__PURE__ */ new Map();
+    for (const e of scene.entities.values()) {
+      if (!e.visible || !e.mesh?.geo) continue;
+      if (e.mesh.material?.castShadow === false) continue;
+      const aabb = this._cullAABB(scene, e);
+      if (aabb && !aabbInFrustum(planes, aabb[0], aabb[1])) continue;
+      const skinnedRig = hasSkin(e.mesh.geo) && !!this._rigOf(e);
+      if (!instDepth || skinnedRig) {
+        singles.push(e);
+        continue;
+      }
+      const casterGeo = this._lodGeo(e, e.mesh.geo, camPos, state);
+      let canon = canonMemo.get(casterGeo);
+      if (!canon) {
+        canon = this._canonical(casterGeo);
+        canonMemo.set(casterGeo, canon);
+      }
+      const mirrored = isMirrored(e.world);
+      const gkey = canon.key + (mirrored ? "|m" : "");
+      let group = groups.get(gkey);
+      if (!group) {
+        group = { geo: canon.geo, items: [], mirrored };
+        groups.set(gkey, group);
+      }
+      group.items.push({ e, local: canon.local });
+    }
+    for (const [key, group] of groups) {
+      if (group.items.length < 2) {
+        singles.push(group.items[0].e);
+        groups.delete(key);
+      }
+    }
+    let frontCW = false;
+    for (const e of singles) {
+      const mirrored = isMirrored(e.world);
+      if (mirrored !== frontCW) {
+        gl.frontFace(mirrored ? gl.CW : gl.CCW);
+        frontCW = mirrored;
+      }
+      this._um4(this.pDepth, "uModel", e.world);
+      this._setSkin(this.pDepth, e, e.mesh.geo);
+      const entry = this._geo(e.mesh.geo);
+      if (!entry) continue;
+      gl.bindVertexArray(entry.vao);
+      gl.drawElements(gl.TRIANGLES, entry.count, this._indexType(e.mesh.geo), 0);
+      this.stats.drawCalls++;
+    }
+    if (groups.size) {
+      gl.useProgram(instDepth);
+      this._um4(instDepth, "uLightVP", this.shadowVP);
+      for (const group of groups.values()) {
+        const entry = this._geo(group.geo);
+        const cached = entry && this._batchVAO(group.geo);
+        if (!cached) continue;
+        if (!!group.mirrored !== frontCW) {
+          gl.frontFace(group.mirrored ? gl.CW : gl.CCW);
+          frontCW = !!group.mirrored;
+        }
+        const { matrices } = this._fillInstances(group.items, null);
+        gl.bindVertexArray(cached.depthVao);
+        this._uploadInstances(cached, matrices, null);
+        gl.drawElementsInstanced(gl.TRIANGLES, entry.count, this._indexType(group.geo), 0, group.items.length);
+        this.stats.drawCalls++;
+        this.stats.instances += group.items.length;
+      }
+    }
+    gl.bindVertexArray(null);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.cullFace(gl.BACK);
+    gl.frontFace(gl.CCW);
+    this._shadowValid = true;
+  }
+  // ---------- main ----------
+  render(scene, cam, state = {}) {
+    const gl = this.gl;
+    if (!gl || this._lost || this._noGL) return;
+    for (let i = 0; i < 6; i++) {
+      gl.activeTexture(gl.TEXTURE0 + i);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+    }
+    gl.activeTexture(gl.TEXTURE0);
+    const canvas = this.canvas;
+    const W = canvas.width, H = canvas.height;
+    if (W < 2 || H < 2) return;
+    this.stats.drawCalls = 0;
+    this.stats.tris = 0;
+    this.stats.instances = 0;
+    this.stats.lods = 0;
+    this.stats.culled = 0;
+    scene.evaluate();
+    const scale = clamp(num(state.resolutionScale, 1, 0.25, 1), 0.25, 1);
+    const RW = Math.max(2, Math.floor(W * scale));
+    const RH = Math.max(2, Math.floor(H * scale));
+    this._ensureTargets(RW, RH, W, H, {
+      bloom: !!state.bloom,
+      ssao: !!state.ssao,
+      ssr: !!state.ssr,
+      // LDR intermediate for FXAA, and for the render-res composite +
+      // blit upscale whenever dynamic resolution is below canvas size.
+      ldr: !!state.fxaa || scale < 0.999,
+      fxaa: !!state.fxaa && scale < 0.999,
+      // Half-float scene target only above shed: at low scale bloom is
+      // already shed and RGBA8 writes/reads are far cheaper on
+      // software GPUs (HDR highlights clip, ACES still applies).
+      hdr: scale > 0.62
+    });
+    if (!this._targets) return;
+    for (let i = 0; i < 8; i++) {
+      gl.activeTexture(gl.TEXTURE0 + i);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+    }
+    gl.activeTexture(gl.TEXTURE0);
+    const t = this._targets;
+    const lights = this._collectLights(scene);
+    const sun = this._sun(scene, lights);
+    if (state.gi !== false && (this._giFrame++ % (state.giEvery || 4) === 0 || !scene._gi.probes.length)) scene.buildGI();
+    if (state.shadows) {
+      const every = Math.max(1, Math.floor(state.shadowEvery) || 1);
+      this._shadowFrame = (this._shadowFrame || 0) + 1;
+      if (!this._shadowValid || every === 1 || this._shadowFrame % every === 0) {
+        this._renderShadow(scene, state, sun, cam.pos);
+      }
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, t.scene.fbo);
+    const needNormal = !!(state.ssao || state.ssr);
+    gl.drawBuffers(needNormal ? [gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1] : [gl.COLOR_ATTACHMENT0, gl.NONE]);
+    gl.viewport(0, 0, RW, RH);
+    const bg = scene.background || [0.05, 0.06, 0.08];
+    gl.clearColor(bg[0], bg[1], bg[2], 1);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.LEQUAL);
+    gl.depthMask(true);
+    gl.disable(gl.BLEND);
+    gl.enable(gl.CULL_FACE);
+    gl.cullFace(gl.BACK);
+    gl.frontFace(gl.CCW);
+    gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.NONE]);
+    this._drawSky(scene, cam, sun, state, RW, RH);
+    gl.drawBuffers(needNormal ? [gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1] : [gl.COLOR_ATTACHMENT0, gl.NONE]);
+    this._drawMeshes(scene, cam, sun, lights, state);
+    gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.NONE]);
+    this._drawParticles(scene, cam, state);
+    this._drawLines(state.lines, cam);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    this._post(scene, cam, sun, state, t, RW, RH, W, H, scale);
+    if (state.paceFrames) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      const px = this._pacePx ?? (this._pacePx = new Uint8Array(4));
+      gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    }
+  }
+  _drawSky(scene, cam, sun, state, W, H) {
+    if (!this.pSky) this.pSky = this._compile(VS_SKY, FS_SKY, "sky");
+    if (!this.pSky || state.sky === false) return;
+    const gl = this.gl;
+    gl.depthMask(false);
+    gl.disable(gl.CULL_FACE);
+    gl.useProgram(this.pSky);
+    this._um4(this.pSky, "uInvVP", this._invVP || m4.invert(M4(), m4.mul(M4(), cam.proj, cam.view)));
+    this._u3(this.pSky, "uSkyTop", scene.sky.top);
+    this._u3(this.pSky, "uSkyBot", scene.sky.bottom);
+    this._u3(this.pSky, "uSunColor", sun.color);
+    this._u3(this.pSky, "uSunDir", sun.dir);
+    this._u1(this.pSky, "uSunI", sun.intensity);
+    this._u1(this.pSky, "uStars", scene.sky.stars || 0);
+    this._u1(this.pSky, "uTime", state.time || 0);
+    this._u1(this.pSky, "uSkyQuality", (state.resolutionScale ?? 1) <= 0.62 ? 1 : 0);
+    gl.bindVertexArray(this._postVAO);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.bindVertexArray(null);
+    gl.depthMask(true);
+    gl.enable(gl.CULL_FACE);
+    this.stats.drawCalls++;
+  }
+  _drawMeshes(scene, cam, sun, lights, state) {
+    const gl = this.gl;
+    const planes = frustumPlanes(m4.mul(M4(), cam.proj, cam.view));
+    const camPos = cam.pos;
+    const opaque = [], transparent = [], batchMap = /* @__PURE__ */ new Map();
+    const matKeyMemo = /* @__PURE__ */ new Map();
+    const canonMemo = /* @__PURE__ */ new Map();
+    const shed = (state.resolutionScale ?? 1) <= 0.62;
+    const instLegacyProg = state.batching !== false && shed ? this.pInst : null;
+    let instFullProg = null, instFullResolved = false;
+    const getInstFull = () => {
+      if (!instFullResolved) {
+        instFullResolved = true;
+        instFullProg = state.batching !== false ? this._instFullProgram() : null;
+      }
+      return instFullProg;
+    };
+    for (const e of scene.entities.values()) {
+      if (!e.visible || !e.mesh?.geo) continue;
+      const g = e.mesh.geo;
+      const aabb = this._cullAABB(scene, e);
+      if (aabb && state.culling !== false && !aabbInFrustum(planes, aabb[0], aabb[1])) {
+        this.stats.culled++;
+        continue;
+      }
+      const mat = e.mesh.material || {};
+      if (mat.transparent && mat.opacity < 0.999) {
+        transparent.push(e);
+        continue;
+      }
+      const skinnedRig = hasSkin(g) && !!this._rigOf(e);
+      let matKey = null, batchProg = null, batchFull = false;
+      if (!skinnedRig && (instLegacyProg || state.batching !== false)) {
+        let memo = matKeyMemo.get(mat);
+        if (!memo) {
+          memo = [void 0, void 0];
+          matKeyMemo.set(mat, memo);
+        }
+        if (instLegacyProg) {
+          if (memo[0] === void 0) memo[0] = this._materialBatchKey(mat, false);
+          matKey = memo[0];
+          if (matKey !== null) batchProg = instLegacyProg;
+        }
+        if (matKey === null && getInstFull()) {
+          if (memo[1] === void 0) memo[1] = this._materialBatchKey(mat, true);
+          matKey = memo[1];
+          if (matKey !== null) {
+            batchProg = instFullProg;
+            batchFull = true;
+          }
+        }
+      }
+      if (matKey !== null) {
+        const lodGeo = this._lodGeo(e, g, camPos, state);
+        let canon = canonMemo.get(lodGeo);
+        if (!canon) {
+          canon = this._canonical(lodGeo);
+          canonMemo.set(lodGeo, canon);
+        }
+        const d2 = shed ? (e.world[12] - camPos[0]) ** 2 + (e.world[13] - camPos[1]) ** 2 + (e.world[14] - camPos[2]) ** 2 : 0;
+        const mirrored = isMirrored(e.world);
+        const key = canon.key + "|" + (batchFull ? "F" : "L") + matKey + (mirrored ? "|m" : "");
+        let batch = batchMap.get(key);
+        if (!batch) {
+          batch = { geo: canon.geo, mat, items: [], mirrored, prog: batchProg, full: batchFull };
+          batchMap.set(key, batch);
+        }
+        batch.items.push({ e, local: canon.local, color: mat.color, lod: lodGeo !== g, d2 });
+      } else opaque.push(e);
+    }
+    for (const [key, batch] of batchMap) {
+      if (batch.items.length < 2) {
+        if (batch.items[0].lod) this.stats.lods--;
+        opaque.push(batch.items[0].e);
+        batchMap.delete(key);
+      }
+    }
+    const progFull = this._meshIsFallback ? this.pFallback : this.pMesh;
+    let progFast = null, fastResolved = false;
+    let currentProg = null;
+    const setupDone = /* @__PURE__ */ new Set();
+    const useProg = (prog, kind) => {
+      if (prog !== currentProg) {
+        gl.useProgram(prog);
+        currentProg = prog;
+      }
+      if (setupDone.has(prog)) return;
+      setupDone.add(prog);
+      this._um4(prog, "uView", cam.view);
+      this._um4(prog, "uProj", cam.proj);
+      if (kind === "fallback") {
+        this._u3(prog, "uSunDir", sun.dir);
+        this._u3(prog, "uSunColor", sun.color);
+        this._u1(prog, "uSunIntensity", sun.intensity);
+        this._u3(prog, "uSkyCol", scene.sky.top);
+        this._u3(prog, "uGroundCol", scene.sky.bottom);
+        return;
+      }
+      this._u3(prog, "uCamPos", camPos);
+      this._u1(prog, "uShadowEnabled", state.shadows ? 1 : 0);
+      this._ui(prog, "uShadowMap", 0);
+      if (kind === "full") {
+        this._ui(prog, "uTex", 1);
+        this._ui(prog, "uNormalMap", 2);
+      }
+      this._um4(prog, "uShadowVP", this.shadowVP);
+      this._u1(prog, "uShadowTexel", 1 / (this._shadowSize || 1024));
+      this._u1(prog, "uShadowQuality", (state.resolutionScale ?? 1) <= 0.62 ? 1 : 0);
+      this._u1(prog, "uShadeQuality", (state.resolutionScale ?? 1) <= 0.45 ? 1 : 0);
+      this._u1(prog, "uTime", state.time || 0);
+      this._setLightUniforms(prog, scene, sun, lights.points, state, lights.ambient);
+      if (state.shadows) {
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, this.shadowTex);
+      }
+    };
+    let boundTex = void 0, boundNmap = void 0, cullOff = false, frontCW = false;
+    const nmScratch = this._nmScratch ?? (this._nmScratch = new Float32Array(9));
+    const tintScratch = this._tintScratch ?? (this._tintScratch = [0, 0, 0]);
+    const drawEntity = (e) => {
+      const mesh = e.mesh, mat = mesh.material || {};
+      let g = this._lodGeo(e, mesh.geo, camPos, state);
+      if (mat.flat) g = this._flatGeo(g);
+      const entry = this._geo(g);
+      if (!entry) return;
+      const wantCullOff = isDoubleSided(mat);
+      if (wantCullOff !== cullOff) {
+        if (wantCullOff) gl.disable(gl.CULL_FACE);
+        else gl.enable(gl.CULL_FACE);
+        cullOff = wantCullOff;
+      }
+      const mirrored = isMirrored(e.world);
+      if (mirrored !== frontCW) {
+        gl.frontFace(mirrored ? gl.CW : gl.CCW);
+        frontCW = mirrored;
+      }
+      const baseColor = mat.color || [0.8, 0.8, 0.8];
+      const tint = e.userData?.tint;
+      let matColor = baseColor;
+      if (Array.isArray(tint)) {
+        tintScratch[0] = baseColor[0] * (tint[0] ?? 1);
+        tintScratch[1] = baseColor[1] * (tint[1] ?? 1);
+        tintScratch[2] = baseColor[2] * (tint[2] ?? 1);
+        matColor = tintScratch;
+      } else if (Number.isFinite(tint) && tint !== 1) {
+        tintScratch[0] = baseColor[0] * tint;
+        tintScratch[1] = baseColor[1] * tint;
+        tintScratch[2] = baseColor[2] * tint;
+        matColor = tintScratch;
+      }
+      if (!fastResolved && !this._meshIsFallback) {
+        fastResolved = true;
+        progFast = this._fastProgram();
+      }
+      const useFast = !!progFast && !(hasSkin(g) && this._rigOf(e)) && this._isSimpleMaterial(mat);
+      const prog = useFast ? progFast : progFull;
+      if (!this._meshIsFallback) {
+        useProg(prog, useFast ? "fast" : "full");
+        this._um4(prog, "uModel", e.world);
+        if (!useFast) this._setSkin(prog, e, g);
+        normalMatrix(e.world, nmScratch);
+        this._um3(prog, "uNormalMat", nmScratch);
+        this._u3(prog, "uMatColor", matColor);
+        this._u1(prog, "uMetallic", num(mat.metallic, 0, 0, 1));
+        this._u1(prog, "uRoughness", num(mat.roughness, 0.55, 0.02, 1));
+        this._u3(prog, "uEmissive", mat.emissive || [0, 0, 0]);
+        this._u1(prog, "uEmissiveI", num(mat.emissiveIntensity, 1, 0, 64));
+        if (useFast) {
+          this._u1(prog, "uOpacity", num(mat.opacity, 1, 0, 1));
+          gl.bindVertexArray(entry.vao);
+          gl.drawElements(gl.TRIANGLES, entry.count, this._indexType(g), 0);
+          this.stats.drawCalls++;
+          this.stats.tris += entry.count / 3;
+          return;
+        }
+        this._uploadProcedural(prog, mat);
+        this._uploadExtendedMaterial(prog, mat);
+        gl.activeTexture(gl.TEXTURE1);
+        const tex = this._texture(mat.tex);
+        this._u1(prog, "uTexEnabled", tex ? 1 : 0);
+        if (tex !== boundTex) {
+          gl.bindTexture(gl.TEXTURE_2D, tex);
+          boundTex = tex;
+        }
+        gl.activeTexture(gl.TEXTURE2);
+        const nmap = this._texture(mat.normalMap);
+        this._u1(prog, "uNormalEnabled", nmap ? 1 : 0);
+        this._u1(prog, "uNormalScale", num(mat.normalScale, 1, 0, 8));
+        if (nmap !== boundNmap) {
+          gl.bindTexture(gl.TEXTURE_2D, nmap);
+          boundNmap = nmap;
+        }
+        gl.bindVertexArray(entry.vao);
+        gl.drawElements(gl.TRIANGLES, entry.count, this._indexType(g), 0);
+        this.stats.drawCalls++;
+        this.stats.tris += entry.count / 3;
+      } else {
+        useProg(prog, "fallback");
+        this._um4(prog, "uModel", e.world);
+        this._setSkin(prog, e, g);
+        this._u3(prog, "uMatColor", matColor);
+        this._uploadProcedural(prog, mat);
+        gl.bindVertexArray(entry.vao);
+        gl.drawElements(gl.TRIANGLES, entry.count, this._indexType(g), 0);
+        this.stats.drawCalls++;
+        this.stats.tris += entry.count / 3;
+      }
+    };
+    for (const e of opaque) drawEntity(e);
+    if (batchMap.size) {
+      this._drawBatches(batchMap, scene, cam, sun, lights, state);
+      currentProg = null;
+      boundTex = void 0;
+      boundNmap = void 0;
+      cullOff = false;
+      frontCW = false;
+    }
+    if (transparent.length) {
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      gl.depthMask(false);
+      gl.disable(gl.CULL_FACE);
+      cullOff = true;
+      for (const e of transparent) drawEntity(e);
+      gl.depthMask(true);
+      gl.disable(gl.BLEND);
+      gl.enable(gl.CULL_FACE);
+    }
+    gl.frontFace(gl.CCW);
+    gl.bindVertexArray(null);
+    gl.activeTexture(gl.TEXTURE0);
+  }
+  _drawBatches(batchMap, scene, cam, sun, lights, state) {
+    const gl = this.gl;
+    if (!batchMap.size) return;
+    let currentProg = null;
+    const setupDone = /* @__PURE__ */ new Set();
+    const useProg = (prog, full) => {
+      if (prog !== currentProg) {
+        gl.useProgram(prog);
+        currentProg = prog;
+      }
+      if (setupDone.has(prog)) return;
+      setupDone.add(prog);
+      this._um4(prog, "uView", cam.view);
+      this._um4(prog, "uProj", cam.proj);
+      this._u3(prog, "uCamPos", cam.pos);
+      this._u1(prog, "uShadowEnabled", state.shadows ? 1 : 0);
+      this._um4(prog, "uShadowVP", this.shadowVP);
+      this._u1(prog, "uShadowTexel", 1 / (this._shadowSize || 1024));
+      this._u1(prog, "uShadowQuality", (state.resolutionScale ?? 1) <= 0.62 ? 1 : 0);
+      this._u1(prog, "uShadeQuality", (state.resolutionScale ?? 1) <= 0.45 ? 1 : 0);
+      this._ui(prog, "uShadowMap", 0);
+      if (full) {
+        this._ui(prog, "uTex", 1);
+        this._ui(prog, "uNormalMap", 2);
+        this._u1(prog, "uTime", state.time || 0);
+      }
+      if (state.shadows) {
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, this.shadowTex);
+      }
+      this._setLightUniforms(prog, scene, sun, lights.points, state, lights.ambient);
+    };
+    gl.enable(gl.CULL_FACE);
+    gl.frontFace(gl.CCW);
+    let cullOff = false, frontCW = false;
+    for (const batch of batchMap.values()) {
+      const items = batch.items;
+      if (!items.length) continue;
+      if ((state.resolutionScale ?? 1) <= 0.62 && items.length > 64) {
+        items.sort((a, b) => a.d2 - b.d2);
+      }
+      const mat = batch.mat;
+      const geo2 = mat.flat ? this._flatGeo(batch.geo) : batch.geo;
+      const entry = this._geo(geo2);
+      const cached = entry && this._batchVAO(geo2);
+      if (!cached) continue;
+      const prog = batch.prog, full = batch.full;
+      if (!prog) continue;
+      useProg(prog, full);
+      this._u1(prog, "uMetallic", num(mat.metallic, 0, 0, 1));
+      this._u1(prog, "uRoughness", num(mat.roughness, 0.55, 0.02, 1));
+      this._u3(prog, "uEmissive", mat.emissive || [0, 0, 0]);
+      this._u1(prog, "uEmissiveI", num(mat.emissiveIntensity, 1, 0, 64));
+      this._uploadProcedural(prog, mat);
+      if (full) {
+        this._uploadExtendedMaterial(prog, mat);
+        gl.activeTexture(gl.TEXTURE1);
+        const tex = this._texture(mat.tex);
+        this._u1(prog, "uTexEnabled", tex ? 1 : 0);
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.activeTexture(gl.TEXTURE2);
+        const nmap = this._texture(mat.normalMap);
+        this._u1(prog, "uNormalEnabled", nmap ? 1 : 0);
+        this._u1(prog, "uNormalScale", num(mat.normalScale, 1, 0, 8));
+        gl.bindTexture(gl.TEXTURE_2D, nmap);
+      }
+      const wantCullOff = isDoubleSided(mat);
+      if (wantCullOff !== cullOff) {
+        if (wantCullOff) gl.disable(gl.CULL_FACE);
+        else gl.enable(gl.CULL_FACE);
+        cullOff = wantCullOff;
+      }
+      const mirrored = !!batch.mirrored;
+      if (mirrored !== frontCW) {
+        gl.frontFace(mirrored ? gl.CW : gl.CCW);
+        frontCW = mirrored;
+      }
+      const { matrices, colors } = this._fillInstances(items, mat);
+      gl.bindVertexArray(cached.vao);
+      this._uploadInstances(cached, matrices, colors);
+      gl.drawElementsInstanced(gl.TRIANGLES, entry.count, this._indexType(geo2), 0, items.length);
+      this.stats.drawCalls++;
+      this.stats.instances += items.length;
+      this.stats.tris += entry.count / 3 * items.length;
+    }
+    if (cullOff) gl.enable(gl.CULL_FACE);
+    if (frontCW) gl.frontFace(gl.CCW);
+    gl.bindVertexArray(null);
+    gl.activeTexture(gl.TEXTURE0);
+  }
+  /** Free a particle system's GPU buffers (also pruned automatically in
+   *  _drawParticles when a system leaves the scene). */
+  releaseParticles(sys) {
+    const e = this.partCache?.get(sys);
+    if (!e) return;
+    this.gl?.deleteVertexArray(e.vao);
+    this.gl?.deleteBuffer(e.buf);
+    this.partCache.delete(sys);
+  }
+  _drawParticles(scene, cam, state) {
+    const gl = this.gl;
+    const systems = scene.particleSystems || [];
+    if (this.partCache.size > systems.length) {
+      const live = new Set(systems);
+      for (const sys of [...this.partCache.keys()]) {
+        if (!live.has(sys)) this.releaseParticles(sys);
+      }
+    }
+    if (!systems.some((sys) => sys.alive)) {
+      this.stats.particles = 0;
+      return;
+    }
+    if (!this.pPart) this.pPart = this._compile(VS_PART, FS_PART, "particles");
+    if (!this.pPart) return;
+    let total = 0;
+    gl.enable(gl.BLEND);
+    gl.depthMask(false);
+    gl.disable(gl.CULL_FACE);
+    gl.useProgram(this.pPart);
+    this._um4(this.pPart, "uView", cam.view);
+    this._um4(this.pPart, "uProj", cam.proj);
+    this._u3(this.pPart, "uRight", [cam.view[0], cam.view[4], cam.view[8]]);
+    this._u3(this.pPart, "uUp", [cam.view[1], cam.view[5], cam.view[9]]);
+    let blendMode = null;
+    for (const sys of systems) {
+      if (!sys.alive) continue;
+      const mode = sys.blend === "alpha" || sys.blend === "normal" ? "alpha" : "additive";
+      if (mode !== blendMode) {
+        if (mode === "alpha") gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+        else gl.blendFunc(gl.ONE, gl.ONE);
+        blendMode = mode;
+      }
+      let e = this.partCache.get(sys);
+      if (!e) {
+        const vao = gl.createVertexArray();
+        gl.bindVertexArray(vao);
+        gl.bindBuffer(gl.ARRAY_BUFFER, this._corners);
+        gl.enableVertexAttribArray(0);
+        gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+        const buf = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+        gl.bufferData(gl.ARRAY_BUFFER, sys.data.byteLength, gl.DYNAMIC_DRAW);
+        gl.enableVertexAttribArray(1);
+        gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 32, 0);
+        gl.vertexAttribDivisor(1, 1);
+        gl.enableVertexAttribArray(2);
+        gl.vertexAttribPointer(2, 4, gl.FLOAT, false, 32, 12);
+        gl.vertexAttribDivisor(2, 1);
+        gl.enableVertexAttribArray(3);
+        gl.vertexAttribPointer(3, 1, gl.FLOAT, false, 32, 28);
+        gl.vertexAttribDivisor(3, 1);
+        gl.bindVertexArray(null);
+        e = { vao, buf, cap: sys.data.length };
+        this.partCache.set(sys, e);
+      }
+      gl.bindVertexArray(e.vao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, e.buf);
+      const need = sys.alive * 8;
+      if (need > e.cap) {
+        e.cap = Math.max(need, e.cap * 2);
+        gl.bufferData(gl.ARRAY_BUFFER, e.cap * 4, gl.DYNAMIC_DRAW);
+      }
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, sys.data.subarray(0, need));
+      gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, sys.alive);
+      gl.bindVertexArray(null);
+      total += sys.alive;
+      this.stats.drawCalls++;
+    }
+    gl.depthMask(true);
+    gl.disable(gl.BLEND);
+    this.stats.particles = total;
+  }
+  _drawLines(flat, cam) {
+    if (!flat || flat.length < 10) return;
+    if (!this.pLines) this.pLines = this._compile(VS_LINES, FS_LINES, "lines");
+    if (!this.pLines) return;
+    const gl = this.gl;
+    const verts = flat.length / 10;
+    if (!this._lineVAO) {
+      this._lineVAO = gl.createVertexArray();
+      this._lineBuf = gl.createBuffer();
+      gl.bindVertexArray(this._lineVAO);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this._lineBuf);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 40, 0);
+      gl.enableVertexAttribArray(1);
+      gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 40, 12);
+      gl.bindVertexArray(null);
+    }
+    gl.bindBuffer(gl.ARRAY_BUFFER, this._lineBuf);
+    const bytes = flat.length * 4;
+    if (bytes > this._lineCap) {
+      gl.bufferData(gl.ARRAY_BUFFER, bytes, gl.DYNAMIC_DRAW);
+      this._lineCap = bytes;
+    }
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, flat);
+    gl.useProgram(this.pLines);
+    this._um4(this.pLines, "uView", cam.view);
+    this._um4(this.pLines, "uProj", cam.proj);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.bindVertexArray(this._lineVAO);
+    gl.drawArrays(gl.LINES, 0, verts);
+    gl.bindVertexArray(null);
+    gl.disable(gl.BLEND);
+    this.stats.drawCalls++;
+  }
+  // ---------- post ----------
+  _post(scene, cam, sun, state, t, RW, RH, W, H, scale = 1) {
+    const gl = this.gl;
+    gl.disable(gl.DEPTH_TEST);
+    gl.disable(gl.BLEND);
+    gl.disable(gl.CULL_FACE);
+    gl.depthMask(false);
+    if (!this.pComposite) {
+      try {
+        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, t.scene.fbo);
+        gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+        gl.blitFramebuffer(0, 0, RW, RH, 0, 0, W, H, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
+        gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+      } catch {
+      }
+      gl.depthMask(true);
+      return;
+    }
+    const quad = () => {
+      gl.bindVertexArray(this._postVAO);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      this.stats.drawCalls++;
+    };
+    let bloomTex = null;
+    if (state.bloom && this.pBright && this.pBlur && t.bloomA && t.bloomB) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, t.bloomA.fbo);
+      gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
+      gl.viewport(0, 0, t.bloomA.w, t.bloomA.h);
+      gl.useProgram(this.pBright);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, t.scene.tex);
+      this._ui(this.pBright, "uTex", 0);
+      this._u1(this.pBright, "uThreshold", state.bloomThreshold ?? 0.75);
+      quad();
+      const blur = (src, dst, dx, dy) => {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, dst.fbo);
+        gl.viewport(0, 0, dst.w, dst.h);
+        gl.useProgram(this.pBlur);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, src.tex);
+        this._ui(this.pBlur, "uTex", 0);
+        this._u2(this.pBlur, "uDir", [dx / src.w, dy / src.h]);
+        quad();
+      };
+      blur(t.bloomA, t.bloomB, 1, 0);
+      blur(t.bloomB, t.bloomA, 0, 1);
+      if ((state.bloomBlurPasses ?? 4) > 2) {
+        blur(t.bloomA, t.bloomB, 1.5, 0);
+        blur(t.bloomB, t.bloomA, 0, 1.5);
+      }
+      bloomTex = t.bloomA.tex;
+    }
+    let ssaoTex = null;
+    if (state.ssao) {
+      if (!this.pSSAO) this.pSSAO = this._compile(VS_POST, FS_SSAO, "ssao");
+      if (!this.pSSAOBlur) this.pSSAOBlur = this._compile(VS_POST, FS_SSAO_BLUR, "ssao-blur");
+    }
+    if (state.ssao && this.pSSAO && this.pSSAOBlur && t.ssao && t.ssaoB && t.scene.normal) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, t.ssao.fbo);
+      gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
+      gl.viewport(0, 0, t.ssao.w, t.ssao.h);
+      gl.useProgram(this.pSSAO);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, t.scene.depth);
+      this._ui(this.pSSAO, "uDepth", 0);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, t.scene.normal);
+      this._ui(this.pSSAO, "uNormal", 1);
+      this._um4(this.pSSAO, "uInvProj", this._invProj || m4.invert(M4(), cam.proj));
+      this._u2(this.pSSAO, "uTexel", [1 / t.ssao.w, 1 / t.ssao.h]);
+      this._u1(this.pSSAO, "uRadius", state.ssaoRadius ?? 1.4);
+      if (!this._kernelUploaded?.has(this.pSSAO)) {
+        const kernel = this._ssaoKernel || (this._ssaoKernel = makeSSAOKernel());
+        const kl = this._loc(this.pSSAO, "uKernel[0]");
+        if (kl) gl.uniform3fv(kl, kernel);
+        (this._kernelUploaded ?? (this._kernelUploaded = /* @__PURE__ */ new Set())).add(this.pSSAO);
+      }
+      quad();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, t.ssaoB.fbo);
+      gl.viewport(0, 0, t.ssaoB.w, t.ssaoB.h);
+      gl.useProgram(this.pSSAOBlur);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, t.ssao.tex);
+      this._ui(this.pSSAOBlur, "uTex", 0);
+      this._u2(this.pSSAOBlur, "uTexel", [1 / t.ssaoB.w, 1 / t.ssaoB.h]);
+      quad();
+      ssaoTex = t.ssaoB.tex;
+    }
+    let ssrTex = null;
+    if (state.ssr && !this.pSSR) this.pSSR = this._compile(VS_POST, FS_SSR, "ssr");
+    if (state.ssr && this.pSSR && t.ssr && t.scene.normal) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, t.ssr.fbo);
+      gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
+      gl.viewport(0, 0, t.ssr.w, t.ssr.h);
+      gl.useProgram(this.pSSR);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, t.scene.tex);
+      this._ui(this.pSSR, "uScene", 0);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, t.scene.depth);
+      this._ui(this.pSSR, "uDepth", 1);
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D, t.scene.normal);
+      this._ui(this.pSSR, "uNormal", 2);
+      this._um4(this.pSSR, "uProj", cam.proj);
+      this._um4(this.pSSR, "uInvProj", this._invProj || m4.invert(M4(), cam.proj));
+      this._u3(this.pSSR, "uCamPos", cam.pos);
+      this._u1(this.pSSR, "uMaxDist", state.ssrDistance ?? 22);
+      this._u1(this.pSSR, "uTime", state.time || 0);
+      quad();
+      ssrTex = t.ssr.tex;
+    }
+    if (state.fxaa && !this.pFXAA) this.pFXAA = this._compile(VS_POST, FS_FXAA, "fxaa");
+    const useFxaa = !!(state.fxaa && this.pFXAA && t.ldr);
+    const toLdr = !!(t.ldr && (useFxaa || scale < 0.999));
+    gl.bindFramebuffer(gl.FRAMEBUFFER, toLdr ? t.ldr.fbo : null);
+    if (toLdr) gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
+    gl.viewport(0, 0, toLdr ? RW : W, toLdr ? RH : H);
+    gl.useProgram(this.pComposite);
+    const bind = (unit, tex, name) => {
+      gl.activeTexture(gl.TEXTURE0 + unit);
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      this._ui(this.pComposite, name, unit);
+    };
+    bind(0, t.scene.tex, "uScene");
+    bind(1, t.scene.depth, "uDepth");
+    bind(2, bloomTex || t.scene.tex, "uBloom");
+    bind(3, ssaoTex || t.scene.tex, "uSSAO");
+    bind(4, ssrTex || t.scene.tex, "uSSR");
+    const vp = m4.mul(M4(), cam.proj, cam.view);
+    const invVP = m4.invert(M4(), vp);
+    this._invVP = invVP;
+    this._um4(this.pComposite, "uInvVP", invVP);
+    this._u3(this.pComposite, "uCamPos", cam.pos);
+    this._u3(this.pComposite, "uSunDir", sun.dir);
+    this._u3(this.pComposite, "uSunColor", sun.color);
+    this._u3(this.pComposite, "uFogColor", scene.fog.color);
+    this._u1(this.pComposite, "uFogDensity", num(scene.fog.density, 6e-3, 0, 1) * (state.fogScale ?? 1));
+    this._u1(this.pComposite, "uBloomStrength", bloomTex ? num(state.bloomStrength, 0.85, 0, 4) : 0);
+    this._u1(this.pComposite, "uSSAOStrength", ssaoTex ? num(state.ssaoStrength, 0.7, 0, 1) : 0);
+    this._u1(this.pComposite, "uSSRStrength", ssrTex ? num(state.ssrStrength, 0.5, 0, 2) : 0);
+    this._u1(this.pComposite, "uVolumetric", state.volumetric ? num(state.volumetricStrength, 1, 0, 2) : 0);
+    this._u1(this.pComposite, "uVignette", num(state.vignette, 0.28, 0, 1));
+    this._u1(this.pComposite, "uGrain", num(state.grain, 0.015, 0, 0.2));
+    this._u1(this.pComposite, "uChromatic", num(state.chromatic, 0, 0, 0.02));
+    this._u1(this.pComposite, "uExposure", num(state.exposure, 1, 0.1, 4));
+    this._u1(this.pComposite, "uTime", state.time || 0);
+    this._u1(this.pComposite, "uCompositeQuality", scale <= 0.62 ? 1 : 0);
+    quad();
+    const blitPresent = (src) => {
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, src.fbo);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+      gl.blitFramebuffer(0, 0, src.w, src.h, 0, 0, W, H, gl.COLOR_BUFFER_BIT, gl.LINEAR);
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+      this.stats.drawCalls++;
+    };
+    if (useFxaa && scale < 0.999 && t.fxaa) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, t.fxaa.fbo);
+      gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
+      gl.viewport(0, 0, RW, RH);
+      gl.useProgram(this.pFXAA);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, t.ldr.tex);
+      this._ui(this.pFXAA, "uTex", 0);
+      this._u2(this.pFXAA, "uTexel", [1 / RW, 1 / RH]);
+      quad();
+      blitPresent(t.fxaa);
+    } else if (useFxaa) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.viewport(0, 0, W, H);
+      gl.useProgram(this.pFXAA);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, t.ldr.tex);
+      this._ui(this.pFXAA, "uTex", 0);
+      this._u2(this.pFXAA, "uTexel", [1 / W, 1 / H]);
+      quad();
+    } else if (toLdr) {
+      blitPresent(t.ldr);
+    }
+    gl.bindVertexArray(null);
+    gl.depthMask(true);
+  }
+  dispose() {
+    this.canvas.removeEventListener("webglcontextlost", this._onLost);
+    this.canvas.removeEventListener("webglcontextrestored", this._onRestored);
+    const gl = this.gl;
+    this._lost = true;
+    if (!gl) return;
+    for (const e of this.vaoCache.values()) {
+      gl.deleteVertexArray(e.vao);
+      for (const b of e.bufs) gl.deleteBuffer(b);
+    }
+    for (const e of this.texCache.values()) gl.deleteTexture(e.tex);
+    for (const e of this.batchCache.values()) {
+      gl.deleteVertexArray(e.vao);
+      if (e.depthVao) gl.deleteVertexArray(e.depthVao);
+      gl.deleteBuffer(e.buf);
+      gl.deleteBuffer(e.cbuf);
+    }
+    for (const e of this.partCache.values()) {
+      gl.deleteVertexArray(e.vao);
+      gl.deleteBuffer(e.buf);
+    }
+    for (const p of [this.pMesh, this.pFallback, this.pFast, this.pInst, this.pInstFull, this.pDepth, this.pInstDepth, this.pPart, this.pSky, this.pLines, this.pBright, this.pBlur, this.pSSAO, this.pSSAOBlur, this.pSSR, this.pComposite, this.pFXAA]) {
+      if (p) gl.deleteProgram(p);
+    }
+    if (this._targets) for (const k of Object.keys(this._targets)) this._freeTarget(this._targets[k]);
+    if (this.shadowTex) gl.deleteTexture(this.shadowTex);
+    if (this.shadowFbo) gl.deleteFramebuffer(this.shadowFbo);
+    if (this._postVAO) gl.deleteVertexArray(this._postVAO);
+    if (this._corners) gl.deleteBuffer(this._corners);
+    if (this._lineVAO) gl.deleteVertexArray(this._lineVAO);
+    if (this._lineBuf) gl.deleteBuffer(this._lineBuf);
+    this.vaoCache.clear();
+    this.texCache.clear();
+    this.batchCache.clear();
+    this.partCache.clear();
+    this._targets = null;
+    this._targetKey = null;
+    this.shadowTex = null;
+    this.shadowFbo = null;
+    this._postVAO = null;
+    this._corners = null;
+    this._lineVAO = null;
+    this._lineBuf = null;
+    this._lineCap = 0;
+    this.pMesh = this.pFallback = this.pFast = this.pInst = this.pInstFull = null;
+    this.pDepth = this.pInstDepth = this.pPart = this.pSky = this.pLines = null;
+    this.pBright = this.pBlur = this.pSSAO = this.pSSAOBlur = null;
+    this.pSSR = this.pComposite = this.pFXAA = null;
+  }
+};
+function vnorm(v) {
+  const l = Math.hypot(v[0], v[1], v[2]) || 1;
+  return [v[0] / l, v[1] / l, v[2] / l];
+}
+function normalMatrix(m, out) {
+  const a = m[0], b = m[1], c = m[2];
+  const d = m[4], e = m[5], f = m[6];
+  const g = m[8], h = m[9], i = m[10];
+  const A = e * i - f * h, B = f * g - d * i, C = d * h - e * g;
+  let det = a * A + b * B + c * C;
+  if (Math.abs(det) < 1e-9) det = 1;
+  const id = 1 / det;
+  out[0] = A * id;
+  out[1] = (c * h - b * i) * id;
+  out[2] = (b * f - c * e) * id;
+  out[3] = B * id;
+  out[4] = (a * i - c * g) * id;
+  out[5] = (c * d - a * f) * id;
+  out[6] = C * id;
+  out[7] = (b * g - a * h) * id;
+  out[8] = (a * e - b * d) * id;
+  return out;
+}
+function makeSSAOKernel() {
+  const k = new Float32Array(16 * 3);
+  for (let i = 0; i < 16; i++) {
+    let x = Math.random() * 2 - 1, y = Math.random() * 2 - 1, z = Math.random();
+    const l = Math.hypot(x, y, z) || 1;
+    x /= l;
+    y /= l;
+    z /= l;
+    const scale = i < 4 ? 0.15 : 0.35 + Math.random() * 0.65;
+    k[i * 3] = x * scale;
+    k[i * 3 + 1] = y * scale;
+    k[i * 3 + 2] = z * scale;
+  }
+  return k;
+}
 
 // src/constraints.js
 var CONSTRAINT_TYPES = Object.freeze([
@@ -5670,6 +6436,13 @@ var Constraints = Object.freeze({
 
 // src/scene.js
 var NEXT_ID = 1;
+function scaleVec(v) {
+  return vec3(v, [1, 1, 1], -1e6, 1e6).map((s) => {
+    if (s === 0) return 1e-4;
+    const mag = Math.min(1e6, Math.max(1e-4, Math.abs(s)));
+    return s < 0 ? -mag : mag;
+  });
+}
 var Entity = class {
   constructor(props = {}) {
     this.id = NEXT_ID++;
@@ -5677,7 +6450,7 @@ var Entity = class {
     this.parent = props.parent ?? null;
     this.position = vec3(props.position, [0, 0, 0]);
     this.rotation = quatNorm(props.rotation, [0, 0, 0, 1]);
-    this.scale = vec3(props.scale, [1, 1, 1], 1e-4, 1e6);
+    this.scale = scaleVec(props.scale);
     this.visible = props.visible !== false;
     this.collection = props.collection ? String(props.collection) : null;
     this.mesh = props.mesh || null;
@@ -5712,7 +6485,7 @@ var Entity = class {
     return this._rotation;
   }
   set scale(v) {
-    this._scale = vec3(v, [1, 1, 1], 1e-4, 1e6);
+    this._scale = scaleVec(v);
     this._dirty = true;
   }
   get scale() {
@@ -6256,6 +7029,23 @@ var segEnds = (pos, hh) => [
   [pos[0], pos[1] - hh, pos[2]],
   [pos[0], pos[1] + hh, pos[2]]
 ];
+function extentsInto(b, out) {
+  if (b.shape === "box") {
+    out[0] = b.half[0];
+    out[1] = b.half[1];
+    out[2] = b.half[2];
+  } else if (b.shape === "capsule") {
+    out[0] = b.radius;
+    out[1] = b.halfHeight + b.radius;
+    out[2] = b.radius;
+  } else {
+    out[0] = b.radius;
+    out[1] = b.radius;
+    out[2] = b.radius;
+  }
+  return out;
+}
+var _ext = [0, 0, 0];
 function closestOnSegment(p, a, b) {
   const ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
   const t = clamp2(dot([p[0] - a[0], p[1] - a[1], p[2] - a[2]], ab) / (dot(ab, ab) || 1), 0, 1);
@@ -6398,7 +7188,7 @@ var Body = class {
     if (this.vel[0] || this.vel[1] || this.vel[2]) this.wake();
   }
   get aabb() {
-    const r = this.shape === "sphere" ? [this.radius, this.radius, this.radius] : this.shape === "capsule" ? [this.radius, this.halfHeight + this.radius, this.radius] : this.half;
+    const r = this.shape === "box" ? this.half : this.shape === "capsule" ? [this.radius, this.halfHeight + this.radius, this.radius] : [this.radius, this.radius, this.radius];
     return [
       [this.pos[0] - r[0], this.pos[1] - r[1], this.pos[2] - r[2]],
       [this.pos[0] + r[0], this.pos[1] + r[1], this.pos[2] + r[2]]
@@ -6406,9 +7196,10 @@ var Body = class {
   }
   applyImpulse(imp) {
     if (!this.dynamic || !imp) return;
-    this.vel[0] = clampMag(this.vel[0] + clampMag(finite(imp[0], 0)) * this.invMass);
-    this.vel[1] = clampMag(this.vel[1] + clampMag(finite(imp[1], 0)) * this.invMass);
-    this.vel[2] = clampMag(this.vel[2] + clampMag(finite(imp[2], 0)) * this.invMass);
+    const v = vec32(imp);
+    this.vel[0] = clampMag(this.vel[0] + v[0] * this.invMass);
+    this.vel[1] = clampMag(this.vel[1] + v[1] * this.invMass);
+    this.vel[2] = clampMag(this.vel[2] + v[2] * this.invMass);
     this.sleeping = false;
   }
   wake() {
@@ -6418,7 +7209,8 @@ var Body = class {
   // Force applied over dt seconds (default: one 60 Hz tick).
   applyForce(force, dt = 1 / 60) {
     if (!force || !Number.isFinite(dt) || dt <= 0) return;
-    this.applyImpulse([finite(force[0], 0) * dt, finite(force[1], 0) * dt, finite(force[2], 0) * dt]);
+    const f = vec32(force);
+    this.applyImpulse([clampMag(f[0] * dt), clampMag(f[1] * dt), clampMag(f[2] * dt)]);
   }
   contains(p) {
     if (!p) return false;
@@ -6458,6 +7250,9 @@ var Body = class {
     this.angularDamping = clamp2(finite(this.angularDamping, 0.12), 0, 1);
     this.layer = layerBits(this.layer, 1);
     this.mask = layerBits(this.mask, ALL_LAYERS);
+    if (this.shape !== "box" && this.shape !== "capsule" && this.shape !== "sphere") this.shape = "sphere";
+    this.sleepSpeed = Number.isFinite(this.sleepSpeed) && this.sleepSpeed >= 0 ? this.sleepSpeed : null;
+    this.sleepTime = Number.isFinite(this.sleepTime) && this.sleepTime >= 0 ? this.sleepTime : null;
     if (!this.dynamic) this.sleeping = false;
   }
 };
@@ -6512,6 +7307,9 @@ var PhysicsWorld = class {
     if (dt <= 0) return;
     this.iterations = Math.round(clamp2(finite(this.iterations, 4), 1, 12));
     this.cellSize = Math.min(1e6, Math.max(0.5, finite(this.cellSize, 5)));
+    this.sleepSpeed = Math.max(0, finite(this.sleepSpeed, 0.03));
+    this.sleepTime = Math.max(0, finite(this.sleepTime, 0.6));
+    this.sleepWakeSpeed = Math.max(0, finite(this.sleepWakeSpeed, 0.3));
     if (!Array.isArray(this.bodies)) this.bodies = [];
     if (!Array.isArray(this.events)) this.events = [];
     const g = vec32(this.gravity, [0, GRAV, 0]);
@@ -6521,11 +7319,15 @@ var PhysicsWorld = class {
       if (!b.dynamic) continue;
       if (b.sleeping) {
         if (g[1] > -0.01) continue;
-        const [lo, hi] = b.aabb;
+        extentsInto(b, _ext);
+        const loX = b.pos[0] - _ext[0], hiX = b.pos[0] + _ext[0];
+        const loY = b.pos[1] - _ext[1];
+        const loZ = b.pos[2] - _ext[2], hiZ = b.pos[2] + _ext[2];
         const supported = this.bodies.some((o) => {
           if (o === b || o.isTrigger || !canCollide(b, o)) return false;
-          const [olo, ohi] = o.aabb;
-          return ohi[1] >= lo[1] - 0.1 && ohi[1] <= lo[1] + 0.05 && olo[0] <= hi[0] - 0.01 && ohi[0] >= lo[0] + 0.01 && olo[2] <= hi[2] - 0.01 && ohi[2] >= lo[2] + 0.01;
+          extentsInto(o, _ext);
+          const oTop = o.pos[1] + _ext[1];
+          return oTop >= loY - 0.1 && oTop <= loY + 0.05 && o.pos[0] - _ext[0] <= hiX - 0.01 && o.pos[0] + _ext[0] >= loX + 0.01 && o.pos[2] - _ext[2] <= hiZ - 0.01 && o.pos[2] + _ext[2] >= loZ + 0.01;
         });
         if (supported) continue;
         b.wake();
@@ -6610,10 +7412,10 @@ var PhysicsWorld = class {
       this._pairs.push([p, q]);
     };
     for (const b of this.bodies) {
-      const [lo, hi] = b.aabb;
-      const x0 = Math.floor(lo[0] / cs), x1 = Math.floor(hi[0] / cs);
-      const y0 = Math.floor(lo[1] / cs), y1 = Math.floor(hi[1] / cs);
-      const z0 = Math.floor(lo[2] / cs), z1 = Math.floor(hi[2] / cs);
+      extentsInto(b, _ext);
+      const x0 = Math.floor((b.pos[0] - _ext[0]) / cs), x1 = Math.floor((b.pos[0] + _ext[0]) / cs);
+      const y0 = Math.floor((b.pos[1] - _ext[1]) / cs), y1 = Math.floor((b.pos[1] + _ext[1]) / cs);
+      const z0 = Math.floor((b.pos[2] - _ext[2]) / cs), z1 = Math.floor((b.pos[2] + _ext[2]) / cs);
       if (Math.abs(x0) > 1e9 || Math.abs(x1) > 1e9 || Math.abs(y0) > 1e9 || Math.abs(y1) > 1e9 || Math.abs(z0) > 1e9 || Math.abs(z1) > 1e9 || (x1 - x0 + 1) * (y1 - y0 + 1) * (z1 - z0 + 1) > 512) {
         large.push(b);
         continue;
@@ -6633,7 +7435,8 @@ var PhysicsWorld = class {
   }
   // Returns {n, pen} with n pointing a -> b, or null when separated.
   _penetration(a, b) {
-    const sa = a.shape, sb = b.shape;
+    const sa = a.shape === "box" || a.shape === "capsule" ? a.shape : "sphere";
+    const sb = b.shape === "box" || b.shape === "capsule" ? b.shape : "sphere";
     if (sa === "sphere" && sb === "sphere") {
       const d2 = [b.pos[0] - a.pos[0], b.pos[1] - a.pos[1], b.pos[2] - a.pos[2]];
       const dist2 = len3(d2), r2 = a.radius + b.radius;
@@ -6812,8 +7615,8 @@ var PhysicsWorld = class {
         if (!hits.length || t < hits[0].distance) hits[0] = hit;
       } else if (!byBody.has(body) || t < byBody.get(body).distance) byBody.set(body, hit);
     };
-    for (const b of this.bodies) {
-      if (!b.pos?.every(Number.isFinite) || !Number.isFinite(b.radius) || !b.half?.every(Number.isFinite)) continue;
+    for (const b of Array.isArray(this.bodies) ? this.bodies : []) {
+      if (!b || !b.pos?.every(Number.isFinite) || !Number.isFinite(b.radius) || !b.half?.every(Number.isFinite)) continue;
       if (((b.layer ?? 1) & mask) === 0) continue;
       if (opts?.includeTriggers === false && b.isTrigger) continue;
       if (typeof opts?.filter === "function" && !safeFilter(opts.filter, b)) continue;
@@ -7075,7 +7878,7 @@ var CharacterController = class {
     const blend = 1 - Math.exp(-k * h);
     this.velocity[0] += (desired[0] - this.velocity[0]) * blend;
     this.velocity[2] += (desired[2] - this.velocity[2]) * blend;
-    this.velocity[1] = Math.max(this.velocity[1] + this.gravity * h, -50);
+    this.velocity[1] = clamp2(this.velocity[1] + this.gravity * h, -50, Math.max(50, this.jumpSpeed));
     this.position[0] += this.velocity[0] * h;
     this.position[1] += this.velocity[1] * h;
     this.position[2] += this.velocity[2] * h;
@@ -8527,6 +9330,7 @@ var Engine = class {
     this.quality = name;
     this.preset = { ...PRESETS[name] };
     this._qualityLocked = true;
+    this._drsPrimed = false;
     this._postOverrides = {};
     this._baseScale = this.preset.resolutionScale;
     this._scale = this._baseScale;
@@ -8961,6 +9765,10 @@ var Engine = class {
   }
   _renderFrame() {
     if (this._disposed) return;
+    if (this.adaptive && !this._qualityLocked && this.gpu?.software && !this._drsPrimed) {
+      this._drsPrimed = true;
+      if (this._resScale > 0.4) this._resScale = 0.4;
+    }
     this.updateCamera();
     if (this._contextLost || this.renderer.noGL || this.renderer.lost) {
       if (this.hud) this.hud.update(this._stats, this.quality, this._resScale);
@@ -8978,9 +9786,11 @@ var Engine = class {
     const p = this.preset;
     const st = this._stateScratch || (this._stateScratch = { shake: { amount: 0, offset: [0, 0, 0] } });
     st.shadows = this.shadows;
-    st.shadowSize = p.shadowSize;
+    st.shadowSize = this._resScale <= 0.35 ? Math.min(p.shadowSize, 256) : this._resScale <= 0.45 ? Math.min(p.shadowSize, 512) : this._resScale <= 0.62 ? Math.min(p.shadowSize, 1024) : p.shadowSize;
     st.shadowExtent = 42;
-    st.bloom = this.bloom;
+    st.shadowEvery = this._resScale <= 0.35 ? 4 : this._resScale <= 0.5 ? 2 : 1;
+    st.bloomBlurPasses = this._resScale <= 0.62 ? 2 : 4;
+    st.bloom = this.bloom && (this._postOverrides?.bloom === true || this._resScale > 0.42);
     st.bloomStrength = p.bloomStrength;
     st.bloomThreshold = p.bloomThreshold;
     st.ssao = this.ssao && (this._postOverrides?.ssao === true || this._resScale > 0.62);
@@ -8988,11 +9798,11 @@ var Engine = class {
     st.ssaoRadius = 1.4;
     st.ssr = this.ssr && (this._postOverrides?.ssr === true || this._resScale > 0.7);
     st.ssrStrength = 0.35;
-    st.volumetric = this.volumetric;
+    st.volumetric = this.volumetric && (this._postOverrides?.volumetric === true || this._resScale > 0.62);
     st.volumetricStrength = p.volumetricStrength;
-    st.fxaa = this.fxaa;
+    st.fxaa = this.fxaa && (this._postOverrides?.fxaa === true || this._resScale > 0.42);
     st.gi = this.gi;
-    st.giEvery = p.giEvery;
+    st.giEvery = this._resScale <= 0.35 ? Math.max(p.giEvery, 16) : this._resScale <= 0.45 ? Math.max(p.giEvery, 8) : p.giEvery;
     st.giStrength = p.giStrength;
     st.exposure = this.exposure;
     st.vignette = p.vignette;
@@ -9004,6 +9814,7 @@ var Engine = class {
     st.timeScale = this._timeScale;
     st.hitStop = this._hitStopRemaining > 0;
     st.lines = this.lines?.length ? this.lines : null;
+    st.paceFrames = !!(this.gpu?.software && this.adaptive && !this._qualityLocked && this._resScale <= 0.62);
     st.culling = true;
     st.batching = true;
     st.lod = true;
@@ -9019,20 +9830,22 @@ var Engine = class {
   _measure(dt) {
     this._frameAcc += dt;
     this._frameCount++;
-    if (this._frameAcc >= 0.5 && (this._frameCount >= 5 || this._frameAcc / this._frameCount > 0.25)) {
+    if (this._frameAcc >= 0.4 && (this._frameCount >= 4 || this._frameAcc / this._frameCount > 0.2)) {
       const avg = this._frameAcc / this._frameCount;
       this._fps = 1 / Math.max(avg, 1e-4);
       this._frameAcc = 0;
       this._frameCount = 0;
       if (!this.adaptive || this._qualityLocked) return;
       const now = performance.now();
-      if (this._fps < 45 && this._resScale > 0.41 && now - this._lastAdjust > 900) {
-        const step = this._fps < 10 ? 0.25 : this._fps < 25 ? 0.15 : 0.1;
-        this._resScale = Math.max(0.4, this._resScale - step);
+      const severe = this._fps < 10;
+      const floor = this._fps < 5 ? 0.18 : this._fps < 10 ? 0.25 : this._fps < 20 ? 0.3 : 0.4;
+      if (this._fps < 45 && this._resScale > floor + 0.01 && now - this._lastAdjust > (severe ? 250 : 900)) {
+        const step = this._fps < 5 ? 1 : severe ? 0.25 : this._fps < 25 ? 0.15 : 0.1;
+        this._resScale = Math.max(floor, this._resScale - step);
         this._lastAdjust = now;
         this.log(`Dynamic resolution: ${this._resScale.toFixed(2)}x (fps ${Math.round(this._fps)})`);
-      } else if (this._fps > 57 && this._resScale < this._baseScale && now - this._lastAdjust > 2200) {
-        this._resScale = Math.min(this._baseScale, this._resScale + 0.05);
+      } else if (this._fps > 57 && this._resScale < this._baseScale && now - this._lastAdjust > 1400) {
+        this._resScale = Math.min(this._baseScale, this._resScale + (this._resScale < 0.5 ? 0.1 : 0.05));
         this._lastAdjust = now;
       }
     }
@@ -11837,6 +12650,7 @@ var BASE = {
   geo: geometry_exports,
   quat,
   GENERATORS,
+  withFlatNormals,
   Vector3,
   Color,
   Camera,
@@ -11990,5 +12804,6 @@ export {
   sphereHit,
   transformGeometry,
   updateConstraints,
-  voronoiTexture
+  voronoiTexture,
+  withFlatNormals
 };

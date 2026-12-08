@@ -37,6 +37,7 @@
     "build": "node scripts/build.mjs",
     "test": "node tests/torture-test.mjs",
     "test:unit": "node tests/unit.mjs",
+    "test:all": "node tests/unit.mjs && node tests/torture-test.mjs",
     "shots": "node scripts/screenshots.mjs",
     "bench": "node scripts/benchmark.mjs",
     "mcp": "node mcp/server.js",
@@ -46,7 +47,6 @@
   "keywords": [
     "threejs",
     "webgl",
-    "webgpu",
     "3d",
     "engine",
     "gamedev",
@@ -68,11 +68,11 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/NinjaSin150/four.js.git"
+    "url": "git+https://github.com/NinjaSin150/Four.js.git"
   },
-  "homepage": "https://github.com/NinjaSin150/four.js#readme",
+  "homepage": "https://ninjasin150.github.io/Four.js/examples/",
   "bugs": {
-    "url": "https://github.com/NinjaSin150/four.js/issues"
+    "url": "https://github.com/NinjaSin150/Four.js/issues"
   },
   "publishConfig": {
     "access": "public"

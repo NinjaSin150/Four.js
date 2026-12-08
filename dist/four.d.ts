@@ -732,6 +732,7 @@ export declare const geo: {
   GENERATORS: Record<string, () => GeometryData>;
 };
 export declare const GENERATORS: Record<string, () => GeometryData>;
+export declare function withFlatNormals(g: GeometryData): GeometryData;
 export declare const DEMOS: string[];
 export declare function buildDemo(engine: Engine, name: string): void;
 

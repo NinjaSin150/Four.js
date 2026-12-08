@@ -23,7 +23,25 @@
 <div class="hint">← → / A D to steer · SPACE to restart</div>
 <script type="module">
   // Local vendor copy for offline benchmarks, CDN fallback for the published repo.
+  // NOTE: vendor/three.module.js imports vendor/three.core.js — both files are
+  // part of the loaded payload (scripts/benchmark.mjs counts both).
   const THREE = await import('./vendor/three.module.js').catch(() => import('https://unpkg.com/three@0.187.0/build/three.module.js'));
+
+  // Benchmark protocol (scripts/benchmark.mjs): ?bench=1&scenario=game|characters&seed=N
+  // Primary scenario = general creative scene (Neon Drift), identical spec to
+  // game-four.html. Secondary flagship scenario = 100 animated characters.
+  const params = new URLSearchParams(location.search);
+  const BENCH = params.has('bench');
+  const SCENARIO = params.get('scenario') || 'game';
+  let rngState = (Number(params.get('seed')) || 1234) >>> 0;
+  const rng = () => { // mulberry32 — identical sequence in game-four.html
+    rngState = (rngState + 0x6D2B79F5) >>> 0;
+    let t = rngState;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const rand = BENCH ? rng : Math.random;
 
   const canvas = document.getElementById('c');
   const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance' });
@@ -59,104 +77,281 @@
 
   const mat = (color, emissive, intensity, metalness = 0.4, roughness = 0.3) =>
     new THREE.MeshStandardMaterial({ color, emissive, emissiveIntensity: intensity, metalness, roughness });
-  const neonCyan = mat(0x03151a, 0x19e6ff, 2.6, 0.3, 0.25);
-  const neonPink = mat(0x1a0310, 0xff1f99, 2.4, 0.3, 0.25);
-  const asphalt = new THREE.MeshStandardMaterial({ color: 0x05050a, metalness: 0.45, roughness: 0.16 });
-  const tower = new THREE.MeshStandardMaterial({ color: 0x0a0916, metalness: 0.3, roughness: 0.5 });
-  const shipMat = mat(0x062029, 0x1ad9ff, 2.0, 0.6, 0.2);
 
-  const road = new THREE.Mesh(new THREE.PlaneGeometry(15, 180), asphalt);
-  road.rotation.x = -Math.PI / 2;
-  road.receiveShadow = true;
-  road.position.set(0, 0, -50);
-  scene.add(road);
-  for (const x of [-7.2, 7.2]) {
-    const strip = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.12, 180), neonCyan);
-    strip.position.set(x, 0.12, -50);
-    scene.add(strip);
-    for (let i = 0; i < 12; i++) {
-      const h = 4 + ((i * 7) % 9);
-      const b = new THREE.Mesh(new THREE.BoxGeometry(4, h, 9), tower);
-      b.position.set(x + (x > 0 ? 4 : -4), h / 2, 12 - i * 16);
-      b.castShadow = true; b.receiveShadow = true;
-      scene.add(b);
-      const w = new THREE.Mesh(new THREE.BoxGeometry(0.12, 1.6, 0.5), i % 2 ? neonPink : neonCyan);
-      w.position.set(x + (x > 0 ? 1.9 : -1.9), 2.2, 12 - i * 16);
-      scene.add(w);
-    }
-  }
-
-  const ship = new THREE.Mesh(new THREE.ConeGeometry(0.42, 0.85, 24), shipMat);
-  ship.rotation.x = -Math.PI / 2;
-  ship.position.set(0, 0.65, 4);
-  ship.castShadow = true;
-  scene.add(ship);
-  const ring = new THREE.Mesh(new THREE.TorusGeometry(0.55, 0.05, 8, 24), neonCyan);
-  ring.rotation.x = Math.PI / 2;
-  ring.position.set(0, 0.65, 4.1);
-  scene.add(ring);
-
-  const gates = [];
-  for (let i = 0; i < 10; i++) {
-    const left = new THREE.Mesh(new THREE.BoxGeometry(6, 3.2, 0.7), neonPink);
-    const right = new THREE.Mesh(new THREE.BoxGeometry(6, 3.2, 0.7), neonPink);
-    left.position.set(-6, 1.6, -200);
-    right.position.set(6, 1.6, -200);
-    scene.add(left, right);
-    gates.push({ left, right, x: 0, gap: 2.3, z: -200, active: false });
-  }
-  const orbs = [];
-  for (let i = 0; i < 16; i++) {
-    const e = new THREE.Mesh(new THREE.IcosahedronGeometry(0.3, 1), neonCyan);
-    e.position.set(0, 1.1, -200);
-    scene.add(e);
-    orbs.push({ e, z: -200, active: false });
-  }
-
-  const scoreEl = document.getElementById('score');
-  const speedEl = document.getElementById('speed');
-  const bestEl = document.getElementById('best');
-  const overEl = document.getElementById('over');
-  const finalEl = document.getElementById('final');
-  const keys = new Set();
-  let score = 0, best = 0, speed = 16, t = 0, spawnT = 0.6, orbT = 0.9, alive = true, steer = 0;
   let fps = 60, frames = 0, acc = 0;
+  let update = () => {};
+  let gameStats = () => ({});
 
-  addEventListener('keydown', (e) => { keys.add(e.code); if (e.code === 'Space') { e.preventDefault(); restart(); } });
-  addEventListener('keyup', (e) => keys.delete(e.code));
-  document.getElementById('restart').addEventListener('click', restart);
+  function exposeBench(sceneInfo) {
+    window.__BENCH = {
+      engine: 'three',
+      scenario: SCENARIO,
+      skipped: false,
+      reason: null,
+      scene: sceneInfo,
+      canvas: () => ({
+        width: canvas.width, height: canvas.height,
+        devicePixelRatio: window.devicePixelRatio || 1,
+        pixelRatio: renderer.getPixelRatio(),
+      }),
+      gpu: () => {
+        try {
+          const gl = renderer.getContext();
+          const ext = gl.getExtension('WEBGL_debug_renderer_info');
+          return ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
+        } catch { return null; }
+      },
+      // Collect rAF deltas + renderer.info stats for the measured window.
+      measure(durationMs) {
+        return new Promise((resolve) => {
+          const frameMs = [], drawCalls = [], tris = [];
+          let last = null, start = null;
+          const tick = (now) => {
+            if (start === null) { start = now; last = now; requestAnimationFrame(tick); return; }
+            frameMs.push(now - last);
+            last = now;
+            drawCalls.push(renderer.info.render.calls);
+            tris.push(renderer.info.render.triangles);
+            if (now - start < durationMs) requestAnimationFrame(tick);
+            else resolve({ frameMs, drawCalls, tris, heapBytes: performance.memory?.usedJSHeapSize || null });
+          };
+          requestAnimationFrame(tick);
+        });
+      },
+    };
+    window.__READY = true;
+  }
+
+  if (SCENARIO === 'characters') buildCharacters();
+  else buildGame();
+
+  // ---- Secondary flagship scenario: 100 animated characters ----
+  // Grouped rigid-bone meshes (10 shared-geometry boxes per character), not
+  // SkinnedMesh: a skinned character is 1 draw call with GPU bone textures,
+  // a grouped character is 10 draw calls with CPU matrix updates — different
+  // techniques. Grouped mirrors a rigid-part fighter rig; if Four.js's
+  // fighter turns out to be skinned/instanced, this comparison is
+  // technique-vs-technique and must be labeled as such. No InstancedMesh:
+  // manual instancing is exactly the optimisation Four.js claims to automate.
+  function buildCharacters() {
+    camera.position.set(0, 9, 20);
+    camera.lookAt(0, 1.2, -8);
+    const asphalt = new THREE.MeshStandardMaterial({ color: 0x05050a, metalness: 0.45, roughness: 0.16 });
+    const ground = new THREE.Mesh(new THREE.PlaneGeometry(60, 60), asphalt);
+    ground.rotation.x = -Math.PI / 2;
+    ground.position.set(0, 0, -10);
+    ground.receiveShadow = true;
+    scene.add(ground);
+
+    const bodyMat = mat(0x0a1420, 0x19e6ff, 0.7, 0.3, 0.4);
+    const limbMat = mat(0x140a18, 0xff1f99, 0.7, 0.3, 0.4);
+    const box = new THREE.BoxGeometry(1, 1, 1); // shared by every part
+    const part = (parent, material, x, y, z, sx, sy, sz) => {
+      const m = new THREE.Mesh(box, material);
+      m.position.set(x, y, z);
+      m.scale.set(sx, sy, sz);
+      m.castShadow = true;
+      parent.add(m);
+      return m;
+    };
+    const characters = [];
+    for (let i = 0; i < 100; i++) {
+      const root = new THREE.Group();
+      root.position.set((i % 10 - 4.5) * 2.2, 0, -Math.floor(i / 10) * 2.4);
+      part(root, bodyMat, 0, 1.05, 0, 0.55, 0.7, 0.32);       // torso
+      part(root, bodyMat, 0, 1.62, 0, 0.34, 0.34, 0.34);      // head
+      const limbs = [];
+      for (const side of [-1, 1]) {
+        const arm = new THREE.Group(); arm.position.set(side * 0.36, 1.32, 0); root.add(arm);
+        part(arm, limbMat, 0, -0.22, 0, 0.16, 0.44, 0.16);    // upper arm
+        part(arm, limbMat, 0, -0.58, 0.06, 0.13, 0.36, 0.13); // forearm
+        const leg = new THREE.Group(); leg.position.set(side * 0.16, 0.72, 0); root.add(leg);
+        part(leg, limbMat, 0, -0.2, 0, 0.2, 0.4, 0.2);        // thigh
+        part(leg, limbMat, 0, -0.56, -0.04, 0.15, 0.36, 0.15); // shin
+        limbs.push({ arm, leg, side });
+      }
+      scene.add(root);
+      characters.push({ root, limbs, phase: i * 0.37 });
+    }
+    let t = 0;
+    update = (dt) => {
+      t += dt;
+      for (const c of characters) {
+        const swing = Math.sin(t * 6 + c.phase) * 0.7;
+        c.root.position.y = Math.abs(Math.sin(t * 6 + c.phase)) * 0.08;
+        for (const { arm, leg, side } of c.limbs) {
+          arm.rotation.x = swing * side;
+          leg.rotation.x = -swing * side;
+        }
+      }
+    };
+    exposeBench({
+      characters: 100, partsPerCharacter: 10, meshes: 1001, materials: 3, lights: 9,
+      camera: { pos: [0, 9, 20], lookAt: [0, 1.2, -8], fov: 62 },
+      note: 'Three.js grouped rigid-bone characters (not SkinnedMesh, no InstancedMesh). Technique-vs-technique if Four.js fighter is skinned/instanced.',
+    });
+  }
+
+  // ---- Primary scenario: Neon Drift general creative scene ----
+  // Identical spec to game-four.html: 89 meshes, 5 materials, 9 lights,
+  // same camera, same seeded spawn sequence. Shared geometries (idiomatic
+  // Three.js); no InstancedMesh — manual instancing is the optimisation
+  // Four.js claims to automate, so applying it here would hide the claim.
+  function buildGame() {
+    const neonCyan = mat(0x03151a, 0x19e6ff, 2.6, 0.3, 0.25);
+    const neonPink = mat(0x1a0310, 0xff1f99, 2.4, 0.3, 0.25);
+    const asphalt = new THREE.MeshStandardMaterial({ color: 0x05050a, metalness: 0.45, roughness: 0.16 });
+    const tower = new THREE.MeshStandardMaterial({ color: 0x0a0916, metalness: 0.3, roughness: 0.5 });
+    const shipMat = mat(0x062029, 0x1ad9ff, 2.0, 0.6, 0.2);
+    const box = new THREE.BoxGeometry(1, 1, 1);
+    const boxMesh = (material, x, y, z, sx, sy, sz) => {
+      const m = new THREE.Mesh(box, material);
+      m.position.set(x, y, z);
+      m.scale.set(sx, sy, sz);
+      scene.add(m);
+      return m;
+    };
+
+    const road = new THREE.Mesh(new THREE.PlaneGeometry(15, 180), asphalt);
+    road.rotation.x = -Math.PI / 2;
+    road.receiveShadow = true;
+    road.position.set(0, 0, -50);
+    scene.add(road);
+    for (const x of [-7.2, 7.2]) {
+      boxMesh(neonCyan, x, 0.12, -50, 0.12, 0.12, 180);
+      for (let i = 0; i < 12; i++) {
+        const h = 4 + ((i * 7) % 9);
+        const b = boxMesh(tower, x + (x > 0 ? 4 : -4), h / 2, 12 - i * 16, 4, h, 9);
+        b.castShadow = true; b.receiveShadow = true;
+        boxMesh(i % 2 ? neonPink : neonCyan, x + (x > 0 ? 1.9 : -1.9), 2.2, 12 - i * 16, 0.12, 1.6, 0.5);
+      }
+    }
+
+    const ship = new THREE.Mesh(new THREE.ConeGeometry(0.42, 0.85, 24), shipMat);
+    ship.rotation.x = -Math.PI / 2;
+    ship.position.set(0, 0.65, 4);
+    scene.add(ship);
+    const ring = new THREE.Mesh(new THREE.TorusGeometry(0.55, 0.05, 8, 24), neonCyan);
+    ring.rotation.x = Math.PI / 2;
+    ring.position.set(0, 0.65, 4.1);
+    scene.add(ring);
+
+    const gates = [];
+    for (let i = 0; i < 10; i++) {
+      const left = boxMesh(neonPink, -6, 1.6, -200, 6, 3.2, 0.7);
+      const right = boxMesh(neonPink, 6, 1.6, -200, 6, 3.2, 0.7);
+      gates.push({ left, right, x: 0, gap: 2.3, z: -200, active: false });
+    }
+    const orbs = [];
+    const orbGeo = new THREE.IcosahedronGeometry(0.3, 1);
+    for (let i = 0; i < 16; i++) {
+      const e = new THREE.Mesh(orbGeo, neonCyan);
+      e.position.set(0, 1.1, -200);
+      scene.add(e);
+      orbs.push({ e, z: -200, active: false });
+    }
+
+    const scoreEl = document.getElementById('score');
+    const speedEl = document.getElementById('speed');
+    const bestEl = document.getElementById('best');
+    const overEl = document.getElementById('over');
+    const finalEl = document.getElementById('final');
+    const keys = new Set();
+    let score = 0, best = 0, speed = 16, t = 0, spawnT = 0.6, orbT = 0.9, alive = true, steer = 0;
+
+    addEventListener('keydown', (e) => { keys.add(e.code); if (e.code === 'Space') { e.preventDefault(); restart(); } });
+    addEventListener('keyup', (e) => keys.delete(e.code));
+    document.getElementById('restart').addEventListener('click', restart);
+
+    function spawnGate() {
+      const g = gates.find((x) => !x.active);
+      if (!g) return;
+      g.active = true;
+      g.x = (rand() - 0.5) * 3.2;
+      g.z = -95;
+      g.gap = 2.1 + rand() * 0.7;
+      g.left.position.set(g.x - g.gap - 3, 1.6, g.z);
+      g.right.position.set(g.x + g.gap + 3, 1.6, g.z);
+    }
+    function spawnOrb() {
+      const o = orbs.find((x) => !x.active);
+      if (!o) return;
+      o.active = true;
+      o.z = -95;
+      o.x = (rand() - 0.5) * 6;
+      o.e.position.set(o.x, 1.1, o.z);
+    }
+    function restart() {
+      score = 0; speed = 16; t = 0; alive = true; steer = 0;
+      ship.position.set(0, 0.65, 4); ring.position.set(0, 0.65, 4.1);
+      for (const g of gates) g.active = false;
+      for (const o of orbs) { o.active = false; o.e.position.set(0, 1.1, -200); }
+      overEl.classList.remove('show');
+    }
+    function crash() {
+      alive = false;
+      best = Math.max(best, Math.floor(score));
+      bestEl.textContent = String(best);
+      finalEl.textContent = `score ${Math.floor(score)} · best ${best}`;
+      overEl.classList.add('show');
+    }
+
+    update = (dt) => {
+      if (!alive) return;
+      t += dt;
+      speed = Math.min(46, 16 + t * 0.75);
+      const dir = (keys.has('ArrowLeft') || keys.has('KeyA') ? -1 : 0) + (keys.has('ArrowRight') || keys.has('KeyD') ? 1 : 0);
+      steer += dir * 30 * dt;
+      steer *= Math.exp(-7 * dt);
+      steer = Math.max(-9, Math.min(9, steer));
+      ship.position.x = Math.max(-4.8, Math.min(4.8, ship.position.x + steer * dt));
+      ring.position.x = ship.position.x;
+      ship.rotation.z = -steer * 2.4 * Math.PI / 180;
+
+      spawnT -= dt;
+      if (spawnT <= 0) { spawnGate(); spawnT = 1.05; }
+      orbT -= dt;
+      if (orbT <= 0) { spawnOrb(); orbT = 0.5; }
+
+      for (const g of gates) {
+        if (!g.active) continue;
+        g.z += speed * dt;
+        g.left.position.z = g.z;
+        g.right.position.z = g.z;
+        if (g.z > 8) g.active = false;
+        if (!BENCH && g.z > 2.2 && g.z < 5.8 && Math.abs(ship.position.x - g.x) > g.gap) crash();
+      }
+      for (const o of orbs) {
+        if (!o.active) continue;
+        o.z += speed * dt;
+        o.e.position.z = o.z;
+        o.e.position.y = 1.1 + Math.sin(t * 6 + o.x) * 0.18;
+        if (o.z > 8) o.active = false;
+        if (o.z > 3 && o.z < 5.2 && Math.abs(o.x - ship.position.x) < 1.0) {
+          o.active = false;
+          o.e.position.z = -200;
+          score += 10;
+        }
+      }
+      score += speed * dt * 0.6;
+      if (!BENCH) {
+        scoreEl.textContent = String(Math.floor(score));
+        speedEl.textContent = String(Math.round(speed));
+      }
+    };
+    gameStats = () => ({ score: Math.floor(score), alive });
+    exposeBench({
+      meshes: 89, materials: 5, lights: 9,
+      camera: { pos: [0, 4.4, 11], lookAt: [0, 1.3, -14], fov: 62 },
+      note: 'Three.js plain forward rendering, ACES, 1024px PCF-soft shadows, no post-processing, no manual InstancedMesh.',
+    });
+  }
+
   addEventListener('resize', () => {
     renderer.setSize(window.innerWidth, window.innerHeight, false);
     camera.aspect = window.innerWidth / window.innerHeight;
     camera.updateProjectionMatrix();
   });
-
-  function spawnGate() {
-    const g = gates.find((x) => !x.active);
-    if (!g) return;
-    g.active = true;
-    g.x = (Math.random() - 0.5) * 3.2;
-    g.z = -95;
-    g.gap = 2.1 + Math.random() * 0.7;
-    g.left.position.set(g.x - g.gap - 3, 1.6, g.z);
-    g.right.position.set(g.x + g.gap + 3, 1.6, g.z);
-  }
-  function spawnOrb() {
-    const o = orbs.find((x) => !x.active);
-    if (!o) return;
-    o.active = true;
-    o.z = -95;
-    o.x = (Math.random() - 0.5) * 6;
-    o.e.position.set(o.x, 1.1, o.z);
-  }
-  function restart() {
-    score = 0; speed = 16; t = 0; alive = true; steer = 0;
-    ship.position.set(0, 0.65, 4);
-    ring.position.set(0, 0.65, 4.1);
-    for (const g of gates) g.active = false;
-    for (const o of orbs) { o.active = false; o.e.position.set(0, 1.1, -200); }
-    overEl.classList.remove('show');
-  }
 
   const clock = new THREE.Clock();
   function frame() {
@@ -164,62 +359,14 @@
     const dt = Math.min(clock.getDelta(), 0.05);
     acc += dt; frames++;
     if (acc >= 0.5) { fps = frames / acc; acc = 0; frames = 0; }
-    if (!alive) { renderer.render(scene, camera); return; }
-    t += dt;
-    speed = Math.min(46, 16 + t * 0.75);
-    const dir = (keys.has('ArrowLeft') || keys.has('KeyA') ? -1 : 0) + (keys.has('ArrowRight') || keys.has('KeyD') ? 1 : 0);
-    steer += dir * 30 * dt;
-    steer *= Math.exp(-7 * dt);
-    steer = Math.max(-9, Math.min(9, steer));
-    ship.position.x = Math.max(-4.8, Math.min(4.8, ship.position.x + steer * dt));
-    ring.position.x = ship.position.x;
-    ship.rotation.z = -steer * 2.4 * Math.PI / 180;
-
-    spawnT -= dt;
-    if (spawnT <= 0) { spawnGate(); spawnT = 1.05; }
-    orbT -= dt;
-    if (orbT <= 0) { spawnOrb(); orbT = 0.5; }
-
-    for (const g of gates) {
-      if (!g.active) continue;
-      g.z += speed * dt;
-      g.left.position.z = g.z;
-      g.right.position.z = g.z;
-      if (g.z > 8) g.active = false;
-      if (g.z > 2.2 && g.z < 5.8 && Math.abs(ship.position.x - g.x) > g.gap) crash();
-    }
-    for (const o of orbs) {
-      if (!o.active) continue;
-      o.z += speed * dt;
-      o.e.position.z = o.z;
-      o.e.position.y = 1.1 + Math.sin(t * 6 + o.x) * 0.18;
-      if (o.z > 8) o.active = false;
-      if (o.z > 3 && o.z < 5.2 && Math.abs(o.x - ship.position.x) < 1.0) {
-        o.active = false;
-        o.e.position.z = -200;
-        score += 10;
-      }
-    }
-    score += speed * dt * 0.6;
-    scoreEl.textContent = String(Math.floor(score));
-    speedEl.textContent = String(Math.round(speed));
+    update(dt);
     renderer.render(scene, camera);
   }
-
-  function crash() {
-    alive = false;
-    best = Math.max(best, Math.floor(score));
-    bestEl.textContent = String(best);
-    finalEl.textContent = `score ${Math.floor(score)} · best ${best}`;
-    overEl.classList.add('show');
-  }
-
   frame();
-  window.__READY = true;
   window.__GAME = {
     get stats() {
       return {
-        fps, score: Math.floor(score), alive,
+        fps, ...gameStats(),
         drawCalls: renderer.info.render.calls,
         tris: renderer.info.render.triangles,
         heap: performance.memory ? performance.memory.usedJSHeapSize : 0,

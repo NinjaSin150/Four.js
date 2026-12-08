@@ -20,14 +20,20 @@ const browser = await chromium.launch({
 });
 const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
 const consoleErrors = [];
+const consoleWarnings = [];
 const pageErrors = [];
-page.on('console', (m) => { if (m.type() === 'error') consoleErrors.push(m.text()); });
+// Warnings are expected signal (invalid bone, missing clip, malformed rig):
+// counted and reported, never treated as errors.
+page.on('console', (m) => {
+  if (m.type() === 'error') consoleErrors.push(m.text());
+  else if (m.type() === 'warning') consoleWarnings.push(m.text());
+});
 page.on('pageerror', (e) => pageErrors.push(e.message));
 
 await page.goto(`http://127.0.0.1:${PORT}/tests/torture.html`);
 await page.waitForFunction(() => window.__READY === true, null, { timeout: 20000 });
 
-const order = ['badInputs', 'shaderFailure', 'noWebGL2', 'tsunami', 'spawnDestroy', 'lights50', 'disposal', 'tabSleep', 'contextLoss', 'visual'];
+const order = ['badInputs', 'shaderFailure', 'noWebGL2', 'tsunami', 'spawnDestroy', 'lights50', 'disposal', 'tabSleep', 'contextLoss', 'fighters100', 'brokenRig', 'visual'];
 const results = [];
 for (const name of order) {
   const t0 = Date.now();
@@ -45,10 +51,16 @@ console.log('─'.repeat(78));
 for (const r of results) {
   console.log(`${r.pass ? 'PASS' : 'FAIL'}  ${r.name.padEnd(14)} ${(r.ms + 'ms').padStart(7)}  ${r.detail}`);
 }
+const fpsLines = results
+  .map((r) => ({ name: r.name, fps: /\bfps=([\d.]+)/.exec(r.detail || '')?.[1] }))
+  .filter((r) => r.fps);
+if (fpsLines.length) {
+  console.log('fps: ' + fpsLines.map((r) => `${r.name}=${r.fps}`).join(' · '));
+}
 console.log('─'.repeat(78));
 const failed = results.filter((r) => !r.pass);
 const errTotal = consoleErrors.length + pageErrors.length + pageErr.length;
-console.log(`tests: ${results.length - failed.length}/${results.length} passed · console errors: ${consoleErrors.length} · page errors: ${pageErrors.length + pageErr.length}`);
+console.log(`tests: ${results.length - failed.length}/${results.length} passed · console errors: ${consoleErrors.length} · console warnings (not errors): ${consoleWarnings.length} · page errors: ${pageErrors.length + pageErr.length}`);
 if (consoleErrors.length) console.log('console:', consoleErrors.slice(0, 5));
 if (pageErrors.length || pageErr.length) console.log('page:', pageErrors.concat(pageErr).slice(0, 5));
 await browser.close();

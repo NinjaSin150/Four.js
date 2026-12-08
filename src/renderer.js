@@ -5,11 +5,11 @@
 
 import { m4, M4, num, clamp, frustumPlanes, aabbInFrustum, colorToRGB } from './math.js';
 import {
-  VS_MESH, FS_MESH, VS_INST, FS_INST, VS_DEPTH, FS_DEPTH, VS_PART, FS_PART,
+  VS_MESH, VS_MESH_BASIC, FS_MESH, VS_INST, FS_INST, VS_DEPTH, FS_DEPTH, VS_PART, FS_PART,
   VS_SKY, FS_SKY, VS_POST, FS_BRIGHT, FS_BLUR, FS_SSAO, FS_SSAO_BLUR, FS_SSR,
   FS_COMPOSITE, FS_FXAA, FS_FALLBACK, VS_LINES, FS_LINES,
 } from './shaders.js';
-import { buildLods, pickLod } from './geometry.js';
+import { buildLods, pickLod, hasSkin, MAX_SKIN_BONES } from './geometry.js';
 
 const MAX_LIGHTS = 8;
 const MAX_PROBES = 8;
@@ -101,7 +101,7 @@ export class Renderer {
     this.pFallback = null;
     if (!this.pMesh) {
       console.warn('Four.js: PBR shader unavailable — using the safe fallback material shader.');
-      this.pFallback = this._compile(VS_MESH, FS_FALLBACK, 'pbr-fallback');
+      this.pFallback = this._compile(VS_MESH_BASIC, FS_FALLBACK, 'pbr-fallback');
       this.pMesh = this.pFallback;
       this._meshIsFallback = true;
     } else this._meshIsFallback = false;
@@ -302,8 +302,22 @@ export class Renderer {
     const ib = gl.createBuffer();
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib);
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, g.indices, gl.STATIC_DRAW);
+    const bufs = [b0, b1, b2, ib]; // bufs[3] stays the index buffer (batching)
+    const skinned = hasSkin(g);
+    if (skinned) {
+      const need = (g.positions.length / 3) * 4;
+      // Bone indices upload as floats (layout 3); weights at layout 4.
+      const idxF = new Float32Array(need);
+      for (let i = 0; i < need; i++) {
+        const b = Math.round(g.skinIndices[i]) || 0;
+        idxF[i] = Math.min(MAX_SKIN_BONES - 1, Math.max(0, b));
+      }
+      const wgt = g.skinWeights instanceof Float32Array && g.skinWeights.length === need
+        ? g.skinWeights : Float32Array.from({ length: need }, (_, i) => g.skinWeights[i] || 0);
+      bufs.push(mk(idxF, 3, 4), mk(wgt, 4, 4));
+    }
     gl.bindVertexArray(null);
-    e = { vao, bufs: [b0, b1, b2, ib], count: g.indices.length };
+    e = { vao, bufs, count: g.indices.length, skinned };
     this.vaoCache.set(g, e);
     return e;
   }
@@ -318,6 +332,61 @@ export class Renderer {
   }
 
   _indexType(g) { return g.indices instanceof Uint16Array ? this.gl.UNSIGNED_SHORT : this.gl.UNSIGNED_INT; }
+
+  // ---------- skinning / rigs ----------
+  _rigOf(e) {
+    const rig = e.rig || e.mesh?.rig || null;
+    return rig && rig.skinMatrices && rig.skinMatrices.length >= 16 ? rig : null;
+  }
+
+  /** Set uSkinEnabled/uBones for one draw. Bones beyond the rig's count (and
+   *  beyond the 64-bone cap) upload as identity, so a stray index can never
+   *  collapse a vertex to the origin. */
+  _setSkin(prog, e, g) {
+    const rig = hasSkin(g) ? this._rigOf(e) : null;
+    if (!rig) { this._u1(prog, 'uSkinEnabled', 0); return false; }
+    if (!this._boneBuf) {
+      this._boneBuf = new Float32Array(MAX_SKIN_BONES * 16);
+      this._boneIdentity = new Float32Array(MAX_SKIN_BONES * 16);
+      for (let i = 0; i < MAX_SKIN_BONES; i++) {
+        const o = i * 16;
+        this._boneIdentity[o] = this._boneIdentity[o + 5] = this._boneIdentity[o + 10] = this._boneIdentity[o + 15] = 1;
+      }
+    }
+    const src = rig.skinMatrices;
+    const n = Math.min(src.length - (src.length % 16), MAX_SKIN_BONES * 16);
+    this._boneBuf.set(this._boneIdentity);
+    this._boneBuf.set(src.subarray ? src.subarray(0, n) : src.slice(0, n));
+    const loc = this._loc(prog, 'uBones[0]');
+    if (loc) this.gl.uniformMatrix4fv(loc, false, this._boneBuf);
+    this._u1(prog, 'uSkinEnabled', 1);
+    return true;
+  }
+
+  /** AABB for frustum culling, or null to skip culling. Animated rigs use
+   *  rig.bounds (posed bounds, transformed by the entity world matrix); a
+   *  skinned entity without bounds is never culled — its static bind-pose
+   *  AABB would falsely cull limbs swung outside it. */
+  _cullAABB(scene, e) {
+    const rig = e.rig || e.mesh?.rig || null;
+    const b = rig?.bounds;
+    if (b && b.min && b.max
+      && [b.min[0], b.min[1], b.min[2], b.max[0], b.max[1], b.max[2]].every(Number.isFinite)) {
+      const out = [[Infinity, Infinity, Infinity], [-Infinity, -Infinity, -Infinity]];
+      for (let i = 0; i < 8; i++) {
+        const pt = m4.transformPoint(e.world, [
+          i & 1 ? b.max[0] : b.min[0], i & 2 ? b.max[1] : b.min[1], i & 4 ? b.max[2] : b.min[2],
+        ]);
+        for (let k = 0; k < 3; k++) {
+          if (pt[k] < out[0][k]) out[0][k] = pt[k];
+          if (pt[k] > out[1][k]) out[1][k] = pt[k];
+        }
+      }
+      return out;
+    }
+    if (rig && hasSkin(e.mesh?.geo)) return null; // posed, no bounds: don't cull
+    return scene.worldAABB(e);
+  }
 
   _texture(tex) {
     if (!tex) return null;
@@ -446,9 +515,10 @@ export class Renderer {
     for (const e of scene.entities.values()) {
       if (!e.visible || !e.mesh?.geo) continue;
       if (e.mesh.material?.castShadow === false) continue;
-      const aabb = scene.worldAABB(e);
+      const aabb = this._cullAABB(scene, e);
       if (aabb && !aabbInFrustum(planes, aabb[0], aabb[1])) continue;
       this._um4(this.pDepth, 'uModel', e.world);
+      this._setSkin(this.pDepth, e, e.mesh.geo);
       const entry = this._geo(e.mesh.geo);
       if (!entry) continue;
       gl.bindVertexArray(entry.vao);
@@ -544,15 +614,18 @@ export class Renderer {
     for (const e of scene.entities.values()) {
       if (!e.visible || !e.mesh?.geo) continue;
       const g = e.mesh.geo;
-      const aabb = scene.worldAABB(e);
+      const aabb = this._cullAABB(scene, e);
       if (aabb && state.culling !== false && !aabbInFrustum(planes, aabb[0], aabb[1])) {
         this.stats.culled++;
         continue;
       }
       const mat = e.mesh.material || {};
       if (mat.transparent && mat.opacity < 0.999) { transparent.push(e); continue; }
-      // auto-batch identical untextured materials
-      if (!mat.texEnabled && !mat.normalMap && state.batching !== false && this.pInst) {
+      // Auto-batch identical untextured materials. Skinned rigs never batch:
+      // the instanced shader has no bones and instance matrices occupy the
+      // same attribute slots (3+) as skin indices/weights.
+      const skinnedRig = hasSkin(g) && !!this._rigOf(e);
+      if (!skinnedRig && !mat.texEnabled && !mat.normalMap && state.batching !== false && this.pInst) {
         const key = `${g._id}|${mat.color?.join(',')}|${mat.metallic}|${mat.roughness}|${mat.emissive?.join(',')}|${mat.emissiveIntensity}|${mat.flat}`;
         let arr = batchMap.get(key);
         if (!arr) { arr = { geo: g, mat, items: [] }; batchMap.set(key, arr); }
@@ -589,15 +662,17 @@ export class Renderer {
     const drawEntity = (e) => {
       const mesh = e.mesh, mat = mesh.material || {};
       let g = mesh.geo;
-      if (state.lod !== false && g.lods?.length) {
+      const wantSkin = hasSkin(g) && !!this._rigOf(e);
+      if (state.lod !== false && g.lods?.length && !(wantSkin && !g.lods.some(hasSkin))) {
         const radius = Math.max(g.aabb[1][0] - g.aabb[0][0], g.aabb[1][1] - g.aabb[0][1], g.aabb[1][2] - g.aabb[0][2]) * 0.5 * Math.max(e.scale[0], e.scale[1], e.scale[2]);
         const lod = pickLod(g, radius, Math.hypot(camPos[0] - e.world[12], camPos[1] - e.world[13], camPos[2] - e.world[14]));
-        if (lod) { g = lod; this.stats.lods++; }
+        if (lod && !(wantSkin && !hasSkin(lod))) { g = lod; this.stats.lods++; }
       }
       const entry = this._geo(g);
       if (!entry) return;
       if (!this._meshIsFallback) {
         this._um4(prog, 'uModel', e.world);
+        this._setSkin(prog, e, g);
         const nm = new Float32Array(9);
         normalMatrix(e.world, nm);
         this._um3(prog, 'uNormalMat', nm);
@@ -624,6 +699,7 @@ export class Renderer {
         gl.activeTexture(gl.TEXTURE0);
       } else {
         this._um4(prog, 'uModel', e.world);
+        this._setSkin(prog, e, g);
         this._u3(prog, 'uMatColor', mat.color || [0.8, 0.8, 0.8]);
         gl.bindVertexArray(entry.vao);
         gl.drawElements(gl.TRIANGLES, entry.count, this._indexType(g), 0);

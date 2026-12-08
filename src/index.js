@@ -9,7 +9,13 @@ import { Engine, PRESETS, detectGPU } from './engine.js';
 import { Renderer } from './renderer.js';
 import { Scene, Entity, makeEntity } from './scene.js';
 import { Material, material, MAT, Texture, fallbackTexture } from './materials.js';
-import { PhysicsWorld, Body, RigidBody } from './physics.js';
+import { PhysicsWorld, Body, RigidBody, Physics, CharacterController } from './physics.js';
+import { Rig, Bone, normalizeSkinWeights, HUMANOID_BONES } from './rig.js';
+import { Animator, AnimationClip, createFightClips } from './animation.js';
+import { CombatSystem, ImpactFX, attachFighterBoxes, setHitboxActive, sphereHit } from './combat.js';
+import { parseGLB, loadGLB, exportGLB } from './gltf.js';
+import { SceneEditor } from './editor.js';
+import { createFighter } from './fighter.js';
 import { ParticleSystem } from './particles.js';
 import { AudioEngine } from './audio.js';
 import { HUD } from './hud.js';
@@ -20,7 +26,8 @@ import * as geo from './geometry.js';
 import { buildDemo, DEMOS } from './demos.js';
 import { GENERATORS } from './geometry.js';
 
-export const VERSION = '1.0.0';
+export const VERSION = '2.0.0';
+export const RENDER_MODES = Object.freeze(['headed', 'headless', 'hybrid']);
 
 /** Boot a full engine on a canvas or selector. opts: quality, demo, hud, adaptive. */
 export function create(target, opts = {}) {
@@ -113,12 +120,6 @@ export class Clock {
   getDelta() { const now = performance.now() / 1000; const d = Math.max(0, now - this.last); this.last = now; this.t += d; return Math.min(d, 0.1); }
   getElapsedTime() { return this.t; }
 }
-export class Animator {
-  constructor() { this.clips = new Map(); this.current = null; }
-  add(name, fn) { this.clips.set(name, fn); return this; }
-  play(name) { this.current = this.clips.get(name) || null; return this; }
-  update(dt, entity) { if (this.current) this.current(entity, dt); return this; }
-}
 
 // Three.js geometry names -> procedural generators
 export const BoxGeometry = (w = 1, h = 1, d = 1) => geo.cube(w, h, d);
@@ -135,19 +136,29 @@ export const IcosphereGeometry = IcosahedronGeometry;
 export {
   Engine, PRESETS, detectGPU, Renderer, Scene, Entity, makeEntity,
   Material, material, MAT, Texture, fallbackTexture,
-  PhysicsWorld, Body, RigidBody, ParticleSystem, AudioEngine, HUD,
+  PhysicsWorld, Body, RigidBody, Physics, CharacterController,
+  Rig, Bone, normalizeSkinWeights, HUMANOID_BONES,
+  Animator, AnimationClip, createFightClips,
+  CombatSystem, ImpactFX, attachFighterBoxes, setHitboxActive, sphereHit,
+  parseGLB, loadGLB, exportGLB, SceneEditor, createFighter,
+  ParticleSystem, AudioEngine, HUD,
   math, geo, quat, DEMOS, GENERATORS, buildDemo,
 };
 
 const BASE = {
-  VERSION, create, createScene, DEMOS, buildDemo,
+  VERSION, RENDER_MODES, create, createScene, DEMOS, buildDemo,
   Engine, PRESETS, detectGPU, Renderer, Scene, Entity, makeEntity,
   Material, material, MAT, Texture, fallbackTexture,
-  PhysicsWorld, Body, RigidBody, ParticleSystem, AudioEngine, HUD,
+  PhysicsWorld, Body, RigidBody, Physics, CharacterController,
+  Rig, Bone, normalizeSkinWeights, HUMANOID_BONES,
+  Animator, AnimationClip, createFightClips,
+  CombatSystem, ImpactFX, attachFighterBoxes, setHitboxActive, sphereHit,
+  parseGLB, loadGLB, exportGLB, SceneEditor, createFighter,
+  ParticleSystem, AudioEngine, HUD,
   math, geo, quat, GENERATORS,
   Vector3, Color, Camera, PerspectiveCamera, OrthographicCamera,
   Mesh, Group, PointLight, SpotLight, AmbientLight, DirectionalLight, HemisphereLight,
-  Fog, Clock, Animator,
+  Fog, Clock,
   BoxGeometry, CubeGeometry, SphereGeometry, PlaneGeometry, CylinderGeometry,
   ConeGeometry, TorusGeometry, TorusKnotGeometry, IcosahedronGeometry, IcosphereGeometry,
   // three.js names that map to the same class

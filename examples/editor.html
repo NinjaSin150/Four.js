@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Four.js — Scene Editor</title>
+<link rel="stylesheet" href="style.css" />
+</head>
+<body>
+<canvas id="c"></canvas>
+<div class="title" style="right:auto;left:18px;top:42px;text-align:left">
+  <div class="kicker">FOUR.JS / V2</div>
+  <h1>Scene Editor</h1>
+  <p>Build in the arena: add primitives and lights, drag the gizmo, tune materials, lighting and post, burst particles, capture PNGs, export code or .glb.</p>
+  <span class="tag">F1 OR ~ TOGGLES THE EDITOR</span>
+</div>
+<div class="hint">click entity to pick · drag selected = gizmo · drag elsewhere = orbit · wheel zoom</div>
+<script type="module">
+  import * as FOUR from '../dist/four.js';
+
+  const q = new URLSearchParams(location.search).get('q') || 'high';
+  const app = FOUR.create('#c', { demo: 'arena', quality: q, hud: true, title: 'SCENE EDITOR' });
+
+  // A mascot entity with an animator so the editor's Animation panel has
+  // clips to play. (When src/animation.js ships in the bundle, swap this
+  // for FOUR.Animator / FOUR.createFightClips — the editor reads either
+  // from entity.userData.animator.)
+  const hero = app.spawn({
+    name: 'Mascot',
+    geoName: 'Capsule',
+    position: [-4.2, 1.35, 5.2],
+    scale: [1.6, 1.6, 1.6],
+    material: { color: [0.95, 0.72, 0.18], metallic: 0.85, roughness: 0.25, emissive: [0.35, 0.18, 0.02], emissiveIntensity: 0.6 },
+  });
+  const baseY = hero.position[1];
+  let t = 0;
+  hero.userData.animator = {
+    clips: {
+      spin: (e, dt) => { e.rotation = FOUR.quat.fromEulerDeg([0, (t * 90) % 360, 0]); },
+      bob: (e) => { e.position = [e.position[0], baseY + Math.sin(t * 3) * 0.35, e.position[2]]; },
+      pulse: (e) => {
+        const s = 1.6 + Math.sin(t * 4) * 0.18;
+        e.scale = [s, s, s];
+      },
+    },
+    current: null,
+    play(name) { this.current = name; },
+    pause() {},
+    update(dt, e) {
+      t += dt;
+      this.clips[this.current]?.(e, dt);
+      app.scene.touch(e);
+    },
+  };
+
+  // SceneEditor ships in src/editor.js; once the bundle exports it, prefer
+  // the bundled copy so this page keeps working either way.
+  const { SceneEditor } = FOUR.SceneEditor ? FOUR : await import('../src/editor.js');
+  const editor = new SceneEditor(app);
+  editor.select(hero); // animation panel shows; every other panel works on any entity
+
+  window.__FOUR_APP = app;
+  window.__EDITOR = editor;
+  window.__READY = true;
+</script>
+</body>
+</html>

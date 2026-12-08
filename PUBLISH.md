@@ -44,9 +44,12 @@ npm login
 npm publish
 ```
 
-`package.json` already whitelists exactly the publishable files (`dist/`, `llms.txt`, `README.md`,
-`LICENSE`), so `npm pack --dry-run` shows a clean 10-file tarball (~166 kB packed, ~591 kB unpacked)
-with no test artefacts.
+`package.json` (v2.0.0) whitelists exactly the publishable files (`dist/`, `mcp/`, `llms.txt`,
+`README.md`, `LICENSE`). `mcp/` is included deliberately: `mcp/server.js` loads Playwright lazily,
+so the docs/codegen MCP tools work from an installed package with no extra dependency; only
+`capture_screenshot` / `check_console_errors` need Playwright installed by the user.
+Run `npm pack --dry-run` before publishing and confirm the tarball has no test artefacts
+(v2 tarball size: measure at pack time, do not reuse v1 numbers).
 
 **Option B — automatic via GitHub (needs a one-time secret):**
 
@@ -55,21 +58,43 @@ with no test artefacts.
 3. Push a release tag:
 
 ```bash
-git tag v1.0.0
-git push origin v1.0.0
+git tag v2.0.0
+git push origin v2.0.0
 ```
 
-The Release workflow builds, publishes `four.js@1.0.0` to npm and GitHub Pages goes live.
+The Release workflow builds, publishes `four.js@2.0.0` to npm and GitHub Pages goes live.
 
-If the name `four.js` is ever taken, switch the package to the documented scoped fallback:
-`"name": "@fourjs/core"` (update `"main"`/`"exports"`/README accordingly).
+Scoped-name note: `@fourjs/core` is only a *planned/unverified* fallback idea if the name
+`four.js` is ever unavailable — it is not a published package and must not be documented as one.
+Verify name availability on npm before relying on either name.
 
 ## 3. Post-launch checklist
 
 - [ ] `npm install four.js` resolves in a fresh directory
 - [ ] `https://www.npmjs.com/package/four.js` shows the README with the benchmark table
-- [ ] `https://unpkg.com/four.js@1.0.0/dist/four.js` serves the ESM bundle
-- [ ] `https://cdn.jsdelivr.net/npm/four.js@1.0.0/dist/four.global.js` serves the IIFE bundle
+- [ ] `https://unpkg.com/four.js@2.0.0/dist/four.js` serves the ESM bundle
+- [ ] `https://cdn.jsdelivr.net/npm/four.js@2.0.0/dist/four.global.js` serves the IIFE bundle
 - [ ] GitHub Pages showcase loads (`/examples/index.html`)
 - [ ] CI badge green on the latest commit
-- [ ] Repo topics set: `threejs`, `webgl`, `webgpu`, `3d`, `engine`, `gamedev`, `blender`, `pbr`
+- [ ] Repo topics set: `threejs`, `webgl`, `webgpu`, `3d`, `engine`, `gamedev`, `blender`, `pbr`,
+  `skeletal-animation`, `rigging`, `physics`, `editor`
+
+## 4. v2.0.0 release checklist (do not publish until every box is checked)
+
+Positioning: Four.js is a general creative 3D engine / Three.js competitor — scene building,
+materials/lighting/post, geometry, particles, audio, physics, editor, gallery demos, render
+modes and general-creation MCP tools. Fighting/rigging is one flagship showcase, never the
+whole identity, in README, llms.txt, MCP tool descriptions and the examples gallery.
+
+- [ ] `npm run build` succeeds and regenerates `dist/four.js`, `four.min.js`, `four.global.js`,
+      `four.global.min.js`, `four.d.ts` and `dist/converter/convert.py` (banner reads v2.0.0)
+- [ ] `VERSION` export, `package.json` version and README/llms.txt all read `2.0.0`
+- [ ] README `BENCH:PENDING` placeholder replaced with numbers measured by `npm run bench`
+      for the v2 build (no carried-over v1 numbers)
+- [ ] `examples/fight.html` and `examples/editor.html` load with zero console errors;
+      editor toggles with F1 / ~
+- [ ] Headless smoke: `renderMode: 'headless'` + `step()` + `renderOnce()` + `captureFrame()`
+- [ ] `node --check mcp/server.js`; MCP `tools/list` shows the v2 docs/codegen tools;
+      docs/codegen work with no Playwright installed
+- [ ] `npm pack --dry-run` tarball contains only `dist/`, `mcp/`, `llms.txt`, `README.md`, `LICENSE`
+- [ ] Explicit go-ahead from the project owner before `npm publish` or pushing a `v2.0.0` tag

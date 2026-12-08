@@ -4,7 +4,55 @@
 // volumetric fog and HDR bloom. Every shader compiles through a guard that can
 // fall back to a guaranteed-working PBR program.
 
+// GPU skinning (v2): up to 64 bones, 4 influences/vertex. Bone indices arrive
+// as a float attribute (layout 3), weights at layout 4. When uSkinEnabled is 0
+// the mesh/depth vertex shaders behave exactly as v1. Indices are clamped to
+// [0,63] and weights renormalized; all-zero weights mean "unskinned" (identity).
+const SKIN_GLSL = `
+layout(location=3) in vec4 aSkinIndex;
+layout(location=4) in vec4 aSkinWeight;
+uniform mat4 uBones[64];
+uniform float uSkinEnabled;
+mat4 skinMatrix(){
+  vec4 w = max(aSkinWeight, vec4(0.0));
+  float sum = w.x + w.y + w.z + w.w;
+  if(sum < 1e-6) return mat4(1.0);
+  w /= sum;
+  ivec4 idx = clamp(ivec4(aSkinIndex + 0.5), ivec4(0), ivec4(63));
+  return uBones[idx.x] * w.x + uBones[idx.y] * w.y
+       + uBones[idx.z] * w.z + uBones[idx.w] * w.w;
+}`;
+
 export const VS_MESH = `#version 300 es
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNormal;
+layout(location=2) in vec2 aUV;
+${SKIN_GLSL}
+uniform mat4 uModel, uView, uProj;
+uniform mat3 uNormalMat;
+out vec3 vWorld; out vec3 vNormal; out vec2 vUV;
+void main(){
+  vec3 pos = aPos;
+  vec3 nrm = aNormal;
+  if(uSkinEnabled > 0.5){
+    mat4 skin = skinMatrix();
+    pos = (skin * vec4(aPos, 1.0)).xyz;
+    vec3 sn = mat3(skin) * aNormal;
+    float sl = length(sn);
+    nrm = sl > 1e-6 ? sn / sl : aNormal;
+  }
+  vec4 w = uModel * vec4(pos, 1.0);
+  vWorld = w.xyz;
+  vNormal = uNormalMat * nrm;
+  vUV = aUV;
+  gl_Position = uProj * uView * w;
+}`;
+
+// No-skin twin of VS_MESH: uBones[64] alone needs 256 vertex uniform vectors
+// (GL ES 3.0 guarantees only 224), so on a weak GPU the skinned program may
+// fail to compile — the renderer then falls back to this bind-pose shader
+// instead of losing the mesh program entirely.
+export const VS_MESH_BASIC = `#version 300 es
 layout(location=0) in vec3 aPos;
 layout(location=1) in vec3 aNormal;
 layout(location=2) in vec2 aUV;
@@ -108,6 +156,10 @@ void main(){
   }
   vec3 V = normalize(uCamPos - vWorld);
   float rough = clamp(uRoughness, 0.04, 1.0);
+  // Specular anti-aliasing: widen the GGX lobe where the normal field varies
+  // fast across a pixel (distant / grazing geometry) instead of sparkling.
+  float nVar = length(fwidth(N));
+  rough = clamp(sqrt(rough * rough + min(nVar * nVar * 0.25, 0.12)), 0.04, 1.0);
   float sh = shadowFactor(N);
   vec3 color = brdf(N, V, normalize(uSunDir), albedo, uMetallic, rough) * uSunColor * uSunIntensity * sh;
 
@@ -132,7 +184,22 @@ void main(){
   }
   color += gi * albedo * (1.0 - uMetallic) * uGIStrength;
   color += mix(uGroundCol, uSkyCol, N.y * 0.5 + 0.5) * albedo * (1.0 - uMetallic * 0.75) * 0.55;
-  color += uEmissive * uEmissiveI;
+  // Environment reflection with roughness-aware Schlick fresnel (Lagarde):
+  // grazing angles pick up the sky/ground gradient, metals tint it by albedo.
+  float ndotv = clamp(dot(N, V), 0.0, 1.0);
+  float fres = pow(1.0 - ndotv, 5.0);
+  vec3 refl = reflect(-V, N);
+  vec3 envCol = mix(uGroundCol, uSkyCol, refl.y * 0.5 + 0.5);
+  vec3 f0 = mix(vec3(0.04), albedo, uMetallic);
+  vec3 envF = f0 + (max(vec3(1.0 - rough), f0) - f0) * fres;
+  color += envCol * envF * (1.0 - rough * 0.75) * 0.32;
+  // Soft sun rim: wrap-lit fresnel edge so silhouettes read against the sky.
+  float rim = pow(1.0 - ndotv, 3.0)
+            * pow(clamp(dot(N, normalize(uSunDir)) * 0.5 + 0.5, 0.0, 1.0), 2.0);
+  color += uSunColor * mix(albedo, vec3(1.0), uMetallic) * rim * sh
+         * (0.10 + 0.25 * uMetallic) * (1.0 - rough * 0.5);
+  // Barely-there emissive breathing so glowing materials feel alive, not flat.
+  color += uEmissive * uEmissiveI * (0.95 + 0.05 * sin(uTime * 2.4));
   outColor = vec4(max(color, vec3(0.0)), clamp(uMetallic, 0.0, 1.0));
   vec3 vn = normalize(mat3(uView) * N);
   outNormal = vec4(vn * 0.5 + 0.5, clamp(uRoughness, 0.0, 1.0));
@@ -245,6 +312,17 @@ void main(){
   }
   color += gi * albedo * (1.0 - uMetallic) * uGIStrength;
   color += mix(uGroundCol, uSkyCol, N.y * 0.5 + 0.5) * albedo * (1.0 - uMetallic * 0.75) * 0.55;
+  float ndotv = clamp(dot(N, V), 0.0, 1.0);
+  float fres = pow(1.0 - ndotv, 5.0);
+  vec3 refl = reflect(-V, N);
+  vec3 envCol = mix(uGroundCol, uSkyCol, refl.y * 0.5 + 0.5);
+  vec3 f0 = mix(vec3(0.04), albedo, uMetallic);
+  vec3 envF = f0 + (max(vec3(1.0 - rough), f0) - f0) * fres;
+  color += envCol * envF * (1.0 - rough * 0.75) * 0.32;
+  float rim = pow(1.0 - ndotv, 3.0)
+            * pow(clamp(dot(N, normalize(uSunDir)) * 0.5 + 0.5, 0.0, 1.0), 2.0);
+  color += uSunColor * mix(albedo, vec3(1.0), uMetallic) * rim * sh
+         * (0.10 + 0.25 * uMetallic) * (1.0 - rough * 0.5);
   color += uEmissive * uEmissiveI;
   outColor = vec4(max(color, vec3(0.0)), clamp(uMetallic, 0.0, 1.0));
   outNormal = vec4(normalize(mat3(uView) * N) * 0.5 + 0.5, clamp(uRoughness, 0.0, 1.0));
@@ -252,8 +330,13 @@ void main(){
 
 export const VS_DEPTH = `#version 300 es
 layout(location=0) in vec3 aPos;
+${SKIN_GLSL}
 uniform mat4 uModel, uLightVP;
-void main(){ gl_Position = uLightVP * uModel * vec4(aPos, 1.0); }`;
+void main(){
+  vec3 pos = aPos;
+  if(uSkinEnabled > 0.5) pos = (skinMatrix() * vec4(aPos, 1.0)).xyz;
+  gl_Position = uLightVP * uModel * vec4(pos, 1.0);
+}`;
 export const FS_DEPTH = `#version 300 es
 precision highp float;
 void main(){}`;
@@ -482,12 +565,17 @@ void main(){
     c = mix(c, fogCol, clamp(fogF * uVolumetric, 0.0, 1.0));
   }
   c *= uExposure;
+  // Gentle saturation lift in linear HDR so ACES keeps its filmic rolloff
+  // without the slightly washed-out look.
+  float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
+  c = max(mix(vec3(lum), c, 1.07), vec3(0.0));
   c = aces(c);
   c = pow(c, vec3(1.0 / 2.2));
   float dd = distance(uv, vec2(0.5));
   c *= 1.0 - uVignette * smoothstep(0.38, 0.98, dd);
   float n = fract(sin(dot(uv * (uTime + 13.37), vec2(12.9898, 78.233))) * 43758.5453);
-  c += (n - 0.5) * uGrain;
+  // Grain plus a 1-LSB dither floor: kills gradient banding even at grain 0.
+  c += (n - 0.5) * (uGrain + 1.0 / 255.0);
   frag = vec4(c, 1.0);
 }`;
 

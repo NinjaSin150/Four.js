@@ -1,5 +1,15 @@
 // Four.js — engine runtime. Owns the loop, camera, quality presets, GPU sniffing,
 // dynamic resolution, tab sleep, physics sync, particles, HUD and disposal.
+//
+// Render modes (opts.renderMode):
+//   'headed'   (alias 'head')   — human mode: requestAnimationFrame loop (default).
+//   'headless' (alias 'agent')  — AI-agent mode: no RAF loop, canvas may be
+//                                 offscreen/hidden (an internal canvas is created
+//                                 when the target is null/omitted in a browser);
+//                                 advance deterministically with engine.step(dt)
+//                                 and read pixels with engine.captureFrame().
+//   'hybrid'   (alias 'both')   — RAF loop for the human + step()/captureFrame()
+//                                 agent control on the same engine.
 
 import { Renderer } from './renderer.js';
 import { Scene } from './scene.js';
@@ -38,6 +48,18 @@ export const PRESETS = {
   },
 };
 
+const RENDER_MODES = {
+  headed: 'headed', head: 'headed',
+  headless: 'headless', agent: 'headless',
+  hybrid: 'hybrid', both: 'hybrid',
+};
+
+/** Normalize a render-mode name/alias; returns null for anything unrecognized. */
+export function normalizeRenderMode(mode) {
+  if (typeof mode !== 'string') return null;
+  return RENDER_MODES[mode.trim().toLowerCase()] || null;
+}
+
 export function detectGPU(gl) {
   let name = 'unknown';
   try {
@@ -55,10 +77,34 @@ export function detectGPU(gl) {
 
 export class Engine {
   constructor(canvas, opts = {}) {
-    if (typeof canvas === 'string') canvas = typeof document !== 'undefined' ? document.querySelector(canvas) : null;
-    if (!canvas) throw new Error('Four.js: a <canvas> element or CSS selector is required.');
-    this.canvas = canvas;
+    // Allow new Engine({ renderMode: 'headless', ... }) with no canvas target.
+    if (canvas && typeof canvas === 'object' && typeof canvas.getContext !== 'function') {
+      opts = canvas;
+      canvas = opts.canvas ?? null;
+    }
+    if (!opts || typeof opts !== 'object') opts = {};
     this.opts = opts;
+    // Render mode first: it decides whether a missing canvas is an error or an
+    // offscreen canvas we create ourselves. Bad values warn + fall back to headed.
+    this._renderMode = 'headed';
+    if (opts.renderMode != null) {
+      const mode = normalizeRenderMode(opts.renderMode);
+      if (mode) this._renderMode = mode;
+      else console.warn(`Four.js: unknown renderMode "${opts.renderMode}" — use 'headed', 'headless' or 'hybrid'. Falling back to 'headed'.`);
+    }
+    if (typeof canvas === 'string') canvas = typeof document !== 'undefined' ? document.querySelector(canvas) : null;
+    this._ownsCanvas = false;
+    if (!canvas && typeof document !== 'undefined') {
+      // No target: create an internal canvas. Headless keeps it offscreen/hidden
+      // (never appended); headed/hybrid append it so a human can see it.
+      canvas = document.createElement('canvas');
+      canvas.width = Math.max(2, Math.floor(num(opts.width, 1280, 2, 8192)));
+      canvas.height = Math.max(2, Math.floor(num(opts.height, 720, 2, 8192)));
+      this._ownsCanvas = true;
+      if (this._renderMode !== 'headless' && document.body) document.body.appendChild(canvas);
+    }
+    if (!canvas) throw new Error('Four.js: a <canvas> element or CSS selector is required (no DOM available to create one).');
+    this.canvas = canvas;
     this.scene = new Scene();
     this.world = new PhysicsWorld();
     this._bodies = new Map();
@@ -98,6 +144,22 @@ export class Engine {
     this._last = 0;
     this._time = 0;
     this._hooks = [];
+    this._rafActive = false;
+    this._timeScale = 1;
+    if (opts.timeScale != null) {
+      if (Number.isFinite(opts.timeScale) && opts.timeScale >= 0) this._timeScale = Math.min(opts.timeScale, 10);
+      else console.warn(`Four.js: invalid timeScale "${opts.timeScale}" — falling back to 1.`);
+    }
+    this._hitStopRemaining = 0;
+    this._shakeAmount = 0;
+    this._shakeDuration = 0;
+    this._shakeRemaining = 0;
+    this._shakeElapsed = 0;
+    this._shakeOffset = [0, 0, 0];
+    this.animators = [];
+    this._animatorEntities = new Map();
+    this.editor = null;
+    this.editorReady = null;
     this._scriptErrT = 0;
     this._stats = { fps: 60, tris: 0, drawCalls: 0, instances: 0, particles: 0, lods: 0 };
     this.particles = new ParticleSystem({ max: opts.maxParticles ?? 4096 });
@@ -116,7 +178,7 @@ export class Engine {
     this._invVP = M4();
     this.lines = new Float32Array(0);
     this.hud = null;
-    if (opts.hud !== false && canvas.parentElement) {
+    if (opts.hud !== false && this._renderMode !== 'headless' && canvas.parentElement) {
       try { this.hud = new HUD(canvas.parentElement, { title: opts.title || 'REALTIME ENGINE' }); } catch { this.hud = null; }
     }
     this._onResize = () => this.resize();
@@ -136,7 +198,27 @@ export class Engine {
       this.log('GPU context restored — resources rebuilt automatically.');
       this._last = performance.now();
     };
+    if (opts.editor === true) this._attachEditor(opts);
+    // autoStart is respected per mode: headed/hybrid start the RAF loop,
+    // headless only marks the engine running — stepping stays manual.
     if (opts.autoStart !== false) this.start();
+  }
+
+  /** Dynamically load the scene editor (src/editor.js) and attach engine.editor. */
+  _attachEditor(opts = {}) {
+    this.editorReady = import('./editor.js')
+      .then((mod) => {
+        const Cls = mod?.SceneEditor || mod?.Editor || mod?.default;
+        if (typeof Cls !== 'function') throw new Error('editor.js does not export a SceneEditor class');
+        this.editor = new Cls(this, opts.editorOptions || {});
+        return this.editor;
+      })
+      .catch((err) => {
+        this.editor = null;
+        this.log(`Scene editor unavailable: ${err?.message || err}`, 'warn');
+        return null;
+      });
+    return this.editorReady;
   }
 
   _showFallback(msg) {
@@ -157,6 +239,11 @@ export class Engine {
 
   resize() {
     const c = this.canvas;
+    // Offscreen/hidden canvas (headless internal canvas or a detached target):
+    // its pixel size is the source of truth — don't scale it by DPR or layout.
+    if (!c.clientWidth && !c.clientHeight && c.width >= 2 && c.height >= 2) {
+      return { w: c.width, h: c.height };
+    }
     const dpr = Math.min((typeof window !== 'undefined' && window.devicePixelRatio) || 1, this.dprCap);
     let w = Math.floor((c.clientWidth || c.width || (typeof window !== 'undefined' && window.innerWidth) || 800) * dpr);
     let h = Math.floor((c.clientHeight || c.height || (typeof window !== 'undefined' && window.innerHeight) || 600) * dpr);
@@ -190,15 +277,35 @@ export class Engine {
 
   setAdaptive(v) { this.adaptive = !!v; return this; }
 
+  /** Current decaying shake offset (world units); [0,0,0] when not shaking. */
+  _currentShakeOffset() {
+    if (this._shakeRemaining <= 0 || this._shakeAmount <= 0 || this._shakeDuration <= 0) {
+      this._shakeOffset = [0, 0, 0];
+      return this._shakeOffset;
+    }
+    const decay = this._shakeRemaining / this._shakeDuration;
+    const amp = this._shakeAmount * decay * decay;
+    const t = this._shakeElapsed;
+    // Deterministic multi-frequency noise: same elapsed => same offset, so
+    // headless stepping/capture reproduces exactly. No Math.random.
+    this._shakeOffset = [
+      amp * (Math.sin(t * 91.7) * 0.7 + Math.sin(t * 47.3 + 1.3) * 0.3),
+      amp * (Math.sin(t * 83.1 + 4.1) * 0.7 + Math.sin(t * 59.9 + 0.7) * 0.3),
+      amp * (Math.sin(t * 71.3 + 2.2) * 0.7 + Math.sin(t * 53.7 + 5.0) * 0.3),
+    ];
+    return this._shakeOffset;
+  }
+
   updateCamera() {
     const c = this.camera;
     c.pitch = clamp(c.pitch, -1.52, 1.52);
     c.dist = Math.max(0.2, c.dist);
     c.fov = clamp(c.fov, 8, 150);
+    let eye, target;
     if (c.lookAt) {
-      const eye = vec3(c.pos, [0, 2, 10]);
+      eye = vec3(c.pos, [0, 2, 10]);
       c.target = vec3(c.lookAt, [0, 0, 0]);
-      m4.lookAt(c.view, eye, c.target, [0, 1, 0]);
+      target = c.target;
       c.pos = eye;
     } else {
       const cp = Math.cos(c.pitch), sp = Math.sin(c.pitch);
@@ -207,7 +314,19 @@ export class Engine {
         c.target[1] + c.dist * sp,
         c.target[2] + c.dist * cp * Math.cos(c.yaw),
       ];
-      m4.lookAt(c.view, c.pos, c.target, [0, 1, 0]);
+      eye = c.pos;
+      target = c.target;
+    }
+    // Impact shake offsets eye+target together for this view matrix only;
+    // c.pos/c.target stay unshaken, so the camera never drifts permanently.
+    const s = this._currentShakeOffset();
+    if (s[0] || s[1] || s[2]) {
+      m4.lookAt(c.view,
+        [eye[0] + s[0], eye[1] + s[1], eye[2] + s[2]],
+        [target[0] + s[0], target[1] + s[1], target[2] + s[2]],
+        [0, 1, 0]);
+    } else {
+      m4.lookAt(c.view, eye, target, [0, 1, 0]);
     }
     const aspect = this.canvas.width / Math.max(1, this.canvas.height);
     m4.perspective(c.proj, (c.fov * Math.PI) / 180, aspect, c.near, c.far);
@@ -271,20 +390,124 @@ export class Engine {
     };
   }
 
+  /** Current render mode: 'headed' | 'headless' | 'hybrid'. */
+  get renderMode() { return this._renderMode; }
+  set renderMode(mode) { this.setRenderMode(mode); }
+
+  /**
+   * Switch render mode at runtime. Aliases: 'head'->headed, 'agent'->headless,
+   * 'both'->hybrid. Unknown values warn and keep the current mode. Switching to
+   * headless cancels the RAF loop (manual step() takes over); switching back to
+   * headed/hybrid resumes it if the engine was running.
+   */
+  setRenderMode(mode) {
+    const next = normalizeRenderMode(mode);
+    if (!next) {
+      this.log(`Unknown renderMode "${mode}" — use 'headed', 'headless' or 'hybrid'. Keeping '${this._renderMode}'.`, 'warn');
+      return this;
+    }
+    if (next === this._renderMode) return this;
+    this._renderMode = next;
+    if (next === 'headless') this._stopLoop();
+    else if (this._running) this._startLoop();
+    return this;
+  }
+
+  /** Simulation speed multiplier (1 = realtime, 0 = frozen, >1 = fast-forward). */
+  get timeScale() { return this._timeScale; }
+  set timeScale(v) {
+    if (!Number.isFinite(v) || v < 0) {
+      this.log(`Invalid timeScale "${v}" — keeping ${this._timeScale}.`, 'warn');
+      return;
+    }
+    this._timeScale = Math.min(v, 10);
+  }
+
+  /**
+   * Combat hit-stop: freeze simulation time for `seconds` of real/stepped time,
+   * then recover to the current timeScale automatically. Rendering continues.
+   */
+  hitStop(seconds) {
+    if (!Number.isFinite(seconds) || seconds <= 0) {
+      this.log(`Invalid hitStop duration "${seconds}" — ignoring.`, 'warn');
+      return this;
+    }
+    this._hitStopRemaining = Math.max(this._hitStopRemaining, Math.min(seconds, 5));
+    return this;
+  }
+
+  /**
+   * Camera impact shake: `amount` in world units, decaying to zero over
+   * `duration` seconds. Applied to the view only — camera pos/target never move.
+   */
+  shake(amount, duration = 0.3) {
+    if (!Number.isFinite(amount) || amount <= 0) {
+      this.log(`Invalid shake amount "${amount}" — ignoring.`, 'warn');
+      return this;
+    }
+    const dur = Number.isFinite(duration) && duration > 0 ? Math.min(duration, 10) : 0.3;
+    // A fresh impact replaces a weaker/decayed one; a weaker one doesn't cut it short.
+    const current = this._shakeDuration > 0 ? this._shakeAmount * (this._shakeRemaining / this._shakeDuration) : 0;
+    if (amount >= current) {
+      this._shakeAmount = Math.min(amount, 10);
+      this._shakeDuration = dur;
+      this._shakeRemaining = dur;
+      this._shakeElapsed = 0;
+    }
+    return this;
+  }
+
+  /**
+   * Register an animator (duck-typed: update(dt, entity, engine), or a plain
+   * function(dt, entity, engine)). Updated every tick with scaled dt.
+   */
+  addAnimator(animator, entity = null) {
+    if (!animator || (typeof animator !== 'function' && typeof animator.update !== 'function')) {
+      this.log('addAnimator: animator must be a function or expose update(dt). Ignoring.', 'warn');
+      return animator ?? null;
+    }
+    if (!this.animators.includes(animator)) this.animators.push(animator);
+    const bound = entity || animator.entity || null;
+    if (bound) {
+      this._animatorEntities.set(animator, bound);
+      if (!bound.animator) bound.animator = animator;
+    }
+    return animator;
+  }
+
+  removeAnimator(animator) {
+    this.animators = this.animators.filter((a) => a !== animator);
+    this._animatorEntities.delete(animator);
+    return this;
+  }
+
   start() {
     if (this._running) return this;
     this._running = true;
+    // Headless: no RAF loop ever — the agent drives step()/renderOnce().
+    if (this._renderMode !== 'headless') this._startLoop();
+    return this;
+  }
+
+  stop() {
+    this._running = false;
+    this._stopLoop();
+    return this;
+  }
+
+  _startLoop() {
+    if (this._rafActive || typeof requestAnimationFrame === 'undefined') return;
+    this._rafActive = true;
     this._last = performance.now();
     const loop = (t) => {
-      if (!this._running) return;
+      if (!this._rafActive) return;
       this._raf = requestAnimationFrame(loop);
       if (this._paused || (typeof document !== 'undefined' && document.hidden)) { this._last = t; return; }
       let dt = (t - this._last) / 1000;
       this._last = t;
       if (!Number.isFinite(dt) || dt <= 0) dt = 1 / 60;
       dt = Math.min(dt, 0.05);
-      this._time += dt;
-      try { this._tick(dt); }
+      try { this._tick(dt, { measure: true }); }
       catch (err) {
         if (performance.now() - this._scriptErrT > 1000) {
           this._scriptErrT = performance.now();
@@ -293,19 +516,77 @@ export class Engine {
       }
     };
     this._raf = requestAnimationFrame(loop);
-    return this;
   }
 
-  stop() {
-    this._running = false;
-    if (this._raf) cancelAnimationFrame(this._raf);
+  _stopLoop() {
+    this._rafActive = false;
+    if (this._raf && typeof cancelAnimationFrame !== 'undefined') cancelAnimationFrame(this._raf);
     this._raf = 0;
-    return this;
   }
 
   onFrame(fn) { if (typeof fn === 'function') this._hooks.push(fn); return () => { this._hooks = this._hooks.filter((h) => h !== fn); }; }
 
-  _tick(dt) {
+  /**
+   * Deterministic manual step (headless/hybrid agent control; also works headed):
+   * advance hooks, physics, animators and particles by exactly `dt` seconds of
+   * stepped time (scaled by timeScale / hitStop), then render one frame.
+   * Large dt is substepped at <=1/60 so physics stays exact; hooks/animators
+   * fire per substep and the substeps sum to dt. Bad dt warns + falls back to 1/60.
+   */
+  step(dt) {
+    if (!Number.isFinite(dt) || dt <= 0) {
+      this.log(`Invalid step dt "${dt}" — falling back to 1/60.`, 'warn');
+      dt = 1 / 60;
+    }
+    if (dt > 5) {
+      this.log(`step dt ${dt}s clamped to 5s.`, 'warn');
+      dt = 5;
+    }
+    const sub = Math.max(1, Math.ceil(dt / (1 / 60)));
+    const h = dt / sub;
+    for (let i = 0; i < sub; i++) {
+      this._tick(h, { render: i === sub - 1 });
+    }
+    return this;
+  }
+
+  /** Render exactly one frame from current state, without advancing time. */
+  renderOnce() {
+    this._renderFrame();
+    return this;
+  }
+
+  /**
+   * Render a fresh frame and return it as a data URL (default PNG).
+   * Works in every mode, including offscreen headless canvases.
+   */
+  captureFrame(type = 'image/png', quality) {
+    let mime = typeof type === 'string' && type.startsWith('image/') ? type : null;
+    if (!mime) {
+      if (type != null) this.log(`Invalid capture type "${type}" — falling back to image/png.`, 'warn');
+      mime = 'image/png';
+    }
+    this._renderFrame();
+    try { return this.canvas.toDataURL(mime, quality); } catch { return null; }
+  }
+
+  _tick(rawDt, { render = true, measure = false } = {}) {
+    // Hit-stop consumes real/stepped time first; any remainder of this frame
+    // runs at timeScale, so recovery is exact rather than frame-quantized.
+    let dt;
+    if (this._hitStopRemaining > 0) {
+      const frozen = Math.min(this._hitStopRemaining, rawDt);
+      this._hitStopRemaining -= frozen;
+      dt = (rawDt - frozen) * this._timeScale;
+    } else {
+      dt = rawDt * this._timeScale;
+    }
+    this._time += dt;
+    // Shake decays in real/stepped time, even while simulation is frozen.
+    if (this._shakeRemaining > 0) {
+      this._shakeElapsed += rawDt;
+      this._shakeRemaining = Math.max(0, this._shakeRemaining - rawDt);
+    }
     for (const fn of this._hooks) {
       try { fn(dt, this._time, this); }
       catch (err) {
@@ -315,25 +596,42 @@ export class Engine {
         }
       }
     }
-    if (this.world.bodies.length) {
-      this.world.step(dt);
-      for (const b of this.world.bodies) {
-        if (!b.entity) continue;
-        b.entity.position = [...b.pos];
-        b.entity.rotation = [...b.quat];
-        this.scene.touch(b.entity);
+    if (dt > 0) {
+      if (this.world.bodies.length) {
+        this.world.step(dt);
+        for (const b of this.world.bodies) {
+          if (!b.entity) continue;
+          b.entity.position = [...b.pos];
+          b.entity.rotation = [...b.quat];
+          this.scene.touch(b.entity);
+        }
+      }
+      this.particles.update(dt);
+    }
+    for (const animator of [...this.animators]) {
+      const entity = this._animatorEntities.get(animator) || animator.entity || null;
+      try {
+        if (typeof animator === 'function') animator(dt, entity, this);
+        else animator.update(dt, entity, this);
+      } catch (err) {
+        if (performance.now() - this._scriptErrT > 1000) {
+          this._scriptErrT = performance.now();
+          this.log(`Animator error: ${err?.message || err}`, 'error');
+        }
       }
     }
-    this.particles.update(dt);
+    if (render) this._renderFrame();
+    if (measure) this._measure(rawDt);
+  }
+
+  _renderFrame() {
     this.updateCamera();
-    const state = this._renderState(dt);
-    this.renderer.render(this.scene, this.camera, state);
+    this.renderer.render(this.scene, this.camera, this._renderState());
     this._stats.drawCalls = this.renderer.stats.drawCalls;
     this._stats.tris = this.renderer.stats.tris;
     this._stats.instances = this.renderer.stats.instances;
     this._stats.particles = this.renderer.stats.particles;
     this._stats.lods = this.renderer.stats.lods;
-    this._measure(dt);
     if (this.hud) this.hud.update(this._stats, this.quality, this._resScale);
   }
 
@@ -363,6 +661,10 @@ export class Engine {
       chromatic: p.chromatic,
       resolutionScale: this._resScale,
       time: this._time,
+      renderMode: this._renderMode,
+      timeScale: this._timeScale,
+      hitStop: this._hitStopRemaining > 0,
+      shake: { amount: this._shakeRemaining > 0 ? this._shakeAmount * (this._shakeRemaining / Math.max(this._shakeDuration, 1e-6)) : 0, offset: [...this._currentShakeOffset()] },
       lines: this.lines.length ? this.lines : null,
       culling: true,
       batching: true,
@@ -408,6 +710,11 @@ export class Engine {
       visible: opts.visible !== false,
     });
     if (opts.physics) this.attachBody(e, opts.physics);
+    if (opts.animator) {
+      e.animator = opts.animator;
+      e.userData.animator = opts.animator;
+      this.addAnimator(opts.animator, e);
+    }
     return e;
   }
 
@@ -440,23 +747,26 @@ export class Engine {
   remove(idOrEntity) {
     const e = typeof idOrEntity === 'object' ? idOrEntity : this.scene.entities.get(idOrEntity);
     if (!e) return false;
+    if (e.animator) this.removeAnimator(e.animator);
     if (e.userData?.ownGeo && e.mesh?.geo) this.renderer.releaseGeo(e.mesh.geo);
     return this.scene.remove(e);
   }
 
-  clear() { this.scene.clear(); this.world.clear(); this._bodies.clear(); this.particles.clear(); }
+  clear() {
+    // Drop animators bound to cleared entities; standalone animators survive.
+    for (const [animator, entity] of [...this._animatorEntities]) {
+      if (entity) this.removeAnimator(animator);
+    }
+    this.scene.clear(); this.world.clear(); this._bodies.clear(); this.particles.clear();
+  }
 
   burst(pos, opts) { this.particles.burst(pos, opts); }
   trail(pos, opts) { this.particles.trail(pos, opts); }
 
-  /** Render one frame and return a PNG data URL. */
-  capture(type = 'image/png') {
-    this.updateCamera();
-    this.renderer.render(this.scene, this.camera, this._renderState());
-    try { return this.canvas.toDataURL(type); } catch { return null; }
-  }
+  /** Render one frame and return a PNG data URL. Alias of captureFrame(). */
+  capture(type = 'image/png') { return this.captureFrame(type); }
 
-  get stats() { return { ...this._stats, fps: this._fps, resolutionScale: this._resScale, quality: this.quality, gpu: this.gpu.name }; }
+  get stats() { return { ...this._stats, fps: this._fps, resolutionScale: this._resScale, quality: this.quality, gpu: this.gpu.name, renderMode: this._renderMode, timeScale: this._timeScale, time: this._time }; }
 
   dispose() {
     this.stop();
@@ -465,6 +775,12 @@ export class Engine {
       document.removeEventListener('visibilitychange', this._onVis);
     }
     if (this._unbindInput) this._unbindInput();
+    if (this.editor) {
+      try { this.editor.dispose?.() ?? this.editor.destroy?.(); } catch { /* editor teardown is best-effort */ }
+      this.editor = null;
+    }
+    this.animators.length = 0;
+    this._animatorEntities.clear();
     if (this.hud) this.hud.dispose();
     this.audio.dispose();
     this.scene.clear();

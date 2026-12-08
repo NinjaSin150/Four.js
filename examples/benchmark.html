@@ -31,17 +31,30 @@
 <body>
 <div class="wrap">
   <div class="kicker">BENCHMARK // HEADLESS WEBGL2</div>
-  <h1>Same game. Two engines.<br /><em>Measured, not promised.</em></h1>
-  <p>Neon Drift was implemented twice with identical rules, art direction, camera and resolution.
-     The numbers below come from <code>scripts/benchmark.mjs</code>, running Chromium headless with
-     ANGLE/SwiftShader (software WebGL2) on this machine. Your GPU will be faster; the ratio is what matters.</p>
+  <h1>Same scene. Two engines.<br /><em>Measured, not promised.</em></h1>
+  <p>Four.js is a general creative 3D engine, so the <strong>primary</strong> comparison is a
+     general creative scene — Neon Drift, implemented twice with identical object count (89 meshes),
+     geometry, materials, lights, camera and seeded spawn sequence. A <strong>secondary flagship</strong>
+     scenario (100 animated/rigged characters) runs only when the Four.js build exposes its
+     fighter/rig API; if it doesn't, that scenario is reported as skipped, never faked.
+     Numbers come from <code>scripts/benchmark.mjs</code> in headless Chromium (ANGLE/SwiftShader
+     software WebGL2 unless a real GPU is present) — absolute FPS is environment-specific.</p>
   <table id="table">
     <thead><tr><th>METRIC</th><th>FOUR.JS</th><th>THREE.JS r187</th><th>WINNER</th></tr></thead>
     <tbody><tr><td colspan="4" class="note">Loading benchmark results…</td></tr></tbody>
   </table>
-  <p class="note" id="method">Methodology: 5 s sample per engine after a 2 s warm-up, 1600×900 canvas,
-     devicePixelRatio capped at 1.25. Draw calls and triangles are engine-reported. Bundle sizes are the
-     minified files actually loaded by each page.</p>
+  <p class="note" id="env"></p>
+  <p class="note" id="characters"></p>
+  <p class="note" id="method">Methodology: warm-up, then a measured window collecting
+     requestAnimationFrame deltas in-page (FPS is not either engine's smoothed counter).
+     Draw calls/triangles are engine-reported medians (Four: <code>engine.stats</code>;
+     Three: <code>renderer.info</code>), including shadow/post passes as each engine counts them.
+     Four.js runs its medium post stack (bloom, volumetric fog, FXAA, GI, shadows) with internal
+     resolution pinned to 1.0 for pixel parity; Three.js runs plain forward rendering with shadows
+     and no post-processing or manual InstancedMesh — feature sets differ, Four.js does more work.
+     Payload is exact bytes of the files each page loads; the Three.js module imports
+     <code>three.core.js</code>, so both files count. No minified Three.js build is vendored,
+     so no minified-vs-minified claim is made.</p>
   <div class="links">
     <a class="btn" href="game-four.html">PLAY FOUR.JS BUILD</a>
     <a class="btn ghost" href="game-three.html">PLAY THREE.JS BUILD</a>
@@ -56,11 +69,19 @@
     const rows = d.rows || [];
     table.innerHTML = rows.map((x) => `<tr>
       <td>${x.metric}</td>
-      <td class="num ${x.winner === 'four' ? 'win' : 'lose'}">${x.four}</td>
-      <td class="num ${x.winner === 'three' ? 'win' : 'lose'}">${x.three}</td>
+      <td class="num ${x.winner === 'four' ? 'win' : 'lose'}">${x.four ?? '—'}</td>
+      <td class="num ${x.winner === 'three' ? 'win' : 'lose'}">${x.three ?? '—'}</td>
       <td class="${x.winner === 'four' ? 'win' : 'lose'}">${x.winner === 'four' ? 'FOUR.JS' : x.winner === 'three' ? 'THREE.JS' : 'TIE'}</td>
     </tr>`).join('');
-    if (d.note) document.getElementById('method').textContent = d.note;
+    const env = typeof d.environment === 'string' ? d.environment
+      : d.environment ? `${d.environment.browser} · ${d.environment.renderer} · ${d.environment.viewport} · warm-up ${d.environment.warmupSeconds}s, measured ${d.environment.measuredSeconds}s` : '';
+    document.getElementById('env').textContent =
+      [d.generatedAt ? `Generated ${d.generatedAt}.` : '', env, d.note || ''].filter(Boolean).join(' ');
+    const chars = d.scenarios?.characters;
+    document.getElementById('characters').textContent = chars?.skipped
+      ? `Secondary flagship scenario (100 rigged characters): skipped — ${chars.reason}`
+      : chars ? 'Secondary flagship scenario (100 rigged characters) included in the table above.'
+      : '';
   } catch {
     table.innerHTML = '<tr><td colspan="4" class="note">Run <code>npm run bench</code> to generate docs/benchmark.json.</td></tr>';
   }

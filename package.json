@@ -1,7 +1,7 @@
 {
   "name": "four.js",
-  "version": "1.0.0",
-  "description": "Four.js \u2014 a Blender-DNA, Unreal-style 3D game engine for the web. PBR + Lumen-style GI + Nanite-style LOD + ACES + SSR/SSAO/bloom, physics, particles and audio in one zero-dependency ES module.",
+  "version": "2.0.0",
+  "description": "Four.js \u2014 a Blender-DNA, Unreal-style creative 3D game engine for the web. PBR + Lumen-style GI + Nanite-style LOD + ACES + SSR/SSAO/bloom, skeletal animation and rigging (fighting is one flagship showcase), GLB loading, physics, a scene editor, particles and audio in one zero-dependency ES module.",
   "type": "module",
   "main": "./dist/four.js",
   "module": "./dist/four.js",
@@ -23,6 +23,7 @@
   },
   "files": [
     "dist/",
+    "mcp/",
     "llms.txt",
     "README.md",
     "LICENSE"
@@ -43,7 +44,11 @@
     "engine",
     "gamedev",
     "blender",
-    "pbr"
+    "pbr",
+    "skeletal-animation",
+    "rigging",
+    "physics",
+    "editor"
   ],
   "license": "MIT",
   "author": "NinjaSin150",

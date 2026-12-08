@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Four.js — Fight Arena</title>
+<link rel="stylesheet" href="style.css" />
+</head>
+<body>
+<canvas id="c"></canvas>
+<div class="title">
+  <div class="kicker">FOUR.JS / FLAGSHIP SHOWCASE</div>
+  <h1>Fight Arena</h1>
+  <p>Skeletal rigging, fight animation, hit-stop and impact shake in a neon ring — one showcase of the Four.js creative engine.</p>
+  <span class="tag">DRAG TO ORBIT</span>
+</div>
+<div class="hint">KEYS 1–6: IDLE · RUN · PUNCH · KICK · HITSTUN · DASH &nbsp;(SHIFT = FIGHTER 2)</div>
+<script type="module">
+  import { create } from '../dist/four.js';
+  const q = new URLSearchParams(location.search).get('q') || 'high';
+  const app = create('#c', { demo: 'fight', quality: q, hud: true, title: 'FIGHT ARENA' });
+  window.__FOUR_APP = app;
+  const CLIPS = ['idle', 'run', 'punch', 'kick', 'hitstun', 'dash'];
+  window.addEventListener('keydown', (e) => {
+    const i = ['1', '2', '3', '4', '5', '6'].indexOf(e.key);
+    if (i < 0) return;
+    const fight = window.__FOUR_FIGHT__ || app.fight;
+    fight?.play?.(CLIPS[i], e.shiftKey ? 1 : 0);
+  });
+  window.__READY = true;
+</script>
+</body>
+</html>

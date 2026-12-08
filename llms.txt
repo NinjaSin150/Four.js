@@ -1,8 +1,9 @@
-# Four.js v1.0.0 — AI cheat sheet
+# Four.js v2.0.0 — AI cheat sheet
 
-Four.js is a zero-dependency WebGL2 game engine (MIT). One ES module, ~110 kB minified.
+Four.js is a zero-dependency WebGL2 creative 3D game engine (MIT) — general-purpose, not
+fight-only; fighting is one flagship showcase of its skeletal animation. One ES module. VERSION = '2.0.0'.
 Import: `import { create } from 'four.js'` or `import * as FOUR from 'four.js'`.
-CDN: `https://unpkg.com/four.js@1.0.0/dist/four.js` (ESM) or `dist/four.global.js` (window.FOUR).
+CDN: `https://unpkg.com/four.js@2.0.0/dist/four.js` (ESM) or `dist/four.global.js` (window.FOUR).
 Global compatibility alias: `window.VoltForge` points to the same namespace.
 
 ## Boot
@@ -15,6 +16,8 @@ const app = create('#canvas', {
   adaptive: true,      // dynamic resolution
   controls: true,      // orbit / wheel zoom
   autoStart: true,
+  renderMode: 'headed', // 'headed' | 'headless' | 'hybrid' (see Render modes)
+  editor: true,         // SceneEditor overlay, toggle F1 / ~
 });
 app.onFrame((dt, time, engine) => { /* game loop */ });
 ```
@@ -31,6 +34,10 @@ app.onFrame((dt, time, engine) => { /* game loop */ });
 - `engine.setQuality('low'|'medium'|'high'|'ultra')`, `engine.setAdaptive(bool)`
 - `engine.burst(pos, opts)`, `engine.trail(pos, opts)`
 - `engine.capture()` -> PNG data URL
+- `engine.hitStop(seconds)` freeze-frame impact; `engine.shake(amplitude, duration)` camera shake
+- `engine.step(dt)` advance simulation manually; `engine.renderOnce()` render one frame
+- `engine.captureFrame()` -> PNG data URL of current frame; `engine.setRenderMode(mode)`
+- `engine.editor` SceneEditor | null; `engine.renderMode` current mode
 - `engine.stats` -> { fps, tris, drawCalls, instances, particles, lods, resolutionScale, quality, gpu }
 
 ## Entity / scene
@@ -62,10 +69,75 @@ Textures: `new Texture('url')` or pass a string / image / canvas. Broken URLs fa
 `app.addLight('sun', { color: '#fff2dd', intensity: 2.6, direction: [0.5, 0.85, 0.35], castShadow: true })`
 Up to 8 point/spot lights are active per frame (sorted by intensity × range); extras are culled.
 
+
+## General creation (the engine is not fight-only)
+Build scenes with spawn/addLight, PBR material()/MAT presets, geo generators (Cube, Sphere,
+TorusKnot, Capsule, ...), particles (burst/trail), procedural audio (sfx/music), physics,
+SceneEditor, demos (island/arena/neon/asteroids), render modes and GLB export. Rigging/fighting
+below is one flagship showcase of the skeletal animation system.
+
+## Render modes (headed / headless / hybrid)
+`create(target, { renderMode: 'headed' })` visible canvas + rAF loop (default, for humans).
+`create(target, { renderMode: 'headless' })` no display loop: drive it yourself with
+`engine.step(1/60); engine.renderOnce(); const png = engine.captureFrame();` (AI agents, tests).
+`create(target, { renderMode: 'hybrid' })` headed loop plus on-demand step/capture.
+`engine.setRenderMode('headless'|'headed'|'hybrid')` switches at runtime.
+
+## Skeletal rigging + animation (flagship showcase: fighting)
+Exports: `Rig`, `Bone`, `Animator`, `AnimationClip`, `createFightClips`, `createFighter`,
+`CombatSystem`, `attachFighterBoxes`.
+```js
+import { create, createFighter, createFightClips, CombatSystem, attachFighterBoxes } from 'four.js';
+const app = create('#stage', { editor: true });
+const clips = createFightClips();               // { idle, punch, kick, block, hit, ... }
+const hero = createFighter(app, { name: 'Hero', position: [-1.2, 0, 0] });
+const rival = createFighter(app, { name: 'Rival', position: [1.2, 0, 0] });
+for (const f of [hero, rival]) {
+  for (const [name, clip] of Object.entries(clips)) f.animator.add(name, clip);
+  attachFighterBoxes(f);                        // standard hitboxes/hurtboxes
+  f.animator.play('idle', { fade: 0.15, loop: true });
+}
+const combat = new CombatSystem(app);
+combat.addFighter(hero); combat.addFighter(rival);
+combat.onHit((hit) => { app.hitStop(0.06); app.shake(0.12, 0.18);
+  hit.defender.animator.play('hit', { fade: 0.05 }); });
+app.onFrame((dt) => combat.update(dt));
+hero.animator.play('punch', { fade: 0.08 });
+hero.animator.play('kick', { fade: 0.08, rootMotion: true });
+hero.animator.play('block', { fade: 0.05, layer: 'upper', mask: ['spine', 'armL', 'armR'] });
+```
+- `animator.play(name, { fade, loop, layer, mask, rootMotion })`: crossfade seconds, loop flag,
+  layer index/name, bone-name mask (only those bones driven), root motion applies root translation.
+- `new Rig({ bones })`, `rig.bone(name)`, `rig.addBone(bone)`; `new Bone(name, { parent, position, rotation, length })`.
+- `rig.attachHitbox(boneOrName, { radius, offset, active })` -> hitbox on that bone.
+- `new AnimationClip(name, { duration, tracks, loop })`; `new Animator(rig)`, `animator.add(name, clip)`,
+  `animator.update(dt)`.
+- `createFighter(engine, { name, position, color, hp })` -> { entity, rig, animator, body, hp, play }.
+
+## GLB
+`await loadGLB(urlOrData, { engine })` -> { scene/entities, rig, animator, clips } (meshes + skin + clips).
+`parseGLB(arrayBufferOrUint8Array)` -> parsed model without attaching to a scene.
+`await exportGLB(sceneOrEntity)` -> ArrayBuffer (binary glTF).
+
+## Scene editor
+`create('#stage', { editor: true })` or `new SceneEditor(engine)`; toggle overlay with F1 or ~.
+`editor.toggle()`, `editor.show()`, `editor.hide()`, `editor.select(entity)`, `editor.dispose()`.
+
 ## Physics
 `engine.attachBody(entity, { dynamic, shape: 'sphere'|'box', radius, half, mass, restitution, friction, vel, isTrigger, onCollide, onTriggerEnter, onTriggerExit })`
 World: `world.step(dt)`, `world.raycast(origin, dir, maxDist)`, `world.remove(body)`.
 Body: `applyImpulse(v)`, `pos`, `vel`, `quat`, `sleeping`, `isTrigger`.
+Namespace: `Physics.World`, `Physics.Body`, `Physics.RigidBody` (same class as Body),
+`Physics.CharacterController`. Top-level exports also include `PhysicsWorld`, `Body`, `RigidBody`,
+`CharacterController`.
+```js
+import { Physics, CharacterController } from 'four.js';
+const world = new Physics.World({ gravity: [0, -9.8, 0] });
+const crate = new Physics.RigidBody({ shape: 'box', half: [0.5,0.5,0.5], dynamic: true });
+world.add(crate); crate.applyImpulse([0, 6, 0]);
+const player = new CharacterController(world, { radius: 0.35, height: 1.8, speed: 5 });
+player.move([0, 0, -1], dt); player.jump(); player.update(dt); player.grounded;
+```
 
 ## Particles
 `app.burst([x,y,z], { count, speed, spread, color: [r,g,b,a], size, sizeEnd, life, gravity, drag })`
@@ -99,10 +171,14 @@ Quality presets set these automatically; dynamic resolution lowers `engine._resS
 ## MCP server
 `node mcp/server.js` (stdio, JSON-RPC 2.0). Tools:
 `get_fourjs_docs({ query })`, `list_blender_presets({})`, `capture_screenshot({ url, output })`,
-`check_console_errors({ url })`.
+`check_console_errors({ url })`, `get_v2_api_docs({ topic })` (rig/animator/physics/render-mode/
+glb/combat/editor), `fourjs_fight_codegen({})`, `fourjs_physics_codegen({})`,
+`fourjs_render_mode_codegen({ mode })`, plus general-creation tools
+`fourjs_scene_codegen({ theme })`, `fourjs_look_codegen({ mood })`, `fourjs_export_codegen({})`.
+Screenshot/console tools need Playwright; docs/codegen do not.
 
 ## Repository
-`npm run build` -> dist/four.js, four.min.js, four.global.js, four.global.min.js
+`npm run build` -> dist/four.js, four.min.js, four.global.js, four.global.min.js, four.d.ts, converter/
 `npm test` -> 10-stage torture gauntlet (fails on any console error)
 `npm run bench` -> docs/benchmark.json
 `npm run shots` -> examples/screenshots/*.png

@@ -14,7 +14,10 @@
   addEventListener('unhandledrejection', (e) => window.__ERR.push('rejection: ' + String(e.reason)));
 </script>
 <script type="module">
-  import { create, material, geo, math, buildDemo, DEMOS } from '../dist/four.js';
+  import {
+    create, material, geo, math, buildDemo, DEMOS,
+    Rig, Animator, createFightClips, createFighter, attachFighterBoxes,
+  } from '../dist/four.js';
 
   const app = create('#c', { quality: 'high', hud: false, demo: 'none', adaptive: false, controls: false });
   let frames = 0;
@@ -64,6 +67,140 @@
       }
     }
     return { min, max, avg: sum / n, range: max - min };
+  }
+
+
+  // ---- v2 fighter helpers (shape-tolerant, same contract as unit.mjs) ----
+  const asList = (c) => !c ? [] : Array.isArray(c) ? c : c instanceof Map ? [...c.values()] : typeof c === 'object' ? Object.values(c) : [];
+  function bonesOf(rig) {
+    if (!rig) return [];
+    for (const c of [rig.bones, rig.joints, rig.boneList, rig.skeleton?.bones, rig.skeleton?.joints]) {
+      if (!c) continue;
+      if (c instanceof Map) return [...c.entries()].map(([n, b]) => ({ name: b?.name || String(n), bone: b }));
+      if (Array.isArray(c)) return c.map((b, i) => ({ name: b?.name || `bone${i}`, bone: b }));
+      if (typeof c === 'object') return Object.entries(c).map(([n, b]) => ({ name: b?.name || n, bone: b }));
+    }
+    return [];
+  }
+  function rigBoundsFinite(rig) {
+    // Prefer the rig's own bounds; fall back to bone-matrix translations.
+    try {
+      const b = typeof rig?.bounds === 'function' ? rig.bounds()
+        : typeof rig?.getBounds === 'function' ? rig.getBounds()
+        : rig?.aabb || rig?.boundingBox || null;
+      const flat = [];
+      (function walk(v) {
+        if (v == null) return;
+        if (typeof v === 'number') { flat.push(v); return; }
+        if (ArrayBuffer.isView(v) || Array.isArray(v)) { for (const x of v) walk(x); return; }
+        if (typeof v === 'object') { walk(v.min); walk(v.max); if (Number.isFinite(v.x)) flat.push(v.x, v.y, v.z || 0); }
+      })(b);
+      if (flat.length >= 6) return flat.every(Number.isFinite);
+    } catch { /* fall through to matrices */ }
+    const mats = rig?.boneMatrices || rig?.skinMatrices || rig?.jointMatrices || rig?.matrices;
+    if (mats && mats.length >= 16) {
+      for (let i = 0; i < mats.length; i++) if (!Number.isFinite(mats[i])) return false;
+      return true;
+    }
+    const bones = bonesOf(rig);
+    if (!bones.length) return false;
+    return bones.every(({ bone }) => {
+      const m = bone?.matrixWorld || bone?.worldMatrix || bone?.matrix;
+      if (m && m.length >= 16) return Array.from(m).every(Number.isFinite);
+      const pos = bone?.worldPosition || bone?.position || bone?.pos;
+      return !!pos && [pos[0] ?? pos.x, pos[1] ?? pos.y, pos[2] ?? pos.z ?? 0].every(Number.isFinite);
+    });
+  }
+  function clipCatalog(rig) {
+    let raw = null;
+    try { raw = createFightClips(); } catch { raw = null; }
+    let entries = raw && typeof raw === 'object' && !Array.isArray(raw) && !(raw instanceof Map)
+      ? Object.entries(raw).map(([n, c]) => ({ name: n, clip: c }))
+      : asList(raw).map((c, i) => ({ name: c?.name || (raw instanceof Map ? [...raw.keys()][i] : `clip${i}`), clip: c }));
+    if (!entries.length && rig) {
+      try {
+        const r2 = createFightClips(rig);
+        entries = r2 && typeof r2 === 'object' && !Array.isArray(r2) && !(r2 instanceof Map)
+          ? Object.entries(r2).map(([n, c]) => ({ name: n, clip: c }))
+          : asList(r2).map((c, i) => ({ name: c?.name || `clip${i}`, clip: c }));
+      } catch { /* empty catalog: literal clip names below still attempted */ }
+    }
+    return entries;
+  }
+  function makeAnimator(rig, catalog) {
+    const clipsObj = {};
+    for (const { name, clip } of catalog) clipsObj[String(name)] = clip;
+    for (const args of [[rig, clipsObj], [clipsObj], [rig], []]) {
+      let anim = null;
+      try { anim = new Animator(...args); } catch { continue; }
+      if (!anim || typeof anim.play !== 'function') continue;
+      for (const { name, clip } of catalog) {
+        try {
+          if (typeof anim.addClip === 'function') { try { anim.addClip(String(name), clip); } catch { anim.addClip(clip); } }
+          else if (typeof anim.register === 'function') anim.register(String(name), clip);
+          else if (typeof anim.add === 'function') anim.add(String(name), clip);
+        } catch { /* container fill below */ }
+        try {
+          if (anim.clips instanceof Map && !anim.clips.has(String(name))) anim.clips.set(String(name), clip);
+          else if (anim.clips && typeof anim.clips === 'object' && !anim.clips[String(name)]) anim.clips[String(name)] = clip;
+        } catch { /* read-only */ }
+      }
+      return anim;
+    }
+    return null;
+  }
+  function updateFighter(f, dt) {
+    const anim = f.animator, rig = f.rig;
+    if (anim) {
+      if (typeof anim.update === 'function') anim.update(dt, rig);
+      else if (typeof anim.tick === 'function') anim.tick(dt, rig);
+      else if (typeof anim.step === 'function') anim.step(dt, rig);
+    }
+    if (rig) {
+      if (typeof rig.update === 'function') rig.update(dt);
+      else if (typeof rig.evaluate === 'function') rig.evaluate(dt);
+      else if (typeof rig.computeMatrices === 'function') rig.computeMatrices();
+    }
+  }
+  // Build one fighter, discovering createFighter's accepted shape once.
+  // Shared geometry/material are passed in opts so a conforming
+  // implementation can instance/share instead of cloning per fighter.
+  let fighterShape = null;
+  function spawnFighter(opts) {
+    const shapes = [
+      ['app+opts', () => createFighter(app, opts)],
+      ['scene+opts', () => createFighter(app.scene, opts)],
+      ['opts+scene', () => createFighter({ ...opts, scene: app.scene, engine: app })],
+      ['opts', () => createFighter(opts)],
+      ['app', () => createFighter(app)],
+    ];
+    const ordered = fighterShape ? shapes.filter(([n]) => n === fighterShape).concat(shapes.filter(([n]) => n !== fighterShape)) : shapes;
+    for (const [name, fn] of ordered) {
+      try {
+        const f = fn();
+        if (f && (f.rig || f.animator || f.entity)) { fighterShape = name; return f; }
+      } catch { /* next shape */ }
+    }
+    return null;
+  }
+  function normalizeFighter(f, catalog) {
+    if (!f) return null;
+    const rig = f.rig || f.skeleton || (bonesOf(f).length ? f : null) || Rig.humanoid();
+    const animator = f.animator || makeAnimator(rig, catalog);
+    return { raw: f, rig, animator, entity: f.entity || ((f.mesh || f.geo) ? f : null) };
+  }
+  function placeFighter(f, position, yaw) {
+    for (const target of [f.raw, f.entity, f.rig]) {
+      if (!target) continue;
+      try { target.position = [...position]; } catch { /* read-only transform */ }
+      try { if (target.pos) target.pos = [...position]; } catch { /* ignore */ }
+      try { target.rotationY = yaw; } catch { /* ignore */ }
+      try { if (target.rotation && !ArrayBuffer.isView(target.rotation)) target.rotation = [0, yaw, 0]; } catch { /* ignore */ }
+    }
+    if (f.entity && app.scene.entities && !app.scene.entities.has(f.entity.id)) {
+      try { app.scene.add(f.entity); } catch { /* createFighter may already register it */ }
+    }
+    if (f.entity) app.scene.touch?.(f.entity);
   }
 
   const tests = {
@@ -236,6 +373,156 @@
       const pass = !threw && eng && eng.renderer.noGL;
       if (eng) eng.dispose();
       return { pass, detail: `threw=${threw ? threw.message : 'none'} noGL=${eng ? eng.renderer.noGL : 'n/a'}` };
+    },
+
+
+    async fighters100() {
+      reset();
+      const err0 = window.__ERR.length;
+      const localErrors = [];
+      app.spawn({ geo: geo.plane(60, 60, 2), material: material({ color: [0.03, 0.04, 0.06], roughness: 0.5 }), position: [0, 0, 0] });
+      const probeRig = Rig.humanoid();
+      const catalog = clipCatalog(probeRig);
+      const clipName = (re, fallback) => {
+        const hit = catalog.find(({ name }) => re.test(String(name).toLowerCase()));
+        return hit ? String(hit.name) : fallback;
+      };
+      const runClip = clipName(/run|walk/, 'run');
+      const punchClip = clipName(/punch/, 'punch');
+      const kickClip = clipName(/kick/, 'kick');
+      const upperBones = bonesOf(probeRig).map((b) => String(b.name))
+        .filter((n) => /spine|chest|arm|hand|head|shoulder/i.test(n));
+
+      const fighters = [];
+      let hitboxes = 0, maskFallbacks = 0;
+      const distinctGeo = new Set();
+      for (let i = 0; i < 100; i++) {
+        const gx = (i % 10 - 4.5) * 2.2, gz = (Math.floor(i / 10) - 4.5) * 2.2;
+        try {
+          const built = createFighter({ color: i % 2 ? 0x223044 : 0x33222e, accent: i % 2 ? 0x22d3ee : 0xf0f });
+          const rig = built.rig;
+          const animator = makeAnimator(rig, catalog);
+          const yaw = (i % 8) * Math.PI / 4;
+          const rotation = [0, Math.sin(yaw / 2), 0, Math.cos(yaw / 2)];
+          const entity = app.spawn({ name: `fighter${i}`, geo: built.geometry, material: built.material, rig, position: [gx, 0, gz], rotation });
+          if (built.trimGeometry) app.spawn({ name: `fighter${i}-trim`, geo: built.trimGeometry, material: built.trimMaterial, rig, position: [gx, 0, gz], rotation });
+          distinctGeo.add(built.geometry);
+          const f = { raw: built, rig, animator, entity, geometry: built.geometry };
+          animator?.play(runClip, { fade: 0.15, loop: true, layer: 0 });
+          try {
+            animator?.play(i % 2 ? punchClip : kickClip,
+              { fade: 0.1 + (i % 5) * 0.03, loop: true, layer: 1, mask: 'upperBody' });
+          } catch {
+            maskFallbacks++;
+            animator?.play(i % 2 ? punchClip : kickClip, { fade: 0.1, loop: true, layer: 1, mask: upperBones });
+          }
+          try { attachFighterBoxes(rig); } catch { /* manual hitbox below */ }
+          const hand = bonesOf(rig).map((b) => String(b.name)).find((n) => /hand/i.test(n));
+          if (hand && rig.attachHitbox(hand, { radius: 0.25, active: i % 2 === 0 })) hitboxes++;
+          fighters.push(f);
+        } catch (e) {
+          localErrors.push(`fighter ${i}: ${e && e.message || e}`);
+        }
+      }
+      app.setCamera({ target: [0, 1, 0], dist: 32, yaw: 0.7, pitch: 0.35, fov: 55 });
+
+      let hitStops = 0, sinceHitStop = 0;
+      let t0 = performance.now();
+      const off = app.onFrame((dt) => {
+        const step = Number.isFinite(dt) && dt > 0 ? Math.min(dt, 0.05) : 1 / 60;
+        for (const f of fighters) {
+          try { updateFighter(f, step); f.rig.updateBounds?.(f.geometry.positions, f.geometry.skinIndices, f.geometry.skinWeights); } catch (e) { if (localErrors.length < 5) localErrors.push('update: ' + (e && e.message || e)); }
+        }
+        sinceHitStop = (performance.now() - t0) / 1000;
+        if (sinceHitStop >= 1) {
+          t0 = performance.now();
+          try { app.hitStop?.(0.05); hitStops++; } catch (e) { localErrors.push('hitStop: ' + (e && e.message || e)); }
+          try { app.shake?.(0.08); } catch { /* shake is cosmetic here */ }
+        }
+      });
+      const frames0 = frames;
+      await new Promise((r) => setTimeout(r, 4000));
+      const elapsed = (performance.now() - t0) / 1000;
+      const measuredFps = (frames - frames0) / elapsed;
+      off();
+      const stats = { ...app.stats };
+      const finiteBounds = fighters.filter((f) => rigBoundsFinite(f.rig)).length;
+      const errDelta = window.__ERR.length - err0;
+      for (const f of fighters) { try { f.raw.dispose?.(); } catch { /* scene reset cleans up */ } }
+      // Modest FPS bar: SwiftShader software rendering, 100 skinned rigs.
+      const pass = fighters.length === 100 && localErrors.length === 0 && errDelta === 0 &&
+        finiteBounds === 100 && measuredFps > 3 && Number.isFinite(measuredFps) && stats.drawCalls >= 50 && stats.tris > 50000 && hitStops >= 1;
+      return {
+        pass,
+        detail: `fighters=${fighters.length} fps=${measuredFps.toFixed(1)} statsFps=${Number.isFinite(stats.fps) ? stats.fps.toFixed(1) : 'n/a'} ` +
+          `draws=${stats.drawCalls} tris=${stats.tris} finiteBounds=${finiteBounds}/100 hitboxes=${hitboxes} ` +
+          `hitStops=${hitStops} maskFallbacks=${maskFallbacks} distinctGeo=${distinctGeo.size} shape=${fighterShape} ` +
+          `errors=${errDelta + localErrors.length}${localErrors.length ? ' first=' + localErrors[0] : ''}`,
+      };
+    },
+
+    async brokenRig() {
+      reset();
+      const err0 = window.__ERR.length;
+      const warnings = [];
+      const threw = [];
+      const origWarn = console.warn;
+      console.warn = (...a) => { warnings.push(a.map(String).join(' ')); };
+      let invalidHitbox = 'not-tried', rendered = null;
+      try {
+        app.spawn({ geo: geo.plane(30, 30, 2), material: material({ color: [0.03, 0.04, 0.06], roughness: 0.5 }), position: [0, 0, 0] });
+        const raw = spawnFighter({ position: [0, 0, 0], geo: shared.cube, material: mats[1] });
+        const catalog = clipCatalog(Rig.humanoid());
+        const f = normalizeFighter(raw, catalog) || { raw: null, rig: Rig.humanoid(), animator: null, entity: null };
+        if (!f.animator) f.animator = makeAnimator(f.rig, catalog);
+        placeFighter(f, [0, 0, 0], 0);
+        const attempt = (label, fn) => { try { return fn(); } catch (e) { threw.push(`${label}: ${e && e.message || e}`); return undefined; } };
+
+        // Malformed skin weights, every plausible entry point.
+        const badWeights = new Float32Array([NaN, Infinity, -5, 0, 2, NaN, -Infinity, 0.5]);
+        attempt('Rig malformed weights', () => new Rig({ bones: [], skinWeights: badWeights, weights: badWeights }));
+        attempt('setSkinWeights', () => f.rig.setSkinWeights?.(badWeights));
+        attempt('assign skinWeights', () => { f.rig.skinWeights = badWeights; });
+        attempt('assign weights', () => { f.rig.weights = badWeights; });
+        attempt('geo skinWeights', () => {
+          const g = f.entity?.mesh?.geo;
+          // Only mutate a fighter-owned skinned geometry, never shared geo.
+          if (g && g !== shared.cube && ('skinWeights' in g || 'skinIndices' in g)) {
+            g.skinWeights = badWeights;
+            g.skinIndices = new Float32Array([NaN, -1, 999, 0]);
+          }
+        });
+
+        // Missing clip, invalid hitbox bone, NaN pose/timing inputs.
+        attempt('missing clip', () => f.animator?.play('__no_such_clip__', { fade: 0.1, loop: true }));
+        invalidHitbox = attempt('invalid hitbox', () => f.rig.attachHitbox('NonExistentBone', { radius: 0.25, active: true }));
+        attempt('NaN fade play', () => f.animator?.play(catalog[0] ? String(catalog[0].name) : 'idle', { fade: NaN, loop: true, layer: NaN, mask: 'upperBody' }));
+        attempt('NaN animator update', () => updateFighter(f, NaN));
+        attempt('Infinity animator update', () => updateFighter(f, Infinity));
+        attempt('NaN pose', () => f.rig.setPose?.({ Hips: [NaN, NaN, NaN], Head: [Infinity, 0, 0] }));
+        attempt('NaN bone transform', () => {
+          const bone = bonesOf(f.rig)[0]?.bone;
+          if (bone) { bone.position = [NaN, Infinity, 0]; bone.quaternion = [NaN, NaN, NaN, NaN]; bone.scale = [NaN, 1, 1]; }
+        });
+        attempt('NaN hitStop/shake', () => { app.hitStop?.(NaN); app.shake?.(NaN); });
+
+        // Recovery: normal updates, then the engine must still render.
+        for (let i = 0; i < 30; i++) attempt('recovery update', () => updateFighter(f, 1 / 60));
+        app.setCamera({ target: [0, 1, 0], dist: 10, yaw: 0.7, pitch: 0.35, fov: 55 });
+        attempt('render', () => app.renderer.render(app.scene, app.camera, app._renderState()));
+        rendered = sampleFrame();
+      } finally {
+        console.warn = origWarn;
+      }
+      const errDelta = window.__ERR.length - err0;
+      const pass = threw.length === 0 && errDelta === 0 && warnings.length >= 1 &&
+        invalidHitbox === null && !!rendered && rendered.max > 0;
+      return {
+        pass,
+        detail: `warnings=${warnings.length} threw=${threw.length}${threw.length ? ' [' + threw.join('; ') + ']' : ''} ` +
+          `invalidHitbox=${String(invalidHitbox)} errors=${errDelta} pixelRange=${rendered ? rendered.min.toFixed(0) + '..' + rendered.max.toFixed(0) : 'n/a'} ` +
+          `firstWarning=${warnings[0] ? warnings[0].slice(0, 80) : 'none'}`,
+      };
     },
 
     async visual() {

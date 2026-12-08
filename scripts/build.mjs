@@ -7,7 +7,7 @@ mkdirSync(`${outdir}/converter`, { recursive: true });
 copyFileSync('src/converter/convert.py', `${outdir}/converter/convert.py`);
 
 const banner = {
-  js: '/* Four.js v1.0.0 — MIT License — https://github.com/NinjaSin150/Four.js */',
+  js: '/* Four.js v2.0.0 — MIT License — https://github.com/NinjaSin150/Four.js */',
 };
 
 const common = {
@@ -37,3 +37,726 @@ for (let i = 0; i < results.length; i++) {
 const globalPath = `${outdir}/four.global.js`;
 const globalSrc = readFileSync(globalPath, 'utf8');
 writeFileSync(globalPath, globalSrc + '\nif (typeof window !== "undefined") { window.FOUR = window.FOUR || Four; window.Four = Four; }\n');
+
+// Type declarations are generated from the template below, independent of
+// src/index.js, so the build stays correct while modules are integrated.
+const DTS = `// Four.js v2.0.0 — TypeScript definitions
+// Zero-dependency WebGL2 game engine: PBR + GI + LOD + ACES + post FX +
+// skeletal fight animation / rigging + GLB + physics + scene editor.
+
+export const VERSION: '2.0.0';
+
+export type Vec3 = [number, number, number];
+export type Quat = [number, number, number, number];
+export type RGB = [number, number, number];
+export type Quality = 'low' | 'medium' | 'high' | 'ultra';
+export type RenderMode = 'headed' | 'headless' | 'hybrid';
+
+export interface MaterialOptions {
+  color?: RGB | string | number;
+  metallic?: number;
+  metalness?: number;
+  roughness?: number;
+  emissive?: RGB | string | number;
+  emissiveIntensity?: number;
+  opacity?: number;
+  transparent?: boolean;
+  flat?: boolean;
+  unlit?: boolean;
+  side?: 'front' | 'double';
+  tex?: Texture | HTMLImageElement | HTMLCanvasElement | string;
+  normalMap?: Texture | HTMLImageElement | HTMLCanvasElement | string;
+  normalScale?: number;
+  castShadow?: boolean;
+  name?: string;
+  [key: string]: unknown;
+}
+
+export declare class Material {
+  color: RGB; metallic: number; roughness: number; emissive: RGB;
+  emissiveIntensity: number; opacity: number; transparent: boolean;
+  flat: boolean; unlit: boolean; side: 'front' | 'double';
+  tex: Texture | null; normalMap: Texture | null; normalScale: number;
+  texEnabled: boolean; castShadow: boolean; name: string;
+  constructor(props?: MaterialOptions);
+  set(props: MaterialOptions): this;
+  clone(): Material;
+  dispose(): void;
+}
+export declare function material(props?: MaterialOptions): Material;
+export { Material as MeshStandardMaterial };
+export { Material as MeshPhysicalMaterial };
+export { Material as MeshBasicMaterial };
+
+export declare class Texture {
+  constructor(src?: string | HTMLImageElement | HTMLCanvasElement,
+    opts?: { wrap?: 'repeat' | 'clamp'; filter?: 'linear' | 'nearest' });
+  ready: boolean;
+  image: HTMLImageElement | HTMLCanvasElement | null;
+  dispose(): void;
+}
+export declare function fallbackTexture(): Texture;
+
+export declare const MAT: {
+  standard(o?: MaterialOptions): Material;
+  metal(o?: MaterialOptions): Material;
+  plastic(o?: MaterialOptions): Material;
+  glass(o?: MaterialOptions): Material;
+  neon(o?: MaterialOptions): Material;
+  floor(o?: MaterialOptions): Material;
+  sand(o?: MaterialOptions): Material;
+  rock(o?: MaterialOptions): Material;
+};
+
+export interface GeometryData {
+  positions: Float32Array;
+  normals: Float32Array;
+  uvs: Float32Array;
+  indices: Uint16Array | Uint32Array;
+  aabb: [Vec3, Vec3];
+  lods?: GeometryData[] | null;
+  _id?: number;
+  [key: string]: unknown;
+}
+
+export interface LightOptions {
+  type: 'sun' | 'point' | 'spot' | 'ambient' | 'hemisphere';
+  color?: RGB | string | number;
+  intensity?: number;
+  range?: number;
+  direction?: Vec3;
+  position?: Vec3;
+  castShadow?: boolean;
+}
+
+export interface PhysicsOptions {
+  dynamic?: boolean;
+  shape?: 'sphere' | 'box' | 'capsule';
+  radius?: number;
+  half?: Vec3;
+  height?: number;
+  mass?: number;
+  restitution?: number;
+  friction?: number;
+  vel?: Vec3;
+  pos?: Vec3;
+  isTrigger?: boolean;
+  onCollide?: (other: Body, impulse: number) => void;
+  onTriggerEnter?: (other: Body, trigger: Body) => void;
+  onTriggerExit?: (other: Body, trigger: Body) => void;
+  [key: string]: unknown;
+}
+
+export interface EntityOptions {
+  name?: string;
+  parent?: number | null;
+  position?: Vec3;
+  rotation?: Quat;
+  scale?: Vec3;
+  visible?: boolean;
+  mesh?: { geo: GeometryData; material: Material };
+  geometry?: GeometryData;
+  geo?: GeometryData;
+  geoName?: string;
+  material?: Material | MaterialOptions;
+  light?: LightOptions;
+  physics?: PhysicsOptions;
+  userData?: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
+export declare class Entity {
+  id: number; name: string; parent: number | null;
+  position: Vec3; rotation: Quat; scale: Vec3; visible: boolean;
+  mesh: { geo: GeometryData; material: Material } | null;
+  light: Required<LightOptions> | null;
+  physics: PhysicsOptions | null;
+  userData: Record<string, unknown>;
+  onDispose: Array<() => void>;
+  world: Float32Array; local: Float32Array;
+  constructor(props?: EntityOptions);
+  dispose(): void;
+  [key: string]: unknown;
+}
+
+export declare class Scene {
+  entities: Map<number, Entity>;
+  roots: number[];
+  sky: { top: RGB; bottom: RGB; sun: RGB; sunIntensity: number; stars: number; sunDir?: Vec3 };
+  fog: { density: number; color: RGB };
+  background: RGB;
+  particleSystems: ParticleSystem[];
+  add(props: EntityOptions | Entity): Entity;
+  remove(idOrEntity: number | Entity): boolean;
+  clear(): void;
+  find(name: string): Entity | null;
+  childrenOf(id: number): Entity[];
+  touch(e: Entity): void;
+  evaluate(): void;
+  worldAABB(e: Entity): [Vec3, Vec3] | null;
+  buildGI(): Array<{ pos: Vec3; color: RGB; radius: number }>;
+  uniqueName(base: string): string;
+  [key: string]: unknown;
+}
+export declare function makeEntity(props?: EntityOptions): Entity;
+
+export interface RendererStats {
+  drawCalls: number; tris: number; instances: number;
+  particles: number; lods: number; culled: number;
+}
+
+export interface RenderState {
+  shadows?: boolean; shadowSize?: number;
+  bloom?: boolean; bloomStrength?: number; bloomThreshold?: number;
+  ssao?: boolean; ssaoStrength?: number; ssaoRadius?: number;
+  ssr?: boolean; ssrStrength?: number;
+  volumetric?: boolean; volumetricStrength?: number;
+  fxaa?: boolean; gi?: boolean; giEvery?: number; giStrength?: number;
+  exposure?: number; vignette?: number; grain?: number; chromatic?: number;
+  resolutionScale?: number; time?: number; lines?: Float32Array | null;
+  culling?: boolean; batching?: boolean; lod?: boolean;
+  fogScale?: number; sky?: boolean;
+  [key: string]: unknown;
+}
+
+export declare class Renderer {
+  gl: WebGL2RenderingContext;
+  canvas: HTMLCanvasElement;
+  stats: RendererStats;
+  shaderFailures: Array<{ name: string; error: string }>;
+  lost: boolean; noGL: boolean;
+  onContextLost?: () => void;
+  onContextRestored?: () => void;
+  constructor(canvas: HTMLCanvasElement, opts?: Record<string, unknown>);
+  render(scene: Scene, camera: CameraState, state?: RenderState): void;
+  releaseGeo(geo: GeometryData): void;
+  releaseTexture(tex: Texture): void;
+  dispose(): void;
+}
+
+export interface CameraState {
+  target: Vec3; dist: number; yaw: number; pitch: number;
+  fov: number; near: number; far: number; pos: Vec3;
+  lookAt: Vec3 | null; view: Float32Array; proj: Float32Array;
+}
+
+export interface EngineOptions {
+  quality?: Quality;
+  demo?: string;
+  hud?: boolean;
+  adaptive?: boolean;
+  controls?: boolean;
+  autoStart?: boolean;
+  /** 'headed' = visible canvas loop; 'headless' = no display loop, drive
+   *  with step()/renderOnce()/captureFrame() (AI agents, tests, servers);
+   *  'hybrid' = headed loop plus on-demand step/capture. */
+  renderMode?: RenderMode;
+  /** Enable the in-engine SceneEditor overlay (toggle with F1 or ~). */
+  editor?: boolean;
+  target?: Vec3; dist?: number; yaw?: number; pitch?: number; fov?: number;
+  maxParticles?: number;
+  title?: string;
+  [key: string]: unknown;
+}
+
+export interface EngineStats {
+  fps: number; tris: number; drawCalls: number; instances: number;
+  particles: number; lods: number; resolutionScale: number;
+  quality: Quality; gpu: string;
+}
+
+export declare class Engine {
+  canvas: HTMLCanvasElement;
+  scene: Scene;
+  renderer: Renderer;
+  world: PhysicsWorld;
+  camera: CameraState;
+  particles: ParticleSystem;
+  audio: AudioEngine;
+  hud: HUD | null;
+  editor: SceneEditor | null;
+  renderMode: RenderMode;
+  gpu: { name: string; cores: number; mobile: boolean; software: boolean; integrated: boolean; tier: Quality };
+  quality: Quality;
+  adaptive: boolean;
+  constructor(canvas: HTMLCanvasElement | string | null, opts?: EngineOptions);
+  start(): this;
+  stop(): this;
+  onFrame(fn: (dt: number, time: number, engine: Engine) => void): () => void;
+  setQuality(q: Quality): this;
+  setAdaptive(v: boolean): this;
+  setCamera(opts: { pos?: Vec3; lookAt?: Vec3; target?: Vec3; fov?: number; dist?: number; yaw?: number; pitch?: number }): this;
+  orbit(dx: number, dy: number): void;
+  zoom(d: number): void;
+  updateCamera(): void;
+  resize(): { w: number; h: number };
+  spawn(opts: EntityOptions & { ownGeo?: boolean; lod?: boolean; lodLevels?: number }): Entity;
+  addLight(type: LightOptions['type'], opts?: LightOptions & { name?: string }): Entity;
+  attachBody(entity: Entity, opts?: PhysicsOptions): Body | null;
+  remove(idOrEntity: number | Entity): boolean;
+  clear(): void;
+  burst(pos: Vec3, opts?: ParticleBurstOptions): void;
+  trail(pos: Vec3, opts?: ParticleTrailOptions): void;
+  capture(type?: string): string | null;
+  /** Freeze gameplay time for the given seconds (fight-game hit-stop). */
+  hitStop(seconds: number): void;
+  /** Camera shake: amplitude (world units / radians) over duration seconds. */
+  shake(amplitude: number, duration?: number): void;
+  /** Advance simulation by a fixed dt without relying on rAF. */
+  step(dt: number): void;
+  /** Render exactly one frame on demand (headless/hybrid). */
+  renderOnce(): void;
+  /** Capture the current frame (PNG data URL), rendering first if needed. */
+  captureFrame(type?: string): string | null;
+  setRenderMode(mode: RenderMode): this;
+  dispose(): void;
+  readonly stats: EngineStats;
+  [key: string]: unknown;
+}
+
+export declare function create(
+  target: HTMLCanvasElement | string | null,
+  opts?: EngineOptions,
+): Engine;
+export declare function createScene(): Scene;
+export declare function detectGPU(
+  gl: WebGL2RenderingContext | WebGLRenderingContext,
+): Engine['gpu'];
+export declare const PRESETS: Record<Quality, Required<RenderState> & { dprCap: number }>;
+
+// ---------------------------------------------------------------- physics
+export declare class Body {
+  id: number;
+  shape: 'sphere' | 'box' | 'capsule';
+  radius: number; half: Vec3;
+  pos: Vec3; vel: Vec3; angVel: Vec3; quat: Quat;
+  dynamic: boolean; mass: number; invMass: number;
+  restitution: number; friction: number;
+  isTrigger: boolean; sleeping: boolean;
+  entity: Entity | null;
+  onCollide?: (other: Body, impulse: number) => void;
+  onTriggerEnter?: (other: Body, trigger: Body) => void;
+  onTriggerExit?: (other: Body, trigger: Body) => void;
+  constructor(opts?: PhysicsOptions & { quat?: Quat });
+  applyImpulse(impulse: Vec3): void;
+  contains(p: Vec3): boolean;
+  readonly aabb: [Vec3, Vec3];
+  [key: string]: unknown;
+}
+export { Body as RigidBody };
+
+export declare class PhysicsWorld {
+  gravity: Vec3;
+  bodies: Body[];
+  events: Array<{ type: 'collide' | 'trigger'; a: Body; b: Body; impulse?: number }>;
+  constructor(opts?: { gravity?: Vec3; iterations?: number; cellSize?: number; allowSleep?: boolean });
+  add(opts: PhysicsOptions | Body): Body;
+  remove(body: Body): void;
+  clear(): void;
+  step(dt: number): void;
+  raycast(origin: Vec3, dir: Vec3, maxDist?: number):
+    { body: Body; point: Vec3; distance: number } | null;
+  [key: string]: unknown;
+}
+
+export interface CharacterControllerOptions {
+  radius?: number;
+  height?: number;
+  speed?: number;
+  jumpSpeed?: number;
+  gravity?: number;
+  position?: Vec3;
+  [key: string]: unknown;
+}
+
+export declare class CharacterController {
+  body: Body;
+  position: Vec3;
+  velocity: Vec3;
+  grounded: boolean;
+  constructor(world: PhysicsWorld, opts?: CharacterControllerOptions);
+  move(dir: Vec3, dt: number): void;
+  jump(): void;
+  update(dt: number): void;
+  dispose(): void;
+  [key: string]: unknown;
+}
+
+/** Physics namespace: Physics.World, Physics.Body, Physics.RigidBody,
+ *  Physics.CharacterController. */
+export declare const Physics: {
+  World: typeof PhysicsWorld;
+  Body: typeof Body;
+  RigidBody: typeof Body;
+  CharacterController: typeof CharacterController;
+};
+
+// ------------------------------------------------- rigging and animation
+export interface BoneOptions {
+  name?: string;
+  parent?: Bone | string | null;
+  position?: Vec3;
+  rotation?: Quat;
+  length?: number;
+  [key: string]: unknown;
+}
+
+export declare class Bone {
+  name: string;
+  parent: Bone | null;
+  children: Bone[];
+  position: Vec3;
+  rotation: Quat;
+  scale: Vec3;
+  length: number;
+  world: Float32Array;
+  constructor(nameOrOpts?: string | BoneOptions, opts?: BoneOptions);
+  add(child: Bone): this;
+  worldPosition(): Vec3;
+  [key: string]: unknown;
+}
+
+export interface HitboxOptions {
+  radius?: number;
+  offset?: Vec3;
+  active?: boolean;
+  damage?: number;
+  [key: string]: unknown;
+}
+
+export interface Hitbox {
+  bone: Bone;
+  radius: number;
+  offset: Vec3;
+  active: boolean;
+  position: Vec3;
+  [key: string]: unknown;
+}
+
+export declare class Rig {
+  bones: Bone[];
+  root: Bone | null;
+  entity: Entity | null;
+  hitboxes: Hitbox[];
+  constructor(opts?: { bones?: Array<Bone | BoneOptions>; entity?: Entity; [key: string]: unknown });
+  addBone(bone: Bone | BoneOptions): Bone;
+  bone(name: string): Bone | null;
+  getBone(name: string): Bone | null;
+  /** Attach a spherical combat hitbox to a bone (by name or Bone). */
+  attachHitbox(bone: string | Bone, opts?: HitboxOptions): Hitbox;
+  update(dt?: number): void;
+  dispose(): void;
+  [key: string]: unknown;
+}
+
+export interface AnimationTrack {
+  bone: string;
+  times: number[];
+  positions?: Vec3[];
+  rotations?: Quat[];
+  [key: string]: unknown;
+}
+
+export declare class AnimationClip {
+  name: string;
+  duration: number;
+  tracks: AnimationTrack[];
+  loop: boolean;
+  constructor(nameOrOpts?: string | {
+    name?: string; duration?: number; tracks?: AnimationTrack[]; loop?: boolean;
+    [key: string]: unknown;
+  }, opts?: { duration?: number; tracks?: AnimationTrack[]; loop?: boolean });
+  sample(time: number, rig: Rig, weight?: number): void;
+  [key: string]: unknown;
+}
+
+export interface PlayOptions {
+  /** Crossfade duration in seconds. */
+  fade?: number;
+  loop?: boolean;
+  /** Animation layer index/name for layered playback. */
+  layer?: number | string;
+  /** Bone-name mask: only these bones (and descendants) are driven. */
+  mask?: string[];
+  /** Apply root-bone translation to the entity. */
+  rootMotion?: boolean;
+  speed?: number;
+  [key: string]: unknown;
+}
+
+export declare class Animator {
+  rig: Rig | null;
+  clips: Map<string, AnimationClip>;
+  current: string | null;
+  constructor(rig?: Rig | null, opts?: Record<string, unknown>);
+  add(name: string, clip: AnimationClip | ((entity: Entity, dt: number) => void)): this;
+  addClip(clip: AnimationClip): this;
+  play(name: string, opts?: PlayOptions): this;
+  stop(layer?: number | string): this;
+  update(dt: number, entity?: Entity): this;
+  [key: string]: unknown;
+}
+
+/** Built-in procedural fight clips (idle, punch, kick, block, hit, KO, ...),
+ *  keyed by clip name, ready for Animator.add / play. */
+export declare function createFightClips(
+  rig?: Rig | Record<string, unknown>,
+): Record<string, AnimationClip>;
+
+// ------------------------------------------------------------------- GLB
+export interface GLBModel {
+  scene: Scene | Entity;
+  entities: Entity[];
+  rig: Rig | null;
+  animator: Animator | null;
+  clips: AnimationClip[];
+  [key: string]: unknown;
+}
+export declare function parseGLB(data: ArrayBuffer | Uint8Array): GLBModel;
+export declare function loadGLB(
+  urlOrData: string | ArrayBuffer | Uint8Array,
+  opts?: { engine?: Engine; scene?: Scene; [key: string]: unknown },
+): Promise<GLBModel>;
+export declare function exportGLB(
+  target?: Scene | Entity | Engine,
+  opts?: Record<string, unknown>,
+): Promise<ArrayBuffer> | ArrayBuffer;
+
+// ---------------------------------------------------------------- combat
+export interface FighterOptions {
+  name?: string;
+  position?: Vec3;
+  color?: RGB | string | number;
+  material?: Material | MaterialOptions;
+  hp?: number;
+  [key: string]: unknown;
+}
+
+export interface Fighter {
+  name: string;
+  entity: Entity;
+  rig: Rig;
+  animator: Animator;
+  body: Body | null;
+  hp: number;
+  play(name: string, opts?: PlayOptions): void;
+  [key: string]: unknown;
+}
+
+export declare function createFighter(
+  engineOrOpts?: Engine | FighterOptions,
+  opts?: FighterOptions,
+): Fighter;
+
+/** Attach standard hurtboxes/hitboxes to a fighter (or its rig). */
+export declare function attachFighterBoxes(
+  fighterOrRig: Fighter | Rig,
+  opts?: Record<string, unknown>,
+): Hitbox[];
+
+export interface CombatHit {
+  attacker: Fighter;
+  defender: Fighter;
+  damage: number;
+  hitbox: Hitbox;
+  [key: string]: unknown;
+}
+
+export declare class CombatSystem {
+  fighters: Fighter[];
+  constructor(engineOrOpts?: Engine | Record<string, unknown>, opts?: Record<string, unknown>);
+  addFighter(fighter: Fighter): this;
+  register(fighter: Fighter): this;
+  onHit(fn: (hit: CombatHit) => void): () => void;
+  update(dt: number): void;
+  dispose(): void;
+  [key: string]: unknown;
+}
+
+// ---------------------------------------------------------------- editor
+export declare class SceneEditor {
+  engine: Engine;
+  visible: boolean;
+  selected: Entity | null;
+  constructor(engine: Engine, opts?: Record<string, unknown>);
+  toggle(force?: boolean): void;
+  show(): void;
+  hide(): void;
+  select(entity: Entity | null): void;
+  dispose(): void;
+  [key: string]: unknown;
+}
+
+// ------------------------------------------------------- particles/audio
+export interface ParticleBurstOptions {
+  count?: number; speed?: number; spread?: number;
+  color?: [number, number, number, number];
+  size?: number; sizeEnd?: number; life?: number;
+  gravity?: number; drag?: number;
+}
+export interface ParticleTrailOptions {
+  rate?: number; dt?: number; jitter?: number; spread?: number;
+  vel?: Vec3; color?: [number, number, number, number];
+  size?: number; sizeEnd?: number; life?: number;
+  gravity?: number; drag?: number;
+}
+export declare class ParticleSystem {
+  max: number; alive: number; count: number;
+  blend: 'additive' | 'alpha';
+  constructor(opts?: { max?: number; blend?: 'additive' | 'alpha' });
+  emit(p?: { pos?: Vec3; vel?: Vec3; color?: [number, number, number, number];
+    size?: number; sizeEnd?: number; life?: number; gravity?: number; drag?: number }): number;
+  burst(pos: Vec3, opts?: ParticleBurstOptions): void;
+  trail(pos: Vec3, opts?: ParticleTrailOptions): void;
+  update(dt: number): void;
+  clear(): void;
+  dispose(): void;
+}
+
+export declare class AudioEngine {
+  ctx: AudioContext | null;
+  muted: boolean;
+  ensure(): boolean;
+  setMuted(m: boolean): void;
+  sfx(name: 'pickup' | 'jump' | 'hit' | 'laser' | 'explosion' | 'ui', opts?: { pitch?: number }): void;
+  music(theme?: 'synthwave' | 'chill'): void;
+  stopMusic(): void;
+  dispose(): void;
+}
+
+export declare class HUD {
+  constructor(host: HTMLElement, opts?: { title?: string; visible?: boolean });
+  update(stats: EngineStats, quality: Quality, resScale: number): void;
+  setVisible(v: boolean): void;
+  dispose(): void;
+}
+
+// ------------------------------------------------------------------- math
+export declare const math: {
+  clamp(v: number, a: number, b: number): number;
+  lerp(a: number, b: number, t: number): number;
+  smoothstep(a: number, b: number, x: number): number;
+  num(v: unknown, def?: number, min?: number, max?: number): number;
+  vec3(v: unknown, def?: Vec3, min?: number, max?: number): Vec3;
+  quatNorm(q: unknown, def?: Quat): Quat;
+  colorToRGB(c: unknown, def?: RGB): RGB;
+  v3: {
+    add(a: Vec3, b: Vec3): Vec3; sub(a: Vec3, b: Vec3): Vec3;
+    scale(a: Vec3, s: number): Vec3; dot(a: Vec3, b: Vec3): number;
+    cross(a: Vec3, b: Vec3): number; len(a: Vec3): number;
+    norm(a: Vec3): Vec3; lerp(a: Vec3, b: Vec3, t: number): Vec3;
+    dist(a: Vec3, b: Vec3): number;
+  };
+  m4: {
+    identity(o: Float32Array): Float32Array;
+    mul(o: Float32Array, a: Float32Array, b: Float32Array): Float32Array;
+    fromTRS(o: Float32Array, t: Vec3, r: Quat, s: Vec3): Float32Array;
+    perspective(o: Float32Array, fovY: number, aspect: number, near: number, far: number): Float32Array;
+    ortho(o: Float32Array, l: number, r: number, b: number, t: number, n: number, f: number): Float32Array;
+    lookAt(o: Float32Array, eye: Vec3, center: Vec3, up: Vec3): Float32Array;
+    invert(o: Float32Array, a: Float32Array): Float32Array;
+    transformPoint(m: Float32Array, p: Vec3): Vec3;
+    transformDir(m: Float32Array, p: Vec3): Vec3;
+  };
+  frustumPlanes(vp: Float32Array): number[][];
+  aabbInFrustum(planes: number[][], lo: Vec3, hi: Vec3): boolean;
+  rayAABB(o: Vec3, d: Vec3, lo: Vec3, hi: Vec3): number | null;
+};
+
+export declare const quat: {
+  identity(): Quat;
+  fromAxisAngle(axis: Vec3, rad: number): Quat;
+  fromEulerDeg(e: Vec3): Quat;
+  toEulerDeg(q: Quat): Vec3;
+  mul(a: Quat, b: Quat): Quat;
+  slerp(a: Quat, b: Quat, t: number): Quat;
+};
+
+export declare const geo: {
+  cube(w?: number, h?: number, d?: number): GeometryData;
+  plane(w?: number, d?: number, seg?: number): GeometryData;
+  uvSphere(r?: number, seg?: number, rings?: number): GeometryData;
+  icosphere(r?: number, sub?: number): GeometryData;
+  cylinder(r?: number, h?: number, seg?: number, top?: boolean): GeometryData;
+  cone(r?: number, h?: number, seg?: number): GeometryData;
+  torus(R?: number, r?: number, seg?: number, tube?: number): GeometryData;
+  torusKnot(R?: number, r?: number, seg?: number, tube?: number, p?: number, q?: number): GeometryData;
+  capsule(r?: number, h?: number, seg?: number, capRings?: number): GeometryData;
+  decimate(g: GeometryData, segments?: number): GeometryData | null;
+  buildLods(g: GeometryData, levels?: number): GeometryData[];
+  pickLod(g: GeometryData, worldRadius: number, distance: number, maxScreenRatio?: number): GeometryData | null;
+  mergeGeos(list: GeometryData[]): GeometryData;
+  transformGeo(g: GeometryData, m: Float32Array): GeometryData;
+  edgesFromIndices(indices: Uint16Array | Uint32Array): Uint32Array;
+  GENERATORS: Record<string, () => GeometryData>;
+};
+export declare const GENERATORS: Record<string, () => GeometryData>;
+export declare const DEMOS: string[];
+export declare function buildDemo(engine: Engine, name: string): void;
+
+// ------------------------------------------- Three.js-shaped compat layer
+export declare class Vector3 {
+  x: number; y: number; z: number;
+  constructor(x?: number, y?: number, z?: number);
+  set(x: number, y: number, z: number): this;
+  copy(v: Vector3): this;
+  clone(): Vector3;
+  add(v: Vector3): this;
+  sub(v: Vector3): this;
+  multiplyScalar(s: number): this;
+  length(): number;
+  normalize(): this;
+  toArray(): Vec3;
+}
+export declare class Color {
+  r: number; g: number; b: number;
+  constructor(c?: string | number | RGB);
+  set(c: string | number | RGB): this;
+  toArray(): RGB;
+}
+export declare class Camera {
+  fov: number; aspect: number; near: number; far: number;
+  pos: Vector3; target: Vector3;
+  view: Float32Array; proj: Float32Array;
+  constructor(fov?: number, aspect?: number, near?: number, far?: number);
+  updateProjectionMatrix(): void;
+  lookAt(pos?: Vector3, target?: Vector3): this;
+}
+export declare class PerspectiveCamera extends Camera {}
+export declare class OrthographicCamera extends Camera {}
+export declare class Mesh extends Entity {
+  constructor(geometry?: GeometryData, mat?: Material, opts?: EntityOptions);
+}
+export declare class Group extends Entity {
+  add(child: Entity): Entity;
+}
+export declare class PointLight extends Entity {}
+export declare class SpotLight extends Entity {}
+export declare class AmbientLight extends Entity {}
+export declare class DirectionalLight extends Entity {}
+export declare class HemisphereLight extends Entity {}
+export declare class Fog {
+  color: RGB; density: number;
+  constructor(color?: string | number | RGB, density?: number);
+}
+export declare class Clock {
+  getDelta(): number;
+  getElapsedTime(): number;
+}
+export declare function BoxGeometry(w?: number, h?: number, d?: number): GeometryData;
+export declare function CubeGeometry(w?: number, h?: number, d?: number): GeometryData;
+export declare function SphereGeometry(r?: number, seg?: number, rings?: number): GeometryData;
+export declare function PlaneGeometry(w?: number, h?: number, seg?: number): GeometryData;
+export declare function CylinderGeometry(r?: number, h?: number, seg?: number): GeometryData;
+export declare function ConeGeometry(r?: number, h?: number, seg?: number): GeometryData;
+export declare function TorusGeometry(R?: number, r?: number): GeometryData;
+export declare function TorusKnotGeometry(R?: number, r?: number): GeometryData;
+export declare function IcosahedronGeometry(r?: number, sub?: number): GeometryData;
+export declare function IcosphereGeometry(r?: number, sub?: number): GeometryData;
+
+export declare const FOUR: typeof import('./four.js');
+export default create;
+`;
+
+writeFileSync(`${outdir}/four.d.ts`, DTS);
+console.log(`four.d.ts  ${(DTS.length / 1024).toFixed(1)} kB`);

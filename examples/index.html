@@ -59,11 +59,12 @@
   </nav>
 
   <section class="hero">
-    <div class="kicker">V1.0 // OPEN SOURCE // MIT</div>
+    <div class="kicker">V2.0 // CREATIVE 3D ENGINE // OPEN SOURCE // MIT</div>
     <h1>Unreal-style 3D<br />for the <em>web</em>.</h1>
     <p class="lede">Four.js is a zero-dependency WebGL2 game engine with Blender DNA: PBR materials,
       Lumen-style bounce lighting, Nanite-style auto-LOD, ACES filmic tone mapping, SSR, SSAO,
-      volumetric fog, HDR bloom, physics, particles and procedural audio — in one 105 kB ES module.</p>
+      volumetric fog, HDR bloom, skeletal rigging and animation, GLB loading, physics,
+      a scene editor, particles and procedural audio — in one ES module.</p>
     <div class="actions">
       <a class="btn" href="game-four.html">PLAY NEON DRIFT</a>
       <a class="btn ghost" href="island.html">BROWSE SHOWCASES</a>
@@ -72,7 +73,7 @@
     <div class="code"><b>npm install four.js</b><br />import { create } from 'four.js';<br />const app = create('#stage', { demo: 'neon' });</div>
   </section>
 
-  <h2>Showcases</h2>
+  <h2>Gallery — build anything</h2>
   <p class="sub">Every frame below is rendered live in your browser with Four.js. No images, no video.</p>
   <div class="grid">
     <a class="card" href="island.html">
@@ -86,6 +87,12 @@
     <a class="card" href="neon.html">
       <img src="screenshots/neon.png" alt="Neon District" />
       <div class="body"><h3>Neon District</h3><p>Rain-slick street, 20+ lights, emissive signage and coloured GI bounce.</p><span class="pill">VOLUMETRIC · ACES</span></div>
+    </a>
+    <a class="card" href="fight.html">
+      <div class="body"><h3>Fight — Skeletal Animation</h3><p>Rigged fighters with built-in clips, bone hitboxes, combat, hit-stop and camera shake.</p><span class="pill">RIG · ANIMATOR · COMBAT</span></div>
+    </a>
+    <a class="card" href="editor.html">
+      <div class="body"><h3>Scene Editor</h3><p>The in-engine SceneEditor overlay — select and tweak entities live. Toggle with F1 or ~.</p><span class="pill">EDITOR · F1 / ~</span></div>
     </a>
     <a class="card" href="asteroids.html">
       <img src="screenshots/asteroids.png" alt="Asteroid Belt" />
@@ -114,10 +121,13 @@
     <div><b>PBR materials</b><span>GGX specular, metallic/roughness, normal maps, emissive and HDR values that feed bloom and ACES.</span></div>
     <div><b>ACES filmic</b><span>Deep blacks and smooth highlight roll-off. Every frame is tonemapped after HDR bloom, never before.</span></div>
     <div><b>Layered post FX</b><span>SSR, SSAO, volumetric fog, HDR bloom, FXAA, vignette and grain — individually toggleable and resolution-scaled.</span></div>
+    <div><b>Particles + audio</b><span>Pooled GPU particles and procedural WebAudio SFX/music, built in — no assets, no add-ons.</span></div>
+    <div><b>Physics + editor</b><span>Rigid bodies, a character controller and the SceneEditor overlay (F1 / ~) for live scene tweaking.</span></div>
+    <div><b>Render modes + agents</b><span>Headed for humans, headless/hybrid for AI agents and tests: step, renderOnce, captureFrame, plus MCP creation tools.</span></div>
     <div><b>Zero-lag scaling</b><span>GPU sniffing caps devicePixelRatio, dynamic resolution steps 1.0 → 0.55, and heavy effects drop before frame rate does.</span></div>
   </div>
 
-  <footer>Four.js v1.0.0 · MIT · Built for the open web. Three.js is a trademark of its respective owners; Four.js is an independent project.</footer>
+  <footer>Four.js v2.0.0 · MIT · Built for the open web. Three.js is a trademark of its respective owners; Four.js is an independent project.</footer>
 </div>
 </body>
 </html>

@@ -18,6 +18,8 @@ export class Entity {
     this.mesh = props.mesh || null;       // { geo, material }
     this.light = props.light ? normalizeLight(props.light) : null;
     this.physics = props.physics || null;
+    this.rig = props.rig || props.mesh?.rig || null;
+    this.animator = props.animator || null;
     this.userData = props.userData || {};
     this.onDispose = [];
     this.local = M4();
@@ -141,7 +143,10 @@ export class Scene {
   worldAABB(e) {
     const g = e.mesh?.geo;
     if (!g) return null;
-    const [lo, hi] = g.aabb;
+    // Animated rigs: use dynamic skinned bounds so fighters are never
+    // falsely frustum-culled mid-jump or mid-combo.
+    const rb = e.rig?.bounds;
+    const [lo, hi] = rb && rb.min && rb.max ? [rb.min, rb.max] : g.aabb;
     const out = [[Infinity, Infinity, Infinity], [-Infinity, -Infinity, -Infinity]];
     for (let i = 0; i < 8; i++) {
       const p = m4.transformPoint(e.world, [

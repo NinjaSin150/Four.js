@@ -184,13 +184,77 @@ export class Texture {
   dispose() { this._img = null; this.image = null; this.ready = false; }
 }
 
+// Premium presets accept either a color (array / 0xRRGGBB / '#rrggbb') or an
+// options object: MAT.neon([1, 0.2, 0.7]), MAT.armor({ color: 0x1a2233 }),
+// MAT.gold({ roughness: 0.3 }). Existing MAT.neon({ emissive }) still works.
+function presetOpts(arg, colorKey = 'color') {
+  if (arg == null) return {};
+  if (Array.isArray(arg) || typeof arg === 'number' || typeof arg === 'string') return { [colorKey]: arg };
+  return arg;
+}
+function tintOf(color, scale) {
+  const c = colorToRGB(color, [0.1, 0.9, 1]);
+  return [c[0] * scale, c[1] * scale, c[2] * scale];
+}
+
 export const MAT = {
   standard: (o = {}) => material({ color: [0.8, 0.8, 0.82], metallic: 0, roughness: 0.55, ...o }),
   metal: (o = {}) => material({ color: [0.9, 0.9, 0.95], metallic: 1, roughness: 0.18, ...o }),
   plastic: (o = {}) => material({ color: [0.2, 0.35, 0.8], metallic: 0, roughness: 0.32, ...o }),
   glass: (o = {}) => material({ color: [0.6, 0.8, 1], metallic: 0, roughness: 0.05, opacity: 0.35, ...o }),
-  neon: (o = {}) => material({ color: [0.05, 0.05, 0.08], emissive: [0.1, 0.9, 1], emissiveIntensity: 4, roughness: 0.2, ...o }),
   floor: (o = {}) => material({ color: [0.035, 0.04, 0.05], metallic: 0.35, roughness: 0.16, ...o }),
   sand: (o = {}) => material({ color: [0.78, 0.65, 0.42], roughness: 0.95, ...o }),
   rock: (o = {}) => material({ color: [0.32, 0.33, 0.36], roughness: 0.85, ...o }),
+
+  // --- premium / cinematic presets (v2) ---
+  /** Dark blued-steel plate: near-black, hard specular edge, reads expensive
+   *  under cyan/magenta rim light instead of flat grey. */
+  armor: (arg) => material({
+    color: [0.055, 0.07, 0.105], metallic: 0.92, roughness: 0.3, ...presetOpts(arg),
+  }),
+  /** Gunmetal underlayer for joints / undersuit between armor plates. */
+  carbon: (arg) => material({
+    color: [0.018, 0.02, 0.028], metallic: 0.55, roughness: 0.46, ...presetOpts(arg),
+  }),
+  /** Polished black stone / monolith: mirror-dark, catches one long highlight. */
+  obsidian: (arg) => material({
+    color: [0.012, 0.014, 0.022], metallic: 0.72, roughness: 0.11, ...presetOpts(arg),
+  }),
+  /** Brushed championship gold — warm counterpoint to cold neon. */
+  gold: (arg) => material({
+    color: [1.0, 0.66, 0.24], metallic: 1, roughness: 0.24, ...presetOpts(arg),
+  }),
+  /** Bright chrome for blades, trim rings and hero accents. */
+  chrome: (arg) => material({
+    color: [0.92, 0.96, 1.0], metallic: 1, roughness: 0.07, ...presetOpts(arg),
+  }),
+  /** Emissive neon tube/trim. MAT.neon(color) or MAT.neon({ emissive, ... }). */
+  neon: (arg) => {
+    const o = presetOpts(arg, 'emissive');
+    const emissive = o.emissive ?? [0.1, 0.9, 1];
+    return material({
+      color: tintOf(emissive, 0.08), emissive, emissiveIntensity: 3.6,
+      metallic: 0.1, roughness: 0.22, ...o,
+    });
+  },
+  // --- general creative presets: props, architecture, products, nature ---
+  wood: (arg) => material({ color: [0.42, 0.26, 0.13], metallic: 0, roughness: 0.72, ...presetOpts(arg) }),
+  marble: (arg) => material({ color: [0.88, 0.89, 0.92], metallic: 0.05, roughness: 0.16, ...presetOpts(arg) }),
+  ceramic: (arg) => material({ color: [0.92, 0.94, 0.96], metallic: 0, roughness: 0.22, ...presetOpts(arg) }),
+  rubber: (arg) => material({ color: [0.03, 0.03, 0.035], metallic: 0, roughness: 0.92, ...presetOpts(arg) }),
+  leather: (arg) => material({ color: [0.3, 0.16, 0.09], metallic: 0, roughness: 0.58, ...presetOpts(arg) }),
+  copper: (arg) => material({ color: [0.95, 0.45, 0.28], metallic: 1, roughness: 0.28, ...presetOpts(arg) }),
+  water: (arg) => material({
+    color: [0.015, 0.16, 0.26], metallic: 0.25, roughness: 0.05, opacity: 0.82, ...presetOpts(arg),
+  }),
+  foliage: (arg) => material({ color: [0.08, 0.42, 0.16], metallic: 0, roughness: 0.8, ...presetOpts(arg) }),
+  /** Dark visor glass with a faint self-glow — helmets, cockpits, visors. */
+  visor: (arg) => {
+    const o = presetOpts(arg, 'emissive');
+    const emissive = o.emissive ?? [0.1, 0.85, 1];
+    return material({
+      color: [0.01, 0.02, 0.035], metallic: 0.9, roughness: 0.06,
+      emissive, emissiveIntensity: 1.6, ...o,
+    });
+  },
 };

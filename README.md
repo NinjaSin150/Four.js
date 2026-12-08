@@ -1,10 +1,15 @@
 # Four.js
 
-**Unreal-style 3D for the open web. One import. Zero dependencies. 110 kB.**
+**Unreal-style creative 3D for the open web. One import. Zero dependencies.**
 
 Four.js is a WebGL2 game engine with Blender DNA: PBR materials, Lumen-style bounce lighting,
 Nanite-style auto-LOD, ACES filmic tone mapping, screen-space reflections, SSAO, volumetric fog,
 HDR bloom, deterministic physics, pooled particles and procedural audio — in a single ES module.
+Four.js is a general creative 3D engine — games, interactive scenes, characters, worlds —
+not a single-genre tool. **v2.0.0** adds skeletal rigging and animation (`Rig`, `Bone`, `Animator`, `AnimationClip`,
+`createFightClips`, `createFighter`, `CombatSystem`), GLB load/parse/export (`loadGLB`, `parseGLB`,
+`exportGLB`), a fuller physics stack (`Physics`, `CharacterController`), an in-engine scene editor
+(`SceneEditor`), and headed / headless / hybrid render modes for humans and AI agents.
 
 ```bash
 npm install four.js
@@ -12,7 +17,7 @@ npm install four.js
 
 ```html
 <script type="module">
-  import { create } from 'https://unpkg.com/four.js@1.0.0/dist/four.js';
+  import { create } from 'https://unpkg.com/four.js@2.0.0/dist/four.js';
 
   const app = create('#stage', { demo: 'neon', quality: 'high' });
   app.onFrame((dt) => {
@@ -23,7 +28,7 @@ npm install four.js
 
 ```html
 <!-- Classic script, no build step -->
-<script src="https://cdn.jsdelivr.net/npm/four.js@1.0.0/dist/four.global.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/four.js@2.0.0/dist/four.global.js"></script>
 <script>
   const app = FOUR.create('#stage', { demo: 'arena' });
 </script>
@@ -31,31 +36,39 @@ npm install four.js
 
 `create()` accepts a canvas or CSS selector and returns an `Engine` with `scene`, `camera`,
 `renderer`, `world`, `particles`, `audio`, `onFrame()`, `spawn()`, `addLight()`, `setCamera()`,
-`setQuality()`, `capture()` and `dispose()`.
+`setQuality()`, `capture()`, `hitStop()`, `shake()`, `step()`, `renderOnce()`, `captureFrame()`,
+`setRenderMode()` and `dispose()`. `VERSION` is `'2.0.0'`.
 
 ---
 
 ## Why Four.js
 
-| | Four.js | Three.js r187 |
+| | Four.js | Three.js |
 |---|---|---|
-| Minified engine | **110 kB** | 643 kB |
 | Built-in GI / LOD / SSR / SSAO / bloom / ACES | **Yes** | Add-ons and custom shaders |
 | Auto GPU instancing | **Yes** | Manual `InstancedMesh` |
 | Dynamic resolution + GPU tier detection | **Yes** | Manual |
 | Context-loss recovery + shader fallback | **Yes** | Manual |
 | Physics / particles / audio / HUD | **Built in** | External |
-| Same game, measured FPS (software WebGL2) | **60** | 29 |
-| Same game, draw calls | **33** | 94 |
-| Same game, triangles | **2,530** | 2,650 |
+| Skeletal rigging + fight clips + hitboxes | **Built in** (`Rig`, `Animator`, `createFightClips`, `CombatSystem`) | Skeleton/animation built in; fight system external |
+| GLB load / parse / export | **Built in** (`loadGLB`, `parseGLB`, `exportGLB`) | Loader add-on |
+| In-engine scene editor | **Built in** (`SceneEditor`, F1 / `~`) | External editor |
+| Headless / hybrid render modes | **Built in** (`renderMode`, `step()`, `captureFrame()`) | Manual |
+| Loaded payload (measured) | **428 kB** (259 kB minified) | 2,134 kB loaded (module + core, unminified vendored) |
+| Draw calls, same game scene (measured) | **19** | 93 |
 
-Measured by `npm run bench` in headless Chromium with ANGLE/SwiftShader, 1600×900, DPR 1.25.
-Software rasterisation exaggerates per-draw overhead, but the draw-call and bundle advantages hold
-on real GPUs. Full results and methodology: [`examples/benchmark.html`](examples/benchmark.html).
-
-The only metric Three.js won in this run was time-to-first-frame (185 ms vs 204 ms). Four.js
-compiles 14 guarded shader programs up front so the first frame is complete; Three.js defers more
-work. On a warm cache the difference is a few milliseconds.
+Measured 2026-12-08 with `npm run bench` (headless Chromium, ANGLE/SwiftShader software
+WebGL, 800×450, seeded same-scene game: 89 meshes / 5 materials / 9 lights): Four.js
+19 draw calls / 2,530 tris vs Three.js 93 draw calls / 2,602 tris; loaded payload
+428,014 B (258,594 B minified) vs 2,133,699 B loaded for Three.js (no minified Three.js
+build vendored, so no minified-vs-minified claim). Honest loss: software-raster FPS
+favored Three.js in this run (median 5.5 vs 1.6) because Four.js ran its medium post
+stack (bloom/volumetric/FXAA/GI/shadows) while Three.js ran plain forward rendering —
+feature sets differ, and SwiftShader exaggerates per-pixel cost. The 100-character
+flagship scenario: Four.js 403 draws / 192,002 tris vs Three.js grouped-mesh characters
+2,001 draws / 24,002 tris (different character detail; see methodology). Full data:
+[`docs/benchmark.json`](docs/benchmark.json), methodology:
+[`examples/benchmark.html`](examples/benchmark.html).
 
 ---
 
@@ -80,6 +93,145 @@ So: thank you, Ricardo. Thank you to every three.js contributor who answered a s
 [Mr.doob on GitHub](https://github.com/mrdoob) — good ecosystems feed their roots.
 
 Standing on the shoulders of giants is the only way we know how to build.
+
+---
+
+## Build anything: a general creative 3D engine
+
+Scene building, PBR materials, lighting and post, procedural geometry/generators, particles,
+procedural audio, physics, an editor, demos/gallery scenes, and headed/headless/hybrid render
+modes — fighting (below) is one flagship showcase of the animation system, not the whole engine.
+
+```js
+import { create } from 'four.js';
+
+const app = create('#stage', { quality: 'high', editor: true }); // F1 / ~ editor
+app.spawn({ geoName: 'TorusKnot',
+  material: { color: '#101820', metallic: 1, roughness: 0.15, emissive: '#19e6ff', emissiveIntensity: 2.5 },
+  position: [0, 2, 0] });
+app.addLight('point', { color: '#ff2f9a', intensity: 35, range: 18, position: [3, 4, 2] });
+app.burst([0, 2, 0], { count: 120, color: [0.2, 0.9, 1, 1] });   // particles
+app.audio.music('synthwave');                                      // procedural audio
+app.onFrame((dt, t) => { /* animate anything */ });
+```
+
+Agent/MCP tools cover general creation too — build scenes, tweak looks/materials/lighting,
+screenshot/capture, export code/GLB, physics, particles and audio — alongside the rig tools.
+
+## Skeletal animation (v2) — flagship showcase: fighting
+
+The rig/animation system is general-purpose (any character, creature or prop); fighting is
+its flagship showcase. Copy-pasteable quickstart — two rigged fighters, built-in clips, bone hitboxes, combat:
+
+```html
+<canvas id="stage"></canvas>
+<script type="module">
+  import {
+    create, createFighter, createFightClips, CombatSystem, attachFighterBoxes,
+  } from 'four.js';
+
+  const app = create('#stage', { quality: 'high', editor: true });
+  const clips = createFightClips();
+
+  const hero = createFighter(app, { name: 'Hero', position: [-1.2, 0, 0] });
+  const rival = createFighter(app, { name: 'Rival', position: [1.2, 0, 0] });
+  for (const fighter of [hero, rival]) {
+    for (const [name, clip] of Object.entries(clips)) fighter.animator.add(name, clip);
+    attachFighterBoxes(fighter);
+    fighter.animator.play('idle', { fade: 0.15, loop: true });
+  }
+
+  const combat = new CombatSystem(app);
+  combat.addFighter(hero);
+  combat.addFighter(rival);
+  combat.onHit((hit) => {
+    app.hitStop(0.06);          // freeze-frame impact
+    app.shake(0.12, 0.18);      // camera shake: amplitude, duration
+    hit.defender.animator.play('hit', { fade: 0.05 });
+  });
+
+  addEventListener('keydown', (e) => {
+    if (e.key === 'j') hero.animator.play('punch', { fade: 0.08 });
+    if (e.key === 'k') hero.animator.play('kick', { fade: 0.08, rootMotion: true });
+    if (e.key === 'l') hero.animator.play('block', { fade: 0.05, layer: 'upper', mask: ['spine', 'armL', 'armR'] });
+  });
+
+  app.onFrame((dt) => combat.update(dt));
+</script>
+```
+
+Under the hood: `Rig` owns a `Bone` hierarchy; `Animator` plays `AnimationClip`s with
+crossfades, layers, bone masks and root motion via
+`animator.play(name, { fade, loop, layer, mask, rootMotion })`.
+`rig.attachHitbox('handR', { radius: 0.18, offset: [0, 0, 0], active: true })` puts a combat
+sphere on any bone; `attachFighterBoxes(fighter)` attaches the standard set.
+Live demo: [`examples/fight.html`](examples/fight.html).
+
+## GLB loading (v2)
+
+```js
+import { create, loadGLB, parseGLB, exportGLB } from 'four.js';
+
+const app = create('#stage', { quality: 'high' });
+const model = await loadGLB('fighter.glb', { engine: app }); // meshes + rig + clips
+model.animator?.play('idle', { loop: true, fade: 0.2 });
+
+const parsed = parseGLB(await (await fetch('prop.glb')).arrayBuffer()); // no scene attach
+const bytes = await exportGLB(app.scene); // back out as binary glTF
+```
+
+## Physics (v2)
+
+Deterministic rigid bodies plus a capsule character controller, under one namespace:
+
+```js
+import { create, Physics, CharacterController } from 'four.js';
+
+const app = create('#stage', {});
+const world = app.world;                       // a Physics.World
+const crate = new Physics.RigidBody({ shape: 'box', half: [0.5, 0.5, 0.5], dynamic: true });
+world.add(crate);
+crate.applyImpulse([0, 6, 0]);
+
+const player = new CharacterController(world, { radius: 0.35, height: 1.8, speed: 5 });
+app.onFrame((dt) => { player.move([0, 0, -1], dt); player.update(dt); });
+// Physics.Body and Physics.RigidBody are the same class; world.raycast(o, d, maxDist) for hits.
+```
+
+## Scene editor (v2)
+
+Pass `editor: true` to `create()` (or construct `new SceneEditor(engine)` yourself) and toggle
+the overlay with **F1** or **~** (backtick): select entities, inspect/edit transforms and
+materials, and check stats without leaving the page.
+Live demo: [`examples/editor.html`](examples/editor.html).
+
+```js
+import { create, SceneEditor } from 'four.js';
+const app = create('#stage', { editor: true });   // F1 / ~ toggles it
+// or: const editor = new SceneEditor(app); editor.toggle();
+```
+
+## Render modes: headed, headless, hybrid (v2)
+
+For humans *and* AI agents driving the engine:
+
+```js
+import { create } from 'four.js';
+
+// headed (default): visible canvas, requestAnimationFrame loop.
+const game = create('#stage', { renderMode: 'headed' });
+
+// headless: no display loop — step the simulation and capture frames on demand.
+// Built for agents, tests and servers that need deterministic frames.
+const sim = create('#stage', { renderMode: 'headless' });
+sim.step(1 / 60);
+sim.renderOnce();
+const png = sim.captureFrame();        // PNG data URL of exactly that frame
+
+// hybrid: headed loop plus on-demand step/capture whenever you ask.
+const both = create('#stage', { renderMode: 'hybrid' });
+both.setRenderMode('headless');        // switch at runtime
+```
 
 ---
 
@@ -159,6 +311,8 @@ crash. The converter is an optional external tool; the engine itself has no Blen
 | [Asteroid Belt](examples/asteroids.html) | 70 instanced asteroids, ringed planet |
 | [Neon Drift — Four.js](examples/game-four.html) | Complete endless runner, 180 lines |
 | [Neon Drift — Three.js](examples/game-three.html) | Same game, 232 lines |
+| [Fight](examples/fight.html) | Skeletal fight animation, hitboxes, hit-stop |
+| [Editor](examples/editor.html) | In-engine SceneEditor (F1 / ~) |
 | [Benchmark](examples/benchmark.html) | Measured comparison table |
 
 Run them locally:
@@ -180,7 +334,9 @@ src/            engine source (ES modules)
   scene.js      scene graph, GI probes, disposal
   shaders.js    GLSL ES 3.00 library
   renderer.js   WebGL2 forward+ pipeline, post stack, recovery
-  physics.js    rigid bodies, impulses, triggers, raycasts
+  physics.js    rigid bodies, impulses, triggers, raycasts, CharacterController
+  (v2 modules)  Rig/Bone/Animator/AnimationClip, createFightClips, GLB
+                load/parse/export, CombatSystem, SceneEditor, render modes
   particles.js  pooled GPU-instanced particles
   audio.js      procedural WebAudio SFX and music
   engine.js     loop, camera, presets, dynamic resolution
@@ -210,8 +366,12 @@ inputs, full disposal, tab sleep, no-WebGL2 fallback, and visual sanity for all 
 ## AI integration
 
 `llms.txt` is a complete API cheat sheet for AI agents. `dist/four.d.ts` provides full TypeScript
-definitions. `mcp/server.js` exposes `get_fourjs_docs`, `list_blender_presets`,
-`capture_screenshot` and `check_console_errors` over the Model Context Protocol:
+definitions (generated by `npm run build`). `mcp/server.js` exposes `get_fourjs_docs`,
+`list_blender_presets`, `capture_screenshot`, `check_console_errors`, `get_v2_api_docs`,
+`fourjs_scene_codegen`, `fourjs_look_codegen`, `fourjs_export_codegen`, `fourjs_fight_codegen`,
+`fourjs_physics_codegen` and `fourjs_render_mode_codegen` over the
+Model Context Protocol (screenshot/console tools need Playwright installed; the docs and
+codegen tools do not):
 
 ```json
 {
@@ -233,4 +393,4 @@ are available at https://www.blender.org/about/license/.
 
 ## Status
 
-v1.0.0 — GitHub and npm ready. 10/10 torture tests passing, zero console errors.
+v2.0.0 — skeletal fight animation, GLB, physics, editor and render modes on top of the v1 engine.

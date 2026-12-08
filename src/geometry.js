@@ -4,7 +4,17 @@
 
 import { M4, m4 } from './math.js';
 
-function geo(positions, normals, uvs, indices) {
+export const MAX_SKIN_BONES = 64;
+
+/** True when g carries usable skin attributes (4 indices + 4 weights/vertex). */
+export function hasSkin(g) {
+  if (!g || !g.positions) return false;
+  const need = (g.positions.length / 3) * 4;
+  return !!g.skinIndices && !!g.skinWeights
+    && g.skinIndices.length >= need && g.skinWeights.length >= need;
+}
+
+function geo(positions, normals, uvs, indices, skin = null) {
   const pos = new Float32Array(positions);
   const nor = new Float32Array(normals);
   const uv = new Float32Array(uvs);
@@ -15,7 +25,48 @@ function geo(positions, normals, uvs, indices) {
     if (x < x0) x0 = x; if (y < y0) y0 = y; if (z < z0) z0 = z;
     if (x > x1) x1 = x; if (y > y1) y1 = y; if (z > z1) z1 = z;
   }
-  return { positions: pos, normals: nor, uvs: uv, indices: idx, aabb: [[x0, y0, z0], [x1, y1, z1]], lods: null };
+  const out = { positions: pos, normals: nor, uvs: uv, indices: idx, aabb: [[x0, y0, z0], [x1, y1, z1]], lods: null };
+  // Preserve skinning when a well-formed attribute set rides along; malformed
+  // lengths are dropped rather than crashing the renderer upload.
+  if (skin && hasSkin({ positions: pos, skinIndices: skin.skinIndices, skinWeights: skin.skinWeights })) {
+    const need = (pos.length / 3) * 4;
+    out.skinIndices = Uint16Array.from({ length: need }, (_, i) =>
+      Math.min(MAX_SKIN_BONES - 1, Math.max(0, Math.round(skin.skinIndices[i]) || 0)));
+    out.skinWeights = Float32Array.from({ length: need }, (_, i) => {
+      const w = skin.skinWeights[i];
+      return Number.isFinite(w) && w > 0 ? w : 0;
+    });
+  }
+  return out;
+}
+
+/**
+ * Return a skinned copy of g with sanitized skin attributes (g is untouched,
+ * so any cached GPU upload of g stays valid; LODs are dropped as stale).
+ * skinIndices/skinWeights are 4-per-vertex array-likes: short inputs are
+ * zero-padded, long inputs truncated, bone indices clamped to [0,63],
+ * non-finite/negative weights zeroed, weights renormalized per vertex.
+ * A vertex left with all-zero weights renders unskinned (identity in shader).
+ */
+export function skinGeometry(g, skinIndices, skinWeights) {
+  if (!g || !g.positions) throw new TypeError('skinGeometry: geometry with positions is required');
+  const vCount = g.positions.length / 3;
+  const need = vCount * 4;
+  const idx = new Uint16Array(need);
+  const wgt = new Float32Array(need);
+  const si = skinIndices || [], sw = skinWeights || [];
+  for (let i = 0; i < need; i++) {
+    const b = i < si.length ? Math.round(si[i]) : 0;
+    idx[i] = Number.isFinite(b) ? Math.min(MAX_SKIN_BONES - 1, Math.max(0, b)) : 0;
+    const w = i < sw.length ? sw[i] : 0;
+    wgt[i] = Number.isFinite(w) && w > 0 ? w : 0;
+  }
+  for (let v = 0; v < vCount; v++) {
+    const o = v * 4;
+    const sum = wgt[o] + wgt[o + 1] + wgt[o + 2] + wgt[o + 3];
+    if (sum > 1e-8) { wgt[o] /= sum; wgt[o + 1] /= sum; wgt[o + 2] /= sum; wgt[o + 3] /= sum; }
+  }
+  return geo(g.positions, g.normals, g.uvs, g.indices, { skinIndices: idx, skinWeights: wgt });
 }
 
 function lathe(profile, seg = 32, closedTop = false) {
@@ -238,6 +289,8 @@ export function decimate(g, segments = 24) {
   const cell = Math.max(sx, sy, sz) / segments;
   const map = new Map();
   const positions = [], normals = [], uvs = [];
+  const skinned = hasSkin(g);
+  const skinIndices = [], skinWeights = [];
   const remap = new Int32Array(g.positions.length / 3).fill(-1);
   const P = g.positions, N = g.normals, U = g.uvs;
   for (let i = 0; i < P.length; i += 3) {
@@ -249,6 +302,11 @@ export function decimate(g, segments = 24) {
       positions.push(P[i], P[i + 1], P[i + 2]);
       normals.push(N[i], N[i + 1], N[i + 2]);
       uvs.push(U[(i / 3) * 2], U[(i / 3) * 2 + 1]);
+      if (skinned) {
+        // Cluster keeps its first member's influences — LODs stay skinned.
+        const so = (i / 3) * 4;
+        for (let k = 0; k < 4; k++) { skinIndices.push(g.skinIndices[so + k]); skinWeights.push(g.skinWeights[so + k]); }
+      }
     } else {
       const j = id * 3;
       positions[j] = (positions[j] + P[i]) * 0.5;
@@ -270,7 +328,7 @@ export function decimate(g, segments = 24) {
     indices.push(a, b, c);
   }
   if (indices.length < 12) return null;
-  return geo(positions, normals, uvs, indices);
+  return geo(positions, normals, uvs, indices, skinned ? { skinIndices, skinWeights } : null);
 }
 
 /** Build a chain of decimated LODs for continuous distance-based selection. */
@@ -305,13 +363,21 @@ export function mergeGeos(list) {
   for (const g of list) { vCount += g.positions.length / 3; iCount += g.indices.length; }
   const pos = new Float32Array(vCount * 3), nor = new Float32Array(vCount * 3), uv = new Float32Array(vCount * 2);
   const idx = new Uint32Array(iCount);
+  const anySkin = list.some(hasSkin);
+  const skinIndices = anySkin ? new Uint16Array(vCount * 4) : null;
+  const skinWeights = anySkin ? new Float32Array(vCount * 4) : null;
   let vo = 0, io = 0;
   for (const g of list) {
     pos.set(g.positions, vo * 3); nor.set(g.normals, vo * 3); uv.set(g.uvs, vo * 2);
+    if (anySkin && hasSkin(g)) {
+      const need = (g.positions.length / 3) * 4;
+      skinIndices.set(g.skinIndices.subarray ? g.skinIndices.subarray(0, need) : g.skinIndices.slice(0, need), vo * 4);
+      skinWeights.set(g.skinWeights.subarray ? g.skinWeights.subarray(0, need) : g.skinWeights.slice(0, need), vo * 4);
+    } // unskinned parts keep zero weights -> identity in the shader
     for (let i = 0; i < g.indices.length; i++) idx[io + i] = g.indices[i] + vo;
     vo += g.positions.length / 3; io += g.indices.length;
   }
-  return geo(pos, nor, uv, idx);
+  return geo(pos, nor, uv, idx, anySkin ? { skinIndices, skinWeights } : null);
 }
 
 export function transformGeo(g, m) {
@@ -326,7 +392,8 @@ export function transformGeo(g, m) {
     const l = Math.hypot(...nn) || 1;
     n[i] = nn[0] / l; n[i + 1] = nn[1] / l; n[i + 2] = nn[2] / l;
   }
-  return geo(p, n, g.uvs, g.indices);
+  // Skin attributes carry over verbatim (bind-pose change is the caller's call).
+  return geo(p, n, g.uvs, g.indices, hasSkin(g) ? { skinIndices: g.skinIndices, skinWeights: g.skinWeights } : null);
 }
 
 export function edgesFromIndices(indices) {

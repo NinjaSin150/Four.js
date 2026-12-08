@@ -79,6 +79,7 @@ function canonicalKey(key) {
 const warned = new Set();
 function tip(msg) {
   if (warned.has(msg)) return;
+  if (warned.size >= 256) warned.clear(); // bounded retention
   warned.add(msg);
   console.info(`Four.js Tip: ${msg}`);
 }
@@ -96,7 +97,7 @@ export function normalizeProcedural(spec, baseColor = [0.8, 0.8, 0.82]) {
   if (!spec) return null;
   const o = typeof spec === 'string' ? { type: spec } : spec;
   if (typeof o !== 'object') return null;
-  const type = String(o.type || 'noise').toLowerCase();
+  const type = (typeof o.type === 'string' ? o.type : 'noise').toLowerCase();
   // hasOwn: 'constructor'/'__proto__' are not procedural types.
   if (!Object.hasOwn(PROC_TYPES, type) || type === 'none') {
     tip(`Unknown procedural type "${type}" — use noise, voronoi, ramp, checker or brick.`);
@@ -274,7 +275,7 @@ function assign(target, key, value) {
       target.procedural = normalizeProcedural(value, target.color);
       break;
     case 'name':
-      target.name = value != null ? String(value) : 'Material';
+      target.name = typeof value === 'string' ? value.slice(0, 200) : 'Material';
       break;
     case 'side':
       target.side = value === 2 || value === 'double' || value === 'both' ? 'double' : 'front';
@@ -290,7 +291,10 @@ function assign(target, key, value) {
       if (key === 'tex') target.texEnabled = !!value;
       break;
     default:
-      target[key] = value;
+      // Never shadow methods / prototype machinery via a loaded spec.
+      if (!['set', 'clone', 'dispose', '__proto__', 'constructor', 'prototype'].includes(key)) {
+        target[key] = value;
+      }
   }
   target._version = (target._version || 0) + 1;
 }

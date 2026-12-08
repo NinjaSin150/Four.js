@@ -20,11 +20,11 @@
 import { decimate as clusterDecimate, hasSkin } from './geometry.js';
 
 const warn = (...a) => { try { console.warn('[four:modifiers]', ...a); } catch { /* noop */ } };
-const fin = (v, def = 0) => (Number.isFinite(+v) ? +v : def);
+const fin = (v, def = 0) => { const x = typeof v === 'number' ? v : typeof v === 'string' ? parseFloat(v) : NaN; return Number.isFinite(x) ? x : def; };
 // Finite in float64 is not finite in Float32Array (1e39 -> Infinity), so
 // geometry output is clamped to the float32 range, preserving sign.
 const F32_MAX = 3.4028234663852886e38;
-const f32 = (v) => { const n = +v; return Number.isNaN(n) ? 0 : n > F32_MAX ? F32_MAX : n < -F32_MAX ? -F32_MAX : n; };
+const f32 = (v) => { const n = fin(v); return n > F32_MAX ? F32_MAX : n < -F32_MAX ? -F32_MAX : n; };
 const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
 
 function vec3opt(v, def) {
@@ -51,25 +51,27 @@ export function emptyGeometry() {
  * Non-finite positions become 0, missing/short normals/uvs are padded,
  * out-of-range / non-integer index triples are dropped.
  */
+const MAX_VERTS = 2000000, MAX_INDICES = 6000000;
+const isSeq = (v) => Array.isArray(v) || ArrayBuffer.isView(v);
 function sanitize(g) {
-  if (!g || !g.positions || typeof g.positions.length !== 'number') return null;
+  if (!g || !isSeq(g.positions)) return null;
   const vCount = Math.floor(g.positions.length / 3);
-  if (vCount <= 0) return null;
+  if (vCount <= 0 || vCount > MAX_VERTS) return null;
   const pos = new Array(vCount * 3), nor = new Array(vCount * 3), uv = new Array(vCount * 2);
   for (let i = 0; i < vCount; i++) {
     pos[i * 3] = fin(g.positions[i * 3]); pos[i * 3 + 1] = fin(g.positions[i * 3 + 1]); pos[i * 3 + 2] = fin(g.positions[i * 3 + 2]);
     const nx = g.normals ? fin(g.normals[i * 3]) : 0;
     const ny = g.normals ? fin(g.normals[i * 3 + 1], 1) : 1;
     const nz = g.normals ? fin(g.normals[i * 3 + 2]) : 0;
-    const l = Math.hypot(nx, ny, nz);
-    if (l > 1e-12) { nor[i * 3] = nx / l; nor[i * 3 + 1] = ny / l; nor[i * 3 + 2] = nz / l; }
+    const m = Math.max(Math.abs(nx), Math.abs(ny), Math.abs(nz));
+    if (m > 1e-12) { const l = Math.hypot(nx / m, ny / m, nz / m); nor[i * 3] = nx / m / l; nor[i * 3 + 1] = ny / m / l; nor[i * 3 + 2] = nz / m / l; }
     else { nor[i * 3] = 0; nor[i * 3 + 1] = 1; nor[i * 3 + 2] = 0; }
     uv[i * 2] = g.uvs ? fin(g.uvs[i * 2]) : 0;
     uv[i * 2 + 1] = g.uvs ? fin(g.uvs[i * 2 + 1]) : 0;
   }
   const idx = [];
   const src = g.indices;
-  if (src && typeof src.length === 'number') {
+  if (isSeq(src) && src.length <= MAX_INDICES) {
     for (let i = 0; i + 2 < src.length; i += 3) {
       const a = Math.floor(fin(src[i], -1)), b = Math.floor(fin(src[i + 1], -1)), c = Math.floor(fin(src[i + 2], -1));
       if (a >= 0 && b >= 0 && c >= 0 && a < vCount && b < vCount && c < vCount) idx.push(a, b, c);
@@ -99,8 +101,9 @@ function makeGeo(pos, nor, uv, idx, skin = null) {
     if (x < x0) x0 = x; if (y < y0) y0 = y; if (z < z0) z0 = z;
     if (x > x1) x1 = x; if (y > y1) y1 = y; if (z > z1) z1 = z;
     let nx = fin(nor[i * 3]), ny = fin(nor[i * 3 + 1]), nz = fin(nor[i * 3 + 2]);
-    const l = Math.hypot(nx, ny, nz);
-    if (l > 1e-12) { nx /= l; ny /= l; nz /= l; } else { nx = 0; ny = 1; nz = 0; }
+    const m = Math.max(Math.abs(nx), Math.abs(ny), Math.abs(nz));
+    if (m > 1e-12) { const l = Math.hypot(nx / m, ny / m, nz / m); nx = nx / m / l; ny = ny / m / l; nz = nz / m / l; }
+    else { nx = 0; ny = 1; nz = 0; }
     normals[i * 3] = nx; normals[i * 3 + 1] = ny; normals[i * 3 + 2] = nz;
     uvs[i * 2] = f32(uv[i * 2]); uvs[i * 2 + 1] = f32(uv[i * 2 + 1]);
   }
@@ -430,11 +433,11 @@ export function array(geo, opts = {}) {
   let count = Math.round(fin(o.count, 2));
   if (count < 1 || count > 1000) { warn(`array count ${count} clamped to 1..1000`); count = clamp(count, 1, 1000); }
   while (count > 1 && s.vCount * count > 2_000_000) { count--; warn('array count reduced to stay under 2M vertices'); }
-  const offset = vec3opt(o.offset, [1, 0, 0]);
-  const rotation = vec3opt(o.rotation, [0, 0, 0]);
+  const offset = vec3opt(o.offset, [1, 0, 0]).map((v) => clamp(v, -1e6, 1e6));
+  const rotation = vec3opt(o.rotation, [0, 0, 0]).map((v) => v % (Math.PI * 2));
   const scaleStep = vec3opt(o.scale, [1, 1, 1]);
   const radial = o.mode === 'radial' || o.radial === true;
-  const radius = fin(o.radius, 1);
+  const radius = clamp(fin(o.radius, 1), -1e7, 1e7);
   const arc = fin(o.angle, Math.PI * 2);
   const pos = [], nor = [], uv = [], idx = [];
   const skinIndices = s.skinIndices ? [] : null;
@@ -812,7 +815,8 @@ export function applyModifiers(geo, stack) {
     if (stack !== undefined) warn('applyModifiers: stack is not an array, returning copy');
     return current;
   }
-  for (const entry of stack) {
+  for (const entry of stack.slice(0, 64)) {
+    if (current.positions.length / 3 > 2000000) { warn('applyModifiers: vertex budget reached, stopping stack'); break; }
     let type, opts;
     if (typeof entry === 'string') { type = entry; opts = {}; }
     else if (Array.isArray(entry)) { [type, opts] = entry; }

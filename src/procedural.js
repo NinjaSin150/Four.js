@@ -15,11 +15,11 @@
 // scale:[x,y,z] } throughout.
 
 const warn = (...a) => { try { console.warn('[four:procedural]', ...a); } catch { /* noop */ } };
-const fin = (v, def = 0) => (Number.isFinite(+v) ? +v : def);
+const fin = (v, def = 0) => { const x = typeof v === 'number' ? v : typeof v === 'string' ? parseFloat(v) : NaN; return Number.isFinite(x) ? x : def; };
 // Finite in float64 is not finite in Float32Array (1e39 -> Infinity), so
 // geometry output is clamped to the float32 range, preserving sign.
 const F32_MAX = 3.4028234663852886e38;
-const f32 = (v) => { const n = +v; return Number.isNaN(n) ? 0 : n > F32_MAX ? F32_MAX : n < -F32_MAX ? -F32_MAX : n; };
+const f32 = (v) => { const n = fin(v); return n > F32_MAX ? F32_MAX : n < -F32_MAX ? -F32_MAX : n; };
 const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
 
 function vec3opt(v, def) {
@@ -32,8 +32,11 @@ function vec3opt(v, def) {
 }
 
 function norm3(v, def = [0, 1, 0]) {
-  const l = Math.hypot(v[0], v[1], v[2]);
-  return l > 1e-12 ? [v[0] / l, v[1] / l, v[2] / l] : [...def];
+  const m = Math.max(Math.abs(v[0]), Math.abs(v[1]), Math.abs(v[2]));
+  if (!(m > 1e-12) || !Number.isFinite(m)) return [...def];
+  const x = v[0] / m, y = v[1] / m, z = v[2] / m;
+  const l = Math.hypot(x, y, z);
+  return [x / l, y / l, z / l];
 }
 
 // --------------------------------------------------------------------- RNG
@@ -45,7 +48,7 @@ function hashSeed(seed) {
     h ^= h >>> 16; h = Math.imul(h, 0x45d9f3b); h ^= h >>> 16;
     return h >>> 0;
   }
-  const str = String(seed ?? 'four');
+  let str; try { str = String(seed ?? 'four'); } catch { str = 'four'; }
   let h = 2166136261 >>> 0;
   for (let i = 0; i < str.length; i++) {
     h ^= str.charCodeAt(i);
@@ -71,12 +74,15 @@ export function createRNG(seed = 1) {
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
   rng.range = (min = 0, max = 1) => {
-    const a = fin(min), b = fin(max, 1);
-    return a + rng() * (b - a);
+    const a = fin(min), b = fin(max, 1), t = rng();
+    const r = a * (1 - t) + b * t; // overflow-safe interpolation
+    return Number.isFinite(r) ? r : a;
   };
   rng.int = (min = 0, max = 1) => {
     const a = Math.ceil(fin(min)), b = Math.floor(fin(max, 1));
-    return b < a ? a : a + Math.floor(rng() * (b - a + 1));
+    if (b < a) return a;
+    const r = a * (1 - rng()) + b * rng();
+    return Number.isFinite(r) ? Math.min(b, Math.max(a, Math.floor(r))) : a;
   };
   rng.pick = (arr) => (Array.isArray(arr) && arr.length ? arr[Math.floor(rng() * arr.length)] : undefined);
   rng.sign = () => (rng() < 0.5 ? -1 : 1);
@@ -94,8 +100,11 @@ const quatMul = (a, b) => [
 ];
 
 function quatNorm(q) {
-  const l = Math.hypot(q[0], q[1], q[2], q[3]);
-  return l > 1e-12 ? q.map((v) => v / l) : [0, 0, 0, 1];
+  const m = Math.max(Math.abs(q[0]), Math.abs(q[1]), Math.abs(q[2]), Math.abs(q[3]));
+  if (!(m > 1e-12) || !Number.isFinite(m)) return [0, 0, 0, 1];
+  const s = q.map((v) => v / m);
+  const l = Math.hypot(s[0], s[1], s[2], s[3]);
+  return s.map((v) => v / l);
 }
 
 /** Euler radians [x,y,z] -> quaternion, q = qY * qX * qZ. */
@@ -157,10 +166,12 @@ function hasUsableSkin(g, vCount) {
 }
 
 /** Sanitize into plain arrays, or null if there is nothing usable. */
+const MAX_VERTS = 2000000, MAX_INDICES = 6000000;
+const isSeq = (v) => Array.isArray(v) || ArrayBuffer.isView(v);
 function sanitize(g) {
-  if (!g || !g.positions || typeof g.positions.length !== 'number') return null;
+  if (!g || !isSeq(g.positions)) return null;
   const vCount = Math.floor(g.positions.length / 3);
-  if (vCount <= 0) return null;
+  if (vCount <= 0 || vCount > MAX_VERTS) return null;
   const pos = new Array(vCount * 3), nor = new Array(vCount * 3), uv = new Array(vCount * 2);
   for (let i = 0; i < vCount; i++) {
     pos[i * 3] = fin(g.positions[i * 3]); pos[i * 3 + 1] = fin(g.positions[i * 3 + 1]); pos[i * 3 + 2] = fin(g.positions[i * 3 + 2]);
@@ -174,7 +185,7 @@ function sanitize(g) {
     uv[i * 2 + 1] = g.uvs ? fin(g.uvs[i * 2 + 1]) : 0;
   }
   const idx = [];
-  if (g.indices && typeof g.indices.length === 'number') {
+  if (isSeq(g.indices) && g.indices.length <= MAX_INDICES) {
     for (let i = 0; i + 2 < g.indices.length; i += 3) {
       const a = Math.floor(fin(g.indices[i], -1));
       const b = Math.floor(fin(g.indices[i + 1], -1));
@@ -422,8 +433,8 @@ export function instanceTransforms(points, opts = {}) {
 export function radialArray(opts = {}) {
   const o = opts && typeof opts === 'object' ? opts : {};
   const count = clamp(Math.round(fin(o.count, 8)), 0, 100000);
-  const radius = fin(o.radius, 1);
-  const center = vec3opt(o.center, [0, 0, 0]);
+  const radius = clamp(fin(o.radius, 1), -1e7, 1e7);
+  const center = vec3opt(o.center, [0, 0, 0]).map((v) => clamp(v, -1e7, 1e7));
   const start = fin(o.startAngle, 0);
   const arc = fin(o.angle, Math.PI * 2);
   const axis = typeof o.axis === 'string' ? o.axis.toLowerCase() : 'y';
@@ -461,8 +472,8 @@ export function gridArray(opts = {}) {
   const ny = clamp(Math.round(fin(o.ny ?? o.layers, 1)), 0, 1000);
   const nz = clamp(Math.round(fin(o.nz ?? o.rows, 4)), 0, 1000);
   if (nx * ny * nz > 100000) warn('gridArray: grid exceeds 100000 transforms');
-  const spacing = vec3opt(o.spacing, [1, 1, 1]);
-  const center = vec3opt(o.center, [0, 0, 0]);
+  const spacing = vec3opt(o.spacing, [1, 1, 1]).map((v) => clamp(v, -1e6, 1e6));
+  const center = vec3opt(o.center, [0, 0, 0]).map((v) => clamp(v, -1e7, 1e7));
   const scale = vec3opt(o.scale, [1, 1, 1]);
   const out = [];
   for (let y = 0; y < ny; y++) for (let z = 0; z < nz; z++) for (let x = 0; x < nx; x++) {
@@ -609,7 +620,7 @@ export function bakeInstances(geo, transforms, opts = {}) {
       uv.push(s.uv[i * 2], s.uv[i * 2 + 1]);
     }
     for (const id of s.idx) idx.push(id + base);
-    if (skinIndices) { skinIndices.push(...s.skinIndices); skinWeights.push(...s.skinWeights); }
+    if (skinIndices) { for (const v of s.skinIndices) skinIndices.push(v); for (const v of s.skinWeights) skinWeights.push(v); }
   }
   return makeGeo(pos, nor, uv, idx,
     skinIndices ? { skinIndices, skinWeights } : null);

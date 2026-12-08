@@ -33,6 +33,7 @@ const NORMALIZED_MAX = { 5120: 127, 5121: 255, 5122: 32767, 5123: 65535, 5124: 2
 
 const MAX_NODES = 100000, MAX_MESHES = 10000, MAX_PRIMS_PER_MESH = 1024;
 const MAX_ANIMATIONS = 1024, MAX_CHANNELS = 8192, MAX_MORPH_TARGETS = 64;
+const MAX_TOTAL_PRIMS = 65536; // nodes x prims product budget (anti-amplification)
 function setOwn(obj, key, value) {
   if (key === '__proto__') Object.defineProperty(obj, key, { value, writable: true, enumerable: true, configurable: true });
   else obj[key] = value;
@@ -73,7 +74,7 @@ function computeNormals(positions, indices) {
   }
   for (let i = 0; i < normals.length; i += 3) {
     const l = Math.hypot(normals[i], normals[i + 1], normals[i + 2]);
-    if (l > 1e-12) { normals[i] /= l; normals[i + 1] /= l; normals[i + 2] /= l; }
+    if (l > 1e-12 && Number.isFinite(l)) { normals[i] /= l; normals[i + 1] /= l; normals[i + 2] /= l; }
     else { normals[i] = 0; normals[i + 1] = 1; normals[i + 2] = 0; }
   }
   return normals;
@@ -246,6 +247,7 @@ export function parseGLB(arrayBuffer) {
   const bufferViews = Array.isArray(json.bufferViews) ? json.bufferViews : [];
   const accessors = Array.isArray(json.accessors) ? json.accessors : [];
   const accessorCache = new Map();
+  let accessorBudget = 0;
 
   function readRawView(viewIndex, what) {
     const bv = bufferViews[viewIndex];
@@ -269,14 +271,19 @@ export function parseGLB(arrayBuffer) {
     if (accessorCache.has(index)) return accessorCache.get(index);
     const acc = accessors[index];
     if (!acc) throw new Error(`${what}: accessor ${index} does not exist`);
-    const comp = COMPONENT[acc.componentType];
+    const comp = Object.hasOwn(COMPONENT, acc.componentType) ? COMPONENT[acc.componentType] : null;
     if (!comp) throw new Error(`${what}: unknown componentType ${acc.componentType}`);
-    const components = TYPE_COMPONENTS[acc.type];
+    const components = Object.hasOwn(TYPE_COMPONENTS, acc.type) ? TYPE_COMPONENTS[acc.type] : 0;
     if (!components) throw new Error(`${what}: unknown accessor type "${acc.type}"`);
     const count = acc.count;
     if (!Number.isInteger(count) || count < 0) throw new Error(`${what}: invalid count ${count}`);
-    if (count * components > 67108864) {
-      throw new Error(`${what}: accessor ${index} declares ${count} elements (${count * components} components), over the 64M-component safety cap`);
+    if (count * components > 16777216) {
+      throw new Error(`${what}: accessor ${index} declares ${count} elements (${count * components} components), over the 16M-component safety cap`);
+    }
+    // Cumulative budget: many medium accessors must not amplify a tiny file.
+    accessorBudget += count * components;
+    if (accessorBudget > 33554432) {
+      throw new Error(`${what}: cumulative accessor budget (32M components) exceeded`);
     }
     if (acc.byteOffset !== undefined && (!Number.isInteger(acc.byteOffset) || acc.byteOffset < 0)) {
       throw new Error(`${what}: invalid byteOffset ${acc.byteOffset}`);
@@ -406,7 +413,7 @@ export function parseGLB(arrayBuffer) {
       metallic: clamp(num(pbr.metallicFactor, 1), 0, 1),
       roughness: clamp(num(pbr.roughnessFactor, 1), 0, 1),
       emissive: Array.isArray(m.emissiveFactor)
-        ? [num(m.emissiveFactor[0]) * emissiveStrength, num(m.emissiveFactor[1]) * emissiveStrength, num(m.emissiveFactor[2]) * emissiveStrength]
+        ? [0, 1, 2].map((i) => clamp(num(m.emissiveFactor[i]), 0, 1) * emissiveStrength)
         : [0, 0, 0],
       emissiveIntensity: emissiveStrength,
       opacity,
@@ -427,7 +434,7 @@ export function parseGLB(arrayBuffer) {
     let scale = vec3(node.scale, [1, 1, 1], -1e6, 1e6);
     let matrix = null;
     if (Array.isArray(node.matrix) && node.matrix.length === 16) {
-      matrix = Float32Array.from(node.matrix.map((v) => num(v)));
+      matrix = Float32Array.from(node.matrix.map((v, i) => num(v, 0, i >= 12 && i <= 14 ? -1e7 : -1e6, i >= 12 && i <= 14 ? 1e7 : 1e6)));
       ({ position, rotation, scale } = decomposeMatrix(matrix));
     } else if (node.matrix !== undefined) {
       warn(`node ${i} ("${node.name || ''}"): matrix is not 16 numbers; using TRS instead`);
@@ -443,7 +450,7 @@ export function parseGLB(arrayBuffer) {
       camera: Number.isInteger(node.camera) ? node.camera : null,
       light: Number.isInteger(node.extensions?.KHR_lights_punctual?.light)
         ? node.extensions.KHR_lights_punctual.light : null,
-      weights: Array.isArray(node.weights) ? node.weights.slice(0, MAX_MORPH_TARGETS).map((v) => num(v)) : null,
+      weights: Array.isArray(node.weights) ? node.weights.slice(0, MAX_MORPH_TARGETS).map((v) => num(v, 0, -10, 10)) : null,
       position,
       translation: position,
       rotation,
@@ -491,6 +498,10 @@ export function parseGLB(arrayBuffer) {
         m4.mul(node.worldMatrix, parent.worldMatrix, node.localMatrix);
       } else {
         node.worldMatrix.set(node.localMatrix);
+      }
+      for (let i = 0; i < 16; i++) {
+        const v = node.worldMatrix[i];
+        node.worldMatrix[i] = Number.isFinite(v) ? Math.max(-1e30, Math.min(1e30, v)) : 0;
       }
       worldDone.add(node.index);
     }
@@ -727,12 +738,13 @@ export function parseGLB(arrayBuffer) {
       if (morphTargets.length) {
         geometry.morphTargets = morphTargets;
         const declared = Array.isArray(prim._weights) ? prim._weights : null;
-        geometry.morphWeights = morphTargets.map((_, i) => num(declared?.[i]));
+        geometry.morphWeights = morphTargets.map((_, i) => num(declared?.[i], 0, -10, 10));
       }
     }
     return geometry;
   }
 
+  let emittedPrims = 0, primBudgetWarned = false;
   function emitMesh(meshIndex, node) {
     const meshDef = jsonMeshes[meshIndex];
     if (!meshDef) {
@@ -746,6 +758,11 @@ export function parseGLB(arrayBuffer) {
       warn(`node "${node.name}": skin ${node.skin} could not be built; mesh loads unskinned`);
     }
     prims.forEach((prim, primIndex) => {
+      if (emittedPrims >= MAX_TOTAL_PRIMS) {
+        if (!primBudgetWarned) { primBudgetWarned = true; warn(`total primitive budget (${MAX_TOTAL_PRIMS}) reached; remaining primitives skipped`); }
+        return;
+      }
+      emittedPrims++;
       const baseName = node?.name || meshDef.name || `mesh_${meshIndex}`;
       const label = prims.length > 1 ? `${baseName} primitive ${primIndex}` : baseName;
       try {
@@ -911,8 +928,8 @@ export function parseGLB(arrayBuffer) {
       color: Array.isArray(def.color)
         ? [clamp(num(def.color[0], 1), 0, 1), clamp(num(def.color[1], 1), 0, 1), clamp(num(def.color[2], 1), 0, 1)]
         : [1, 1, 1],
-      intensity: Math.max(0, num(def.intensity, 1)),
-      range: Number.isFinite(def.range) && def.range > 0 ? def.range : null,
+      intensity: clamp(num(def.intensity, 1), 0, 1e5),
+      range: Number.isFinite(def.range) && def.range > 0 ? Math.min(def.range, 1e7) : null,
       innerConeAngle: type === 'spot' ? clamp(num(def.spot?.innerConeAngle), 0, Math.PI / 2) : null,
       outerConeAngle: type === 'spot' ? clamp(num(def.spot?.outerConeAngle, Math.PI / 4), 0, Math.PI / 2) : null,
       nodeIndex: node.index,
@@ -925,13 +942,13 @@ export function parseGLB(arrayBuffer) {
     index: i,
     name: cam?.name || `camera_${i}`,
     type: cam?.type === 'orthographic' ? 'orthographic' : 'perspective',
-    yfov: num(cam?.perspective?.yfov, Math.PI / 4),
-    aspectRatio: Number.isFinite(cam?.perspective?.aspectRatio) ? cam.perspective.aspectRatio : null,
-    znear: num(cam?.perspective?.znear ?? cam?.orthographic?.znear, 0.1),
+    yfov: clamp(num(cam?.perspective?.yfov, Math.PI / 4), 0.01, Math.PI - 0.01),
+    aspectRatio: Number.isFinite(cam?.perspective?.aspectRatio) ? clamp(cam.perspective.aspectRatio, 0.01, 100) : null,
+    znear: clamp(num(cam?.perspective?.znear ?? cam?.orthographic?.znear, 0.1), 1e-4, 1e6),
     zfar: Number.isFinite(cam?.perspective?.zfar ?? cam?.orthographic?.zfar)
-      ? (cam.perspective?.zfar ?? cam.orthographic.zfar) : null,
-    xmag: num(cam?.orthographic?.xmag, 1),
-    ymag: num(cam?.orthographic?.ymag, 1),
+      ? clamp(cam.perspective?.zfar ?? cam.orthographic.zfar, 1e-3, 1e7) : null,
+    xmag: clamp(num(cam?.orthographic?.xmag, 1), -1e6, 1e6),
+    ymag: clamp(num(cam?.orthographic?.ymag, 1), -1e6, 1e6),
     nodeIndex: nodes.find((n) => n.camera === i)?.index ?? null,
   }));
   const scenes = (Array.isArray(json.scenes) ? json.scenes.slice(0, 1024) : []).map((sc, i) => ({

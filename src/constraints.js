@@ -106,21 +106,26 @@ export function quatFromBasis(xAxis, yAxis, zAxis) {
 /** Decompose a column-major world matrix into {position, rotation, scale}. */
 export function decompose(m) {
   const f = (v) => (Number.isFinite(v) ? v : 0);
-  const position = [f(m?.[12]), f(m?.[13]), f(m?.[14])];
+  const cl = (v, lim) => Math.max(-lim, Math.min(lim, v));
+  const position = [cl(f(m?.[12]), 1e7), cl(f(m?.[13]), 1e7), cl(f(m?.[14]), 1e7)];
   const cols = [[f(m?.[0]), f(m?.[1]), f(m?.[2])], [f(m?.[4]), f(m?.[5]), f(m?.[6])], [f(m?.[8]), f(m?.[9]), f(m?.[10])]];
-  const scale = cols.map((c) => Math.hypot(c[0], c[1], c[2]) || 1);
-  // Degenerate basis (zero/NaN matrix): identity rotation, unit scale —
-  // never a fabricated 180-degree flip from the quatFromBasis branches.
-  if (cols.some((c) => Math.hypot(c[0], c[1], c[2]) < 1e-12)) {
+  // Overflow-safe column lengths: scale by max component first.
+  const lens = cols.map((c) => {
+    const mx = Math.max(Math.abs(c[0]), Math.abs(c[1]), Math.abs(c[2]));
+    return mx > 0 ? mx * Math.hypot(c[0] / mx, c[1] / mx, c[2] / mx) : 0;
+  });
+  if (lens.some((l) => !(l >= 1e-12))) {
     return { position, rotation: [0, 0, 0, 1], scale: [1, 1, 1] };
   }
-  // Negative determinant => mirrored; fold the sign into X scale.
-  const det = v3.dot(cols[0], v3.cross(cols[1], cols[2]));
-  if (det < 0) scale[0] = -scale[0];
-  const axes = cols.map((c, i) => {
-    const s = scale[i] || 1;
-    return [c[0] / s, c[1] / s, c[2] / s];
+  const scale = lens.map((l) => cl(l, 1e6) || 1);
+  const axes = cols.map((c) => {
+    const mx = Math.max(Math.abs(c[0]), Math.abs(c[1]), Math.abs(c[2]));
+    const l = Math.hypot(c[0] / mx, c[1] / mx, c[2] / mx);
+    return [c[0] / mx / l, c[1] / mx / l, c[2] / mx / l];
   });
+  // Negative determinant => mirrored; fold the sign into X scale.
+  const det = v3.dot(axes[0], v3.cross(axes[1], axes[2]));
+  if (det < 0) scale[0] = -scale[0];
   return { position, rotation: quatFromBasis(axes[0], axes[1], axes[2]), scale };
 }
 
@@ -135,7 +140,8 @@ export function worldTRS(entity) {
 }
 
 /** Rotate vector by quaternion [x,y,z,w]. */
-export function quatRotate(q, v) {
+export function quatRotate(q, vIn) {
+  const v = vec3(vIn);
   const [x, y, z, w] = quatNorm(q);
   const uv = v3.cross([x, y, z], v);
   const uuv = v3.cross([x, y, z], uv);
@@ -152,7 +158,7 @@ const AXIS_VECTORS = {
   '+z': [0, 0, 1], '-z': [0, 0, -1],
 };
 export function axisVector(axis) {
-  const key = String(axis || '-Z').toLowerCase();
+  const key = (typeof axis === 'string' ? axis : '-Z').toLowerCase();
   // hasOwn: 'constructor'/'__proto__' must not resolve through the prototype.
   return Object.hasOwn(AXIS_VECTORS, key) ? AXIS_VECTORS[key] : [0, 0, -1];
 }
@@ -224,7 +230,7 @@ function compIndex(comp, max = 3) {
 export function getPath(entity, path) {
   if (!entity || typeof path !== 'string') return undefined;
   const parts = path.split('.').filter(Boolean);
-  if (!parts.length || parts.some((part) => BLOCKED_SEGMENTS.has(part))) return undefined;
+  if (!parts.length || parts.length > 32 || parts.some((part) => BLOCKED_SEGMENTS.has(part))) return undefined;
   const [head, comp] = parts;
   if (head === 'rotation' || head === 'rotationEuler' || head === 'euler') {
     const e = quat.toEulerDeg(entity.rotation || [0, 0, 0, 1]);
@@ -257,7 +263,7 @@ export function setPath(entity, path, value) {
   const parts = path.split('.').filter(Boolean);
   // Prototype-pollution guard: drivers/keyframes must never write through
   // __proto__/constructor/prototype segments.
-  if (!parts.length || parts.some((part) => BLOCKED_SEGMENTS.has(part))) return false;
+  if (!parts.length || parts.length > 32 || parts.some((part) => BLOCKED_SEGMENTS.has(part))) return false;
   const [head, comp] = parts;
   const maxComp = head === 'quaternion' ? 3 : 2;
   const idx = compIndex(comp, maxComp);
@@ -490,7 +496,7 @@ function applyOne(c, work, targetTRS, targetPoint) {
  * and its descendants after its local TRS changes.
  */
 export function applyConstraints(scene, recomputeSubtree) {
-  const list = (scene?.constraints || []).filter((c) => c && c.enabled !== false);
+  const list = (Array.isArray(scene?.constraints) ? scene.constraints : []).filter((c) => c && c.enabled !== false);
   if (!list.length) return 0;
 
   // Resolve owners/targets; missing target = warn once, skip that constraint.
@@ -526,28 +532,42 @@ export function applyConstraints(scene, recomputeSubtree) {
   }
   const cyclic = new Set();
   const state = new Map(); // 1 = in stack, 2 = done
-  const visit = (id, stack) => {
-    state.set(id, 1);
-    for (const next of edges.get(id) || []) {
-      if (state.get(next) === 1) {
-        for (const n of stack.slice(stack.indexOf(next))) cyclic.add(n);
-        cyclic.add(next);
-      } else if (!state.has(next) && edges.has(next)) visit(next, [...stack, next]);
+  for (const root of edges.keys()) {
+    if (state.has(root)) continue;
+    const stack = [root]; // current DFS path
+    const frames = [{ id: root, i: 0 }];
+    state.set(root, 1);
+    while (frames.length) {
+      const fr = frames[frames.length - 1];
+      const nexts = edges.get(fr.id) || [];
+      if (fr.i < nexts.length) {
+        const next = nexts[fr.i++];
+        if (state.get(next) === 1) {
+          for (const n of stack.slice(stack.indexOf(next))) cyclic.add(n);
+          cyclic.add(next);
+        } else if (!state.has(next) && edges.has(next)) {
+          state.set(next, 1); stack.push(next); frames.push({ id: next, i: 0 });
+        }
+      } else { state.set(fr.id, 2); frames.pop(); stack.pop(); }
     }
-    state.set(id, 2);
-  };
-  for (const id of edges.keys()) if (!state.has(id)) visit(id, [id]);
+  }
 
   // Dependency order: targets before dependents (stable for the rest).
   const ordered = [];
   const done = new Set();
-  const push = (id) => {
-    if (done.has(id) || !byEntity.has(id)) return;
-    done.add(id);
-    for (const dep of edges.get(id) || []) if (!cyclic.has(dep)) push(dep);
-    ordered.push(byEntity.get(id));
-  };
-  for (const id of byEntity.keys()) push(id);
+  for (const root of byEntity.keys()) {
+    if (done.has(root)) continue;
+    const frames = [{ id: root, i: 0 }];
+    done.add(root);
+    while (frames.length) {
+      const fr = frames[frames.length - 1];
+      const deps = (edges.get(fr.id) || []).filter((d) => !cyclic.has(d) && byEntity.has(d));
+      if (fr.i < deps.length) {
+        const dep = deps[fr.i++];
+        if (!done.has(dep)) { done.add(dep); frames.push({ id: dep, i: 0 }); }
+      } else { ordered.push(byEntity.get(fr.id)); frames.pop(); }
+    }
+  }
 
   let applied = 0;
   for (const { entity, items } of ordered) {
@@ -614,7 +634,8 @@ export class KeyframeTrack {
    * numbers (or arrays for whole-vector paths like 'position').
    * Outside the key range the end values hold.
    */
-  constructor(opts = {}) {
+  constructor(optsIn = {}) {
+    const opts = optsIn && typeof optsIn === 'object' ? optsIn : {};
     this.entity = opts.entity || (typeof opts.target === 'object' && !Array.isArray(opts.target) ? opts.target : null);
     this.path = opts.path || (typeof opts.target === 'string' ? opts.target : null);
     this.target = this.path; // alias mirroring the spec's naming
@@ -663,8 +684,9 @@ export class KeyframeTrack {
 
 /** Safe linear driver expressions: 'x', 'x * 0.5', '2 * x + 1', 'x - 3'. No eval. */
 export function compileDriverExpression(expr) {
-  const m = /^\s*(?:([+-]?[\d.]+)\s*\*\s*)?x(?:\s*\*\s*([+-]?[\d.]+))?\s*(?:([+-])\s*([\d.]+))?\s*$/.exec(String(expr));
-  if (!m) { console.warn(`Four.js: unsupported driver expression "${expr}" (use linear form like 'x * 0.5 + 1'); ignoring.`); return null; }
+  const m = typeof expr === 'string'
+    ? /^\s*(?:([+-]?[\d.]+)\s*\*\s*)?x(?:\s*\*\s*([+-]?[\d.]+))?\s*(?:([+-])\s*([\d.]+))?\s*$/.exec(expr) : null;
+  if (!m) { console.warn("Four.js: unsupported driver expression (use linear form like 'x * 0.5 + 1'); ignoring."); return null; }
   const scale = Number(m[1] ?? m[2] ?? 1);
   const offset = m[3] ? (m[3] === '-' ? -1 : 1) * Number(m[4]) : 0;
   if (!Number.isFinite(scale) || !Number.isFinite(offset)) return null;
@@ -679,7 +701,8 @@ export class Driver {
    * value = expression ? expression(sourceValue)
    *                    : sourceValue * scale + offset
    */
-  constructor(opts = {}) {
+  constructor(optsIn = {}) {
+    const opts = optsIn && typeof optsIn === 'object' ? optsIn : {};
     this.source = opts.source ?? null;
     this.sourcePath = opts.sourcePath || null;
     this.entity = opts.entity
@@ -728,7 +751,7 @@ export class Driver {
 
 export function applyKeyframeTracks(scene, time) {
   let n = 0;
-  for (const track of scene?.keyframeTracks || []) {
+  for (const track of Array.isArray(scene?.keyframeTracks) ? scene.keyframeTracks : []) {
     try { if (track.apply(time, scene)) n++; } catch { /* one bad track never breaks evaluate */ }
   }
   return n;
@@ -736,7 +759,7 @@ export function applyKeyframeTracks(scene, time) {
 
 export function applyDrivers(scene) {
   let n = 0;
-  for (const driver of scene?.drivers || []) {
+  for (const driver of Array.isArray(scene?.drivers) ? scene.drivers : []) {
     try { if (driver.evaluate(scene)) n++; } catch { /* see above */ }
   }
   return n;

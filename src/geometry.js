@@ -13,7 +13,9 @@ export const MAX_SKIN_BONES = 64;
 // (1e308) otherwise overflows to Infinity when stored in Float32Array
 // attributes, breaking the never-emit-Infinity contract above.
 const dim = (v, def) => Math.min(Math.abs(num(v, def)), 1e6);
-const coord = (v) => num(v, 0, -1e30, 1e30);
+const coord = (v) => num(v, 0, -1e7, 1e7);
+const isSeq = (v) => Array.isArray(v) || ArrayBuffer.isView(v);
+const MAX_VERTS = 4000000;
 const segInt = (v, def, min, max) => clamp(Math.round(num(v, def)), min, max);
 
 /** True when g carries usable skin attributes (4 indices + 4 weights/vertex). */
@@ -31,7 +33,8 @@ export function hasSkin(g) {
  * skin weights renormalize per vertex (all-zero stays zero = unskinned).
  */
 function geo(positions, normals, uvs, indices, skin = null) {
-  const vCount = Math.floor((positions?.length || 0) / 3);
+  const rawCount = isSeq(positions) ? Math.floor(positions.length / 3) : 0;
+  const vCount = rawCount > MAX_VERTS ? 0 : rawCount;
   const pos = new Float32Array(vCount * 3);
   const nor = new Float32Array(vCount * 3);
   const uv = new Float32Array(vCount * 2);
@@ -43,14 +46,15 @@ function geo(positions, normals, uvs, indices, skin = null) {
     if (x < x0) x0 = x; if (y < y0) y0 = y; if (z < z0) z0 = z;
     if (x > x1) x1 = x; if (y > y1) y1 = y; if (z > z1) z1 = z;
     let nx = num(normals?.[o]), ny = num(normals?.[o + 1]), nz = num(normals?.[o + 2]);
-    const nl = Math.hypot(nx, ny, nz);
-    if (nl < 1e-8) { nx = 0; ny = 1; nz = 0; } else { nx /= nl; ny /= nl; nz /= nl; }
+    const nm = Math.max(Math.abs(nx), Math.abs(ny), Math.abs(nz));
+    if (!(nm >= 1e-8)) { nx = 0; ny = 1; nz = 0; }
+    else { const nl = Math.hypot(nx / nm, ny / nm, nz / nm); nx = nx / nm / nl; ny = ny / nm / nl; nz = nz / nm / nl; }
     nor[o] = nx; nor[o + 1] = ny; nor[o + 2] = nz;
     uv[i * 2] = num(uvs?.[i * 2], 0, -1e6, 1e6); uv[i * 2 + 1] = num(uvs?.[i * 2 + 1], 0, -1e6, 1e6);
   }
   const cleanIdx = [];
   const srcIdx = indices || [];
-  for (let i = 0; i + 2 < srcIdx.length; i += 3) {
+  for (let i = 0; i + 2 < Math.min(srcIdx.length || 0, MAX_VERTS * 3); i += 3) {
     const a = srcIdx[i], b = srcIdx[i + 1], c = srcIdx[i + 2];
     if (!Number.isInteger(a) || !Number.isInteger(b) || !Number.isInteger(c)) continue;
     if (a < 0 || b < 0 || c < 0 || a >= vCount || b >= vCount || c >= vCount) continue;
@@ -85,21 +89,25 @@ export function createGeometry(positions, normals, uvs, indices, skin = null) {
 
 /** Area-weighted smooth vertex normals for a position/index pair. */
 export function computeVertexNormals(positions, indices) {
-  const vCount = Math.floor((positions?.length || 0) / 3);
+  const raw = isSeq(positions) ? Math.floor(positions.length / 3) : 0;
+  const vCount = raw > MAX_VERTS ? 0 : raw;
   const nor = new Float32Array(vCount * 3);
   const P = positions || [], I = indices || [];
   for (let i = 0; i + 2 < I.length; i += 3) {
     const a = I[i], b = I[i + 1], c = I[i + 2];
     if (![a, b, c].every((v) => Number.isInteger(v) && v >= 0 && v < vCount)) continue;
-    const ax = num(P[a * 3]), ay = num(P[a * 3 + 1]), az = num(P[a * 3 + 2]);
-    const ux = num(P[b * 3]) - ax, uy = num(P[b * 3 + 1]) - ay, uz = num(P[b * 3 + 2]) - az;
-    const vx = num(P[c * 3]) - ax, vy = num(P[c * 3 + 1]) - ay, vz = num(P[c * 3 + 2]) - az;
+    const ax = coord(P[a * 3]), ay = coord(P[a * 3 + 1]), az = coord(P[a * 3 + 2]);
+    let ux = coord(P[b * 3]) - ax, uy = coord(P[b * 3 + 1]) - ay, uz = coord(P[b * 3 + 2]) - az;
+    let vx = coord(P[c * 3]) - ax, vy = coord(P[c * 3 + 1]) - ay, vz = coord(P[c * 3 + 2]) - az;
+    const um = Math.max(Math.abs(ux), Math.abs(uy), Math.abs(uz), 1e-30);
+    const vm = Math.max(Math.abs(vx), Math.abs(vy), Math.abs(vz), 1e-30);
+    ux /= um; uy /= um; uz /= um; vx /= vm; vy /= vm; vz /= vm;
     const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
     for (const v of [a, b, c]) { nor[v * 3] += nx; nor[v * 3 + 1] += ny; nor[v * 3 + 2] += nz; }
   }
   for (let i = 0; i < vCount; i++) {
     const o = i * 3, l = Math.hypot(nor[o], nor[o + 1], nor[o + 2]);
-    if (l < 1e-8) { nor[o] = 0; nor[o + 1] = 1; nor[o + 2] = 0; }
+    if (!(l >= 1e-8)) { nor[o] = 0; nor[o + 1] = 1; nor[o + 2] = 0; }
     else { nor[o] /= l; nor[o + 1] /= l; nor[o + 2] /= l; }
   }
   return nor;
@@ -192,17 +200,18 @@ export function skinGeometry(g, skinIndices, skinWeights) {
  */
 export function lathe(profile, seg = 32, opts = false) {
   const o = typeof opts === 'boolean' ? { closedTop: opts, closedBottom: opts } : (opts || {});
-  const segments = segInt(seg, 32, 3, 1024);
+  let segments = segInt(seg, 32, 3, 1024);
   const phiStart = num(o.phiStart);
   const phiLength = clamp(Math.abs(num(o.phiLength, Math.PI * 2)), 1e-4, Math.PI * 2);
-  let rows = (Array.isArray(profile) ? profile : [])
+  let rows = (Array.isArray(profile) ? profile.slice(0, 4096) : [])
     .map((p) => {
-      if (Array.isArray(p) || ArrayBuffer.isView(p)) return [Math.abs(num(p[0])), num(p[1])];
-      if (p && typeof p === 'object') return [Math.abs(num(p.radius ?? p.x)), num(p.y)];
+      if (Array.isArray(p) || ArrayBuffer.isView(p)) return [Math.min(Math.abs(num(p[0])), 1e6), num(p[1], 0, -1e6, 1e6)];
+      if (p && typeof p === 'object') return [Math.min(Math.abs(num(p.radius ?? p.x)), 1e6), num(p.y, 0, -1e6, 1e6)];
       return null;
     })
     .filter(Boolean);
   if (rows.length < 2) rows = [[0.5, -0.5], [0.5, 0.5]];
+  segments = Math.max(3, Math.min(segments, Math.floor(2000000 / rows.length) - 1));
   const rowCount = rows.length;
   const vCoord = [0];
   for (let r = 1; r < rowCount; r++) {
@@ -673,7 +682,7 @@ export function buildLods(g, levels = 4) {
     out.push(d);
     if (d.indices.length <= g.indices.length * 0.06) break;
   }
-  g.lods = out;
+  try { g.lods = out; } catch { /* frozen geometry: return uncached */ }
   return out;
 }
 
@@ -695,29 +704,32 @@ export function pickLod(geoData, worldRadius, distance, maxScreenRatio = 0.28) {
 /** Concatenate geometries into one (skin attributes unioned; unskinned parts
  *  get zero weights = identity in the shader). Invalid entries are skipped. */
 export function mergeGeos(list) {
-  const parts = (Array.isArray(list) ? list : []).filter((g) => g && g.positions);
+  const parts = (Array.isArray(list) ? list : []).filter((g) => g && isSeq(g.positions) && g.positions.length / 3 <= MAX_VERTS);
   let vCount = 0, iCount = 0;
+  const kept = [];
   for (const g of parts) {
-    vCount += Math.floor(g.positions.length / 3);
-    iCount += Math.floor((g.indices?.length || 0) / 3) * 3;
+    const vc = Math.floor(g.positions.length / 3);
+    if (vCount + vc > MAX_VERTS) break;
+    kept.push(g); vCount += vc;
+    iCount += Math.floor((isSeq(g.indices) ? g.indices.length : 0) / 3) * 3;
   }
   const pos = new Float32Array(vCount * 3), nor = new Float32Array(vCount * 3), uv = new Float32Array(vCount * 2);
   const idx = new Uint32Array(iCount);
-  const anySkin = parts.some(hasSkin);
+  const anySkin = kept.some(hasSkin);
   const skinIndices = anySkin ? new Uint16Array(vCount * 4) : null;
   const skinWeights = anySkin ? new Float32Array(vCount * 4) : null;
   let vo = 0, io = 0;
-  for (const g of parts) {
+  for (const g of kept) {
     const vc = Math.floor(g.positions.length / 3);
-    pos.set(g.positions.subarray ? g.positions.subarray(0, vc * 3) : g.positions.slice(0, vc * 3), vo * 3);
-    if (g.normals) nor.set(g.normals.subarray ? g.normals.subarray(0, vc * 3) : g.normals.slice(0, vc * 3), vo * 3);
-    if (g.uvs) uv.set(g.uvs.subarray ? g.uvs.subarray(0, vc * 2) : g.uvs.slice(0, vc * 2), vo * 2);
+    pos.set(Array.from({ length: vc * 3 }, (_, i) => num(g.positions[i])), vo * 3);
+    if (isSeq(g.normals)) nor.set(Array.from({ length: vc * 3 }, (_, i) => num(g.normals[i])), vo * 3);
+    if (isSeq(g.uvs)) uv.set(Array.from({ length: vc * 2 }, (_, i) => num(g.uvs[i])), vo * 2);
     if (anySkin && hasSkin(g)) {
       const need = vc * 4;
-      skinIndices.set(g.skinIndices.subarray ? g.skinIndices.subarray(0, need) : g.skinIndices.slice(0, need), vo * 4);
-      skinWeights.set(g.skinWeights.subarray ? g.skinWeights.subarray(0, need) : g.skinWeights.slice(0, need), vo * 4);
+      skinIndices.set(Array.from({ length: need }, (_, i) => clamp(Math.round(num(g.skinIndices[i])), 0, 63)), vo * 4);
+      skinWeights.set(Array.from({ length: need }, (_, i) => Math.max(0, num(g.skinWeights[i]))), vo * 4);
     }
-    const gi = g.indices || [];
+    const gi = isSeq(g.indices) ? g.indices : [];
     for (let i = 0; i + 2 < gi.length; i += 3) {
       idx[io++] = gi[i] + vo; idx[io++] = gi[i + 1] + vo; idx[io++] = gi[i + 2] + vo;
     }
@@ -733,7 +745,7 @@ export function mergeGeos(list) {
  *  Skin attributes carry over verbatim (bind-pose change is the caller's call). */
 export function transformGeo(g, m) {
   if (!g || !g.positions) throw new TypeError('transformGeo: geometry with positions is required');
-  const mat = (m && m.length >= 16 && [...m].every(Number.isFinite)) ? m : m4.identity(M4());
+  const mat = (m && typeof m.length === 'number' && m.length >= 16 && Array.from({ length: 16 }, (_, i) => m[i]).every(Number.isFinite)) ? m : m4.identity(M4());
   const vCount = Math.floor(g.positions.length / 3);
   const p = new Float32Array(vCount * 3);
   const n = new Float32Array(vCount * 3);
@@ -775,8 +787,9 @@ export function edgesFromIndices(indices) {
   const I = indices || [];
   const push = (x, y) => {
     if (!Number.isInteger(x) || !Number.isInteger(y) || x < 0 || y < 0 || x === y) return;
-    // Exact in float64 for vertex counts below 2^21.
-    const k = x < y ? x * 4294967296 + y : y * 4294967296 + x;
+    const lo = Math.min(x, y), hi = Math.max(x, y);
+    // Numeric key exact below 2^21 verts; string key beyond that.
+    const k = hi < 2097152 ? lo * 4294967296 + hi : `${lo},${hi}`;
     if (!set.has(k)) { set.add(k); out.push(x, y); }
   };
   for (let i = 0; i + 2 < I.length; i += 3) {

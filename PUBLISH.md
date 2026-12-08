@@ -3,7 +3,7 @@
 This directory is the Four.js v2.0.0 working tree (branch `v2-dev`; `main` stays the
 v1/stable line until the owner says merge): engine source, built `dist/`, examples with
 screenshots (including Atelier and SHOWDOWN), measured benchmarks
-(`docs/benchmark.json` + `docs/showdown-benchmark.json`), the 13-stage torture suite,
+(`docs/benchmark.json` + `docs/showdown-benchmark.json`), the 14-stage torture suite,
 CI, GitHub Pages and npm release automation. Do not publish, tag, or merge to `main`
 without the owner's explicit go-ahead.
 
@@ -20,7 +20,7 @@ CI then runs automatically:
 
 | Workflow | What it does |
 |---|---|
-| CI | builds `dist/`, runs the unit suite and the 13-stage torture gauntlet on every push/PR |
+| CI | builds `dist/`, runs the unit suite and the 14-stage torture gauntlet on every push/PR |
 | Screenshots | regenerates `examples/screenshots/*.png` on `main` and commits them |
 | GitHub Pages | builds and publishes the live showcases to `https://<user>.github.io/four.js/` |
 | Release | publishes to npm whenever you push a `v*` tag |

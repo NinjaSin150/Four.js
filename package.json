@@ -46,6 +46,7 @@
     "pbr"
   ],
   "license": "MIT",
+  "author": "NinjaSin150",
   "engines": {
     "node": ">=18"
   },

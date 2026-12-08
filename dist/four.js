@@ -2441,9 +2441,9 @@ var init_materials = __esm({
           scale: 0.4,
           strength: 0.45,
           detail: 3,
-          wave: 0.7,
-          horizon: 0.55,
-          colors: [[3e-3, 0.05, 0.11], [0.02, 0.19, 0.25]]
+          wave: 0.9,
+          horizon: 0.3,
+          colors: [[1e-3, 0.035, 0.09], [8e-3, 0.15, 0.22]]
         },
         ...presetOpts(arg)
       }),
@@ -10129,25 +10129,34 @@ void main(){
       N = normalize(mix(N, fn, clamp(uProcFlat, 0.0, 1.0)));
     }
   }
+  float waveAmt = 0.0;
   if(uProcWave > 0.001){
-    // Three directional waves, analytic gradient: cheap animated normals
+    // Four directional waves, analytic gradient: cheap animated normals
     // so a sea/pool breaks into sun glitter instead of one flat mirror.
+    // Time coefficients are multiples of 0.05 so the renderer's 400*pi
+    // shader-time wrap is phase-continuous for every wave.
     vec2 wp = vWorld.xz;
     float wt = uTime;
     vec2 grad = vec2(0.0);
     float crest = 0.0;
-    grad += vec2(0.80, 0.60) * cos(dot(wp, vec2(0.80, 0.60)) * 0.85 + wt * 1.15) * 0.075;
+    grad += vec2(0.80, 0.60) * cos(dot(wp, vec2(0.80, 0.60)) * 0.85 + wt * 1.15) * 0.11;
     crest += sin(dot(wp, vec2(0.80, 0.60)) * 0.85 + wt * 1.15);
-    grad += vec2(-0.45, 0.89) * cos(dot(wp, vec2(-0.45, 0.89)) * 1.65 - wt * 1.5) * 0.05;
+    grad += vec2(-0.45, 0.89) * cos(dot(wp, vec2(-0.45, 0.89)) * 1.65 - wt * 1.5) * 0.075;
     crest += sin(dot(wp, vec2(-0.45, 0.89)) * 1.65 - wt * 1.5) * 0.7;
-    grad += vec2(0.97, -0.24) * cos(dot(wp, vec2(0.97, -0.24)) * 3.1 + wt * 2.2) * 0.028;
+    grad += vec2(0.97, -0.24) * cos(dot(wp, vec2(0.97, -0.24)) * 3.1 + wt * 2.2) * 0.045;
     crest += sin(dot(wp, vec2(0.97, -0.24)) * 3.1 + wt * 2.2) * 0.45;
-    float wAmt = clamp(uProcWave, 0.0, 2.0);
-    // Fade with distance: far water is a smooth mirror, near water glitters.
-    // (Full-strength coherent waves at grazing angles zebra-stripe.)
-    float wFade = 1.0 - smoothstep(16.0, 46.0, length(uCamPos - vWorld));
-    N = normalize(N + vec3(grad.x, 0.0, grad.y) * wAmt * 0.85 * (0.25 + 0.75 * wFade));
-    albedo += vec3(0.75, 0.85, 0.9) * smoothstep(1.5, 2.05, crest) * 0.025 * wAmt * wFade;
+    grad += vec2(-0.71, -0.70) * cos(dot(wp, vec2(-0.71, -0.70)) * 5.2 + wt * 2.85) * 0.02;
+    crest += sin(dot(wp, vec2(-0.71, -0.70)) * 5.2 + wt * 2.85) * 0.3;
+    waveAmt = clamp(uProcWave, 0.0, 2.0);
+    // Fade with distance, but keep a floor: fading to a smooth mirror
+    // made distant sea one uniform env-reflection slab (pale pink at
+    // sunset). The floor keeps reflection broken up to the horizon.
+    float wFade = 1.0 - smoothstep(20.0, 70.0, length(uCamPos - vWorld));
+    N = normalize(N + vec3(grad.x, 0.0, grad.y) * waveAmt * 0.9 * (0.45 + 0.55 * wFade));
+    // Crest foam + trough deepening give the surface readable structure
+    // even where the sun glitter path misses the camera.
+    albedo += vec3(0.9, 0.85, 0.78) * smoothstep(1.35, 2.2, crest) * 0.05 * waveAmt * (0.35 + 0.65 * wFade);
+    albedo *= 1.0 - (1.0 - smoothstep(-2.0, -0.8, crest)) * 0.18 * clamp(waveAmt, 0.0, 1.0);
   }
   if(uProcHorizon > 0.001){
     // Ground planes melt into haze with distance instead of ending as a
@@ -10155,7 +10164,7 @@ void main(){
     float dist = length(uCamPos - vWorld);
     float fade = smoothstep(13.0, 52.0, dist) * clamp(uProcHorizon, 0.0, 1.0);
     float lum = dot(albedo, vec3(0.2126, 0.7152, 0.0722));
-    vec3 haze = mix(albedo, vec3(lum), 0.55) * 1.3 + uGroundCol * 0.4 + uSkyCol * 0.25;
+    vec3 haze = mix(albedo, vec3(lum), 0.35) * 1.15 + uGroundCol * 0.18 + uSkyCol * 0.12;
     albedo = mix(albedo, haze, fade);
   }
   vec3 V = normalize(uCamPos - vWorld);
@@ -10236,12 +10245,14 @@ void main(){
   vec3 envCol = mix(uGroundCol, uSkyCol, pow(refl.y * 0.5 + 0.5, 1.35));
   if(uShadeQuality < 0.5){
     vec3 envF = surf.f0 + (max(vec3(1.0 - rough), surf.f0) - surf.f0) * fres;
-    color += envCol * envF * (1.0 - rough * 0.75) * 0.3 * mix(0.72, 1.0, sh);
+    color += envCol * envF * (1.0 - rough * 0.75) * 0.3 * mix(0.72, 1.0, sh)
+           * mix(1.0, 0.55, clamp(waveAmt, 0.0, 1.0));
   }
   // Clearcoat picks up its own sharp sky reflection.
   if(surf.clearcoat > 0.001){
     float ccFres = 0.04 + 0.96 * fres;
-    color += envCol * ccFres * surf.clearcoat * (1.0 - surf.ccRough * 0.8) * 0.3;
+    color += envCol * ccFres * surf.clearcoat * (1.0 - surf.ccRough * 0.8) * 0.3
+           * mix(1.0, 0.6, clamp(waveAmt, 0.0, 1.0));
   }
   // Transmission (glass-ish fake, no refraction pass): face-on the surface
   // mostly shows tinted environment through it, grazing angles reflect.
@@ -10458,7 +10469,7 @@ in vec2 vUV; in vec4 vColor;
 out vec4 frag;
 void main(){
   float d = length(vUV - 0.5) * 2.0;
-  float a = smoothstep(1.0, 0.1, d);
+  float a = 1.0 - smoothstep(0.1, 1.0, d);
   a *= a;
   frag = vec4(vColor.rgb * vColor.a * a, vColor.a * a);
 }`;
@@ -10509,7 +10520,7 @@ void main(){
     // Nebula/cloud structure: vertically squashed noise bands tinted by
     // the horizon color, strongest low, gone by mid-sky. Breaks up the
     // gradient so the sky reads as atmosphere, not a color fill.
-    float neb = vnoise(rd * vec3(3.1, 7.5, 3.1) + vec3(0.0, 0.0, uTime * 0.004));
+    float neb = vnoise(rd * vec3(3.1, 7.5, 3.1) + vec3(0.0, 0.0, sin(uTime * 0.005) * 1.5));
     neb = smoothstep(0.42, 0.92, neb);
     float band = smoothstep(-0.02, 0.14, rd.y) * (1.0 - smoothstep(0.28, 0.72, rd.y));
     c += neb * band * (uSkyBot * 0.85 + uSunColor * uSunI * 0.012);
@@ -10537,7 +10548,7 @@ void main(){
     vec3 id = floor(g);
     float hh = hash13(id);
     vec3 lp = fract(g) - 0.5;
-    float star = smoothstep(0.16, 0.0, length(lp)) * step(1.0 - uStars * 0.014, hh);
+    float star = (1.0 - smoothstep(0.0, 0.16, length(lp))) * step(1.0 - uStars * 0.014, hh);
     float tw = 0.55 + 0.45 * sin(uTime * 2.0 + hh * 40.0);
     c += vec3(star * tw * 3.0) * smoothstep(0.02, 0.25, rd.y);
   }
@@ -10804,6 +10815,12 @@ void main(){ frag = vColor; }`;
 init_geometry();
 init_materials();
 var MAX_LIGHTS = 8;
+var SHADER_TIME_PERIOD = 400 * Math.PI;
+function shaderTime(t) {
+  if (!Number.isFinite(t)) return 0;
+  const w = t % SHADER_TIME_PERIOD;
+  return w < 0 ? w + SHADER_TIME_PERIOD : w;
+}
 var MAX_PROBES = 8;
 var GEO_ID = 1;
 function isMirrored(m) {
@@ -12407,7 +12424,7 @@ var Renderer = class {
     this._u3(this.pSky, "uSunDir", sun.dir);
     this._u1(this.pSky, "uSunI", sun.intensity);
     this._u1(this.pSky, "uStars", num(scene.sky?.stars, 0, 0, 100));
-    this._u1(this.pSky, "uTime", state.time || 0);
+    this._u1(this.pSky, "uTime", shaderTime(state.time));
     this._u1(this.pSky, "uSkyQuality", (state.resolutionScale ?? 1) <= 0.62 ? 1 : 0);
     gl.bindVertexArray(this._postVAO);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
@@ -12525,7 +12542,7 @@ var Renderer = class {
       this._u1(prog, "uShadowTexel", 1 / (this._shadowSize || 1024));
       this._u1(prog, "uShadowQuality", (state.resolutionScale ?? 1) <= 0.62 ? 1 : 0);
       this._u1(prog, "uShadeQuality", (state.resolutionScale ?? 1) <= 0.45 ? 1 : 0);
-      this._u1(prog, "uTime", state.time || 0);
+      this._u1(prog, "uTime", shaderTime(state.time));
       this._setLightUniforms(prog, scene, sun, lights.points, state, lights.ambient);
       if (state.shadows) {
         gl.activeTexture(gl.TEXTURE0);
@@ -12672,7 +12689,7 @@ var Renderer = class {
       if (full) {
         this._ui(prog, "uTex", 1);
         this._ui(prog, "uNormalMap", 2);
-        this._u1(prog, "uTime", state.time || 0);
+        this._u1(prog, "uTime", shaderTime(state.time));
       }
       if (state.shadows) {
         gl.activeTexture(gl.TEXTURE0);
@@ -12964,7 +12981,7 @@ var Renderer = class {
       this._um4(this.pSSR, "uInvProj", this._invProj || m4.invert(M4(), cam.proj));
       this._u3(this.pSSR, "uCamPos", cam.pos);
       this._u1(this.pSSR, "uMaxDist", state.ssrDistance ?? 22);
-      this._u1(this.pSSR, "uTime", state.time || 0);
+      this._u1(this.pSSR, "uTime", shaderTime(state.time));
       quad();
       ssrTex = t.ssr.tex;
     }
@@ -13002,7 +13019,7 @@ var Renderer = class {
     this._u1(this.pComposite, "uGrain", num(state.grain, 0.015, 0, 0.2));
     this._u1(this.pComposite, "uChromatic", num(state.chromatic, 0, 0, 0.02));
     this._u1(this.pComposite, "uExposure", num(state.exposure, 1, 0.1, 4));
-    this._u1(this.pComposite, "uTime", state.time || 0);
+    this._u1(this.pComposite, "uTime", shaderTime(state.time));
     this._u1(this.pComposite, "uCompositeQuality", scale <= 0.62 ? 1 : 0);
     quad();
     const blitPresent = (src) => {
@@ -19183,8 +19200,8 @@ function island(engine) {
   const leaf2 = principled2(MAT.foliage({ color: [0.05, 0.32, 0.11], flat: true }), { sheen: 0.5, subsurface: 0.3, procedural: { type: "noise", scale: 3, strength: 0.36, detail: 3, flat: 1, colors: [[0.03, 0.2, 0.07], [0.09, 0.42, 0.15]] } });
   const pine = principled2(MAT.foliage({ color: [0.015, 0.16, 0.09], flat: true }), { sheen: 0.4, subsurface: 0.2, procedural: { type: "noise", scale: 4, strength: 0.4, detail: 3, flat: 1, colors: [[0.01, 0.1, 0.05], [0.03, 0.24, 0.12]] } });
   const water = principled2(
-    MAT.water({ color: [4e-3, 0.09, 0.16], roughness: 0.13, metallic: 0, opacity: 0.96 }),
-    { clearcoat: 0.4, clearcoatRoughness: 0.07, transmission: 0.05, ior: 1.33, specular: 0.35, procedural: { type: "noise", scale: 0.45, strength: 0.65, detail: 3, wave: 0.85, horizon: 0.2, colors: [[1e-3, 0.035, 0.09], [0.01, 0.16, 0.24]] } }
+    MAT.water({ color: [2e-3, 0.07, 0.14], roughness: 0.09, metallic: 0, opacity: 0.97 }),
+    { clearcoat: 0.25, clearcoatRoughness: 0.07, transmission: 0.05, ior: 1.33, specular: 0.35, procedural: { type: "noise", scale: 0.45, strength: 0.65, detail: 3, wave: 1.25, horizon: 0.12, colors: [[0, 0.025, 0.075], [4e-3, 0.13, 0.21]] } }
   );
   const cloudMat = material({ color: [0.99, 0.82, 0.72], roughness: 1, flat: true, emissive: [0.55, 0.26, 0.18], emissiveIntensity: 0.38 });
   const canopyGeo = icosphere(1, 1);

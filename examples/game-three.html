@@ -25,6 +25,11 @@
   // Local vendor copy for offline benchmarks, CDN fallback for the published repo.
   const THREE = await import('./vendor/three.module.js').catch(() => import('https://unpkg.com/three@0.187.0/build/three.module.js'));
 
+  const benchmarkMode = new URLSearchParams(location.search).has('benchmark');
+  if (benchmarkMode) {
+    let seed = 0x4e454f4e;
+    Math.random = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
+  }
   const canvas = document.getElementById('c');
   const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance' });
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.25));
@@ -186,7 +191,7 @@
       g.left.position.z = g.z;
       g.right.position.z = g.z;
       if (g.z > 8) g.active = false;
-      if (g.z > 2.2 && g.z < 5.8 && Math.abs(ship.position.x - g.x) > g.gap) crash();
+      if (!benchmarkMode && g.z > 2.2 && g.z < 5.8 && Math.abs(ship.position.x - g.x) > g.gap) crash();
     }
     for (const o of orbs) {
       if (!o.active) continue;

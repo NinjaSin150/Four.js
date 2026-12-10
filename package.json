@@ -1,7 +1,7 @@
 {
   "name": "four.js",
-  "version": "1.0.0",
-  "description": "Four.js \u2014 a Blender-DNA, Unreal-style 3D game engine for the web. PBR + Lumen-style GI + Nanite-style LOD + ACES + SSR/SSAO/bloom, physics, particles and audio in one zero-dependency ES module.",
+  "version": "1.1.0",
+  "description": "Four.js \u2014 a Blender-DNA, Unreal-style 3D game engine for the web. PBR + Lumen-style GI + Nanite-style LOD + ACES + SSR/SSAO/bloom, physics, particles, audio, input and zero-server co-op multiplayer in one zero-dependency ES module.",
   "type": "module",
   "main": "./dist/four.js",
   "module": "./dist/four.js",
@@ -31,6 +31,9 @@
     "build": "node scripts/build.mjs",
     "test": "node tests/torture-test.mjs",
     "test:unit": "node tests/unit.mjs",
+    "test:net": "node tests/net-test.mjs",
+    "test:coop": "node tests/coop-test.mjs",
+    "test:node": "node tests/unit.mjs && node tests/net-test.mjs && node tests/coop-test.mjs",
     "shots": "node scripts/screenshots.mjs",
     "bench": "node scripts/benchmark.mjs",
     "mcp": "node mcp/server.js"
@@ -43,16 +46,18 @@
     "engine",
     "gamedev",
     "blender",
-    "pbr"
+    "pbr",
+    "multiplayer",
+    "co-op",
+    "gamepad"
   ],
   "license": "MIT",
-  "author": "NinjaSin150",
   "engines": {
     "node": ">=18"
   },
   "devDependencies": {
     "esbuild": "^0.28.2",
-    "playwright": "1.57.0"
+    "playwright": "^1.65.2"
   },
   "repository": {
     "type": "git",

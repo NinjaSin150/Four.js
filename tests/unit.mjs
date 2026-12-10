@@ -1,6 +1,6 @@
 // Four.js — headless unit checks (no browser). Verifies math, geometry LOD,
 // scene graph, physics and material guardrails against the built bundle.
-import { createScene, material, math, geo, PhysicsWorld, Body, quat } from '../dist/four.js';
+import { createScene, material, math, geo, PhysicsWorld, Body, quat, VERSION, InputManager, NetSession, LoopbackTransport, BroadcastChannelTransport, encodePlayerState, decodePlayerState, CoOpGame } from '../dist/four.js';
 
 let pass = 0, fail = 0;
 function check(name, ok, detail = '') {
@@ -61,6 +61,31 @@ check('material maps emissiveI', m.emissiveIntensity === 3);
 check('material clamps roughness', m.roughness === 0.02);
 check('material clamps metallic', mClamp.metallic === 1);
 check('material parses css color', m.color[0] === 1 && m.color[1] === 0 && m.color[2] === 0);
+
+// v1.1.0 — input / net / co-op surface
+{
+  check('v1.1.0 version bump', VERSION === '1.1.0');
+  const im = new InputManager();
+  check('input manager headless-safe', im.enabled === false);
+  im.press('KeyW');
+  const snap = im.snapshot(1);
+  check('input snapshot up bit', InputManager.decode(snap).down('up'));
+  im.release('KeyW');
+  const enc = encodePlayerState('p', [1, 2, 3], 1, 0);
+  check('player state encode', enc.length === 6 && decodePlayerState(enc).pos.every(Number.isFinite));
+  const [ta, tb] = LoopbackTransport.pair();
+  const s1 = new NetSession({ transport: ta, host: true, inputRate: 1000, snapRate: 1000 });
+  const s2 = new NetSession({ transport: tb, host: false, inputRate: 1000, snapRate: 1000 });
+  s1.start(); s2.start();
+  check('net session handshake', s1.players.size === 2 && s2.players.size === 2);
+  const bc = new BroadcastChannelTransport('unit');
+  check('broadcast transport headless-safe', typeof bc.supported === 'boolean');
+  bc.close();
+  const coop = new CoOpGame({ scene: createScene(), camera: null, audio: {}, burst() {}, setCamera() {}, spawn: (o) => createScene().add(o), remove() {} }, { bots: 1, crystals: 3 });
+  check('co-op game headless build', coop.crystals.length === 3 && coop.players.length === 1);
+  coop.update(1 / 60);
+  check('co-op world hash stable', /^[0-9a-f]{8}$/.test(coop.worldHash()));
+}
 
 console.log(`\n${pass}/${pass + fail} unit checks passed`);
 if (fail) process.exit(1);

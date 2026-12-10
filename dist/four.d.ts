@@ -1,7 +1,7 @@
-// Four.js v1.0.0 — TypeScript definitions
+// Four.js v1.1.0 — TypeScript definitions
 // Zero-dependency WebGL2 game engine: PBR + GI + LOD + ACES + post FX + physics.
 
-export const VERSION: '1.0.0';
+export const VERSION: '1.1.0';
 
 export type Vec3 = [number, number, number];
 export type Quat = [number, number, number, number];
@@ -244,6 +244,7 @@ export interface EngineOptions {
   fov?: number;
   maxParticles?: number;
   title?: string;
+  fixedStep?: number;
 }
 
 export interface EngineStats {
@@ -270,6 +271,8 @@ export declare class Engine {
   gpu: { name: string; cores: number; mobile: boolean; software: boolean; integrated: boolean; tier: Quality };
   quality: Quality;
   adaptive: boolean;
+  fixedHz: number;
+  readonly time: number;
   constructor(canvas: HTMLCanvasElement | string, opts?: EngineOptions);
   start(): this;
   stop(): this;
@@ -522,6 +525,176 @@ export declare function TorusGeometry(R?: number, r?: number): GeometryData;
 export declare function TorusKnotGeometry(R?: number, r?: number): GeometryData;
 export declare function IcosahedronGeometry(r?: number, sub?: number): GeometryData;
 export declare function IcosphereGeometry(r?: number, sub?: number): GeometryData;
+
+
+// ---------- v1.1.0: input, netcode, co-op ----------
+
+export const BTN: { UP: number; DOWN: number; LEFT: number; RIGHT: number; ACTION: number; BOOST: number; EXTRA: number };
+
+export interface InputSnapshot { s: number; x: number; y: number; b: number; }
+export interface DecodedInput { seq: number; axis: [number, number]; buttons: number; down(name: string): boolean; }
+
+export declare class InputManager {
+  map: Record<string, string[]>;
+  deadzone: number;
+  padIndex: number;
+  enabled: boolean;
+  keys: Set<string>;
+  pad: { present: boolean; id: string; axes: [number, number]; buttons: Set<string> };
+  touch: { active: boolean; x: number; y: number; id: number | null };
+  constructor(opts?: { map?: Record<string, string[]>; deadzone?: number; padIndex?: number; touchRadius?: number; preventDefault?: boolean });
+  enable(): this;
+  disable(): this;
+  pollPads(): InputManager['pad'];
+  endFrame(): void;
+  down(action: string): boolean;
+  pressed(action: string): boolean;
+  axis(): [number, number];
+  snapshot(seq?: number): InputSnapshot;
+  press(code: string): void;
+  release(code: string): void;
+  dispose(): void;
+  static decode(snap: InputSnapshot): DecodedInput;
+}
+
+export interface LoopbackOptions { latency?: number; loss?: number; seed?: number; }
+
+export declare class LoopbackTransport {
+  peer: LoopbackTransport | null;
+  onData: ((msg: any) => void) | null;
+  open: boolean;
+  latency: number;
+  loss: number;
+  stats: { sent: number; recv: number; dropped: number };
+  static pair(opts?: LoopbackOptions): [LoopbackTransport, LoopbackTransport];
+  send(msg: any): void;
+  flush(): void;
+  close(): void;
+}
+
+export declare class BroadcastChannelTransport {
+  supported: boolean;
+  selfId: string;
+  onData: ((msg: any) => void) | null;
+  constructor(name?: string);
+  send(msg: any): void;
+  close(): void;
+}
+
+export declare class WebSocketTransport {
+  onData: ((msg: any) => void) | null;
+  constructor(url: string, opts?: { autoOpen?: boolean });
+  send(msg: any): void;
+  close(): void;
+}
+
+export declare class ManualTransport {
+  onData: ((msg: any) => void) | null;
+  open: boolean;
+  receive(msg: any): void;
+  send(msg: any): void;
+  onSend(fn: (msg: any) => void): void;
+  close(): void;
+}
+
+export type NetPlayer = {
+  id: string;
+  name: string;
+  color: RGB;
+  isHost: boolean;
+  lastSeen: number;
+  joinedAt: number;
+};
+
+export declare class NetSession {
+  selfId: string;
+  name: string;
+  hostId: string;
+  players: Map<string, NetPlayer>;
+  inputRate: number;
+  snapRate: number;
+  rtt: number;
+  latestSnapshot: { t: string; id: string; k: number; d: any } | null;
+  stats: { msgsIn: number; msgsOut: number; bytesIn: number; bytesOut: number; snapIn: number; snapOut: number };
+  constructor(opts: {
+    transport: LoopbackTransport | BroadcastChannelTransport | WebSocketTransport | ManualTransport;
+    id?: string; name?: string; host?: boolean;
+    inputRate?: number; snapRate?: number; pingEvery?: number; timeout?: number;
+    reliableResendMs?: number;
+    onJoin?: (p: NetPlayer) => void; onLeave?: (p: NetPlayer, why: string) => void;
+    onChat?: (m: { id: string; name: string; text: string }) => void;
+    onSnapshot?: (snap: any) => void; onRoster?: (players: NetPlayer[]) => void;
+    onHost?: (p: NetPlayer) => void; onStatus?: (text: string) => void;
+    onInput?: (peerId: string, msg: InputSnapshot & { id: string }) => void;
+  });
+  readonly isHost: boolean;
+  readonly host: NetPlayer | null;
+  readonly playerCount: number;
+  readonly color: RGB;
+  start(): this;
+  sendInput(snap: InputSnapshot): boolean;
+  clientInput(peerId: string): (InputSnapshot & { id: string }) | null;
+  broadcastSnapshot(tick: number, data: any): void;
+  broadcastRoster(): void;
+  chat(text: string): void;
+  interpolated(delayMs?: number): any;
+  tick(dt: number): void;
+  leave(): void;
+  close(): void;
+}
+
+export declare function encodePlayerState(id: string, pos: Vec3, yaw: number, flags?: number): [string, number, number, number, number, number];
+export declare function decodePlayerState(entry: [string, number, number, number, number, number]): { id: string; pos: Vec3; yaw: number; flags: number };
+export declare function interpolateSnapshots(a: any, b: any, f: number): any;
+export declare const PLAYER_COLORS: RGB[];
+
+export declare class PlayerRig {
+  id: string;
+  name: string;
+  color: RGB;
+  kind: 'local' | 'remote' | 'bot';
+  pos: Vec3;
+  yaw: number;
+  anim: number;
+  slot: number;
+  entities: Entity[];
+  input: InputManager | { axis(): [number, number]; down(a: string): boolean } | null;
+  move(axes: [number, number], dt: number): void;
+  respawn(): void;
+  sync(bob?: boolean): void;
+  encode(): [string, number, number, number, number, number];
+  applyEncoded(entry: [string, number, number, number, number, number]): boolean;
+  dispose(): void;
+}
+
+export declare class CoOpGame {
+  engine: any;
+  net: NetSession | null;
+  players: PlayerRig[];
+  crystals: { i: number; entity: Entity; pos: Vec3; alive: boolean; spin: number }[];
+  score: number;
+  best: number;
+  combo: number;
+  tickCount: number;
+  time: number;
+  chatLog: { name: string; text: string; at: number }[];
+  constructor(engine: any, opts?: {
+    players?: { name?: string; input?: InputManager | null; slot?: number }[];
+    bots?: number; crystals?: number; net?: NetSession;
+  });
+  addLocalPlayer(p?: { name?: string; input?: InputManager | null; slot?: number; id?: string }): PlayerRig;
+  addBot(name?: string): PlayerRig;
+  addRemotePlayer(id: string, name?: string): PlayerRig;
+  removePlayer(id: string): void;
+  chat(text: string): void;
+  update(dt: number): void;
+  worldHash(): string;
+  onPickup: ((p: { rig: PlayerRig; gain: number; combo: number; score: number }) => void) | null;
+  onScore: ((score: number, combo: number) => void) | null;
+  onPlayerJoin: ((rig: PlayerRig) => void) | null;
+  onPlayerLeave: ((rig: PlayerRig) => void) | null;
+  onChat: ((m: { name: string; text: string }) => void) | null;
+}
 
 export declare const FOUR: typeof import('./four.js');
 export default create;

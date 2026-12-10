@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Crystal Rush Co-Op — Four.js</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #05060d; overflow: hidden; }
+  #c { width: 100%; height: 100%; display: block; touch-action: none; }
+  .ui { position: absolute; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: #eaf6ff; pointer-events: none; z-index: 5; text-shadow: 0 1px 8px #000; }
+  #title { top: 16px; left: 20px; letter-spacing: .18em; font-size: 13px; }
+  #title b { color: #38e0ff; }
+  #pill { top: 16px; right: 20px; font-size: 11px; padding: 5px 12px; border: 1px solid #2a3550; border-radius: 99px; background: rgba(8, 12, 24, .6); }
+  #pill.live { border-color: #37e0a0; color: #7dffb0; }
+  #score { top: 44px; left: 20px; font-size: 30px; font-weight: 700; color: #7dffb0; }
+  #score small { font-size: 12px; color: #9fb4d8; font-weight: 400; }
+  #combo { top: 78px; left: 20px; font-size: 12px; color: #ffd166; opacity: 0; transition: opacity .2s; }
+  #chat { left: 20px; bottom: 88px; font-size: 12px; line-height: 1.7; max-width: 46ch; }
+  #chat div { opacity: .85; }
+  #chat b { color: #38e0ff; }
+  #help { right: 20px; bottom: 16px; font-size: 11px; opacity: .6; text-align: right; line-height: 1.7; }
+  #help b { color: #38e0ff; font-weight: 600; }
+  #chatin { position: absolute; left: 20px; bottom: 52px; z-index: 6; display: none; }
+  #chatin input { font: 12px ui-monospace, monospace; background: rgba(10, 14, 26, .85); border: 1px solid #38e0ff66; color: #eaf6ff; padding: 6px 10px; width: 34ch; outline: none; border-radius: 4px; }
+  #intro { position: absolute; inset: 0; display: grid; place-items: center; z-index: 8; background: radial-gradient(ellipse at center, rgba(5, 8, 18, .82), rgba(3, 4, 10, .95)); transition: opacity .6s; }
+  #intro .card { text-align: center; font-family: ui-monospace, monospace; color: #eaf6ff; }
+  #intro h1 { font-size: 44px; letter-spacing: .22em; margin: 0 0 10px; }
+  #intro h1 span { color: #38e0ff; }
+  #intro p { font-size: 13px; opacity: .8; margin: 6px 0; line-height: 1.8; }
+  #intro .keys { color: #ffd166; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div class="ui" id="title"><b>FOUR.JS</b> // CRYSTAL RUSH — CO-OP</div>
+<div class="ui" id="pill">SINGLE TAB · bot teammate</div>
+<div class="ui" id="score">0 <small>team score</small></div>
+<div class="ui" id="combo">COMBO ×2</div>
+<div class="ui" id="chat"></div>
+<div class="ui" id="help"><b>WASD</b>/arrows move · <b>Space</b> boost · <b>T</b> chat<br>open this page in a second tab → instant co-op · gamepad supported</div>
+<div id="chatin"><input id="chatbox" maxlength="120" placeholder="say something to the other tab…" /></div>
+<div id="intro"><div class="card">
+  <h1>CRYSTAL <span>RUSH</span></h1>
+  <p>co-op crystal run · bots fill empty slots<br><span class="keys">WASD / arrows / gamepad to move · Space to boost</span></p>
+  <p>open this same page in another tab — the two tabs link up with zero server</p>
+</div></div>
+
+<script type="module">
+  import { create, InputManager, NetSession, BroadcastChannelTransport, CoOpGame } from '../dist/four.js';
+
+  // ?quality=low|medium|high|ultra URL override (low = fast on software GPUs / CI)
+  const quality = ['low', 'medium', 'high', 'ultra'].includes(new URLSearchParams(location.search).get('quality'))
+    ? new URLSearchParams(location.search).get('quality') : 'medium';
+  const engine = create('#c', { quality, hud: false, demo: 'none', fixedStep: 60, title: 'crystal-rush-coop' });
+  const s = engine.scene;
+  s.sky = { top: [0.0008, 0.001, 0.004], bottom: [0.006, 0.002, 0.014], sun: [0.4, 0.75, 1], sunIntensity: 0.5, stars: 0.12 };
+  s.fog = { density: 0.008, color: [0.012, 0.005, 0.03] };
+  s.background = [0.002, 0.001, 0.006];
+  engine.addLight('sun', { color: [0.55, 0.8, 1], intensity: 1.2, direction: [-0.4, 0.9, 0.2] });
+  engine.addLight('ambient', { color: [0.2, 0.4, 0.9], intensity: 0.35 });
+
+  const { MAT } = await import('../dist/four.js');
+  const floor = engine.spawn({ geoName: 'Plane', material: MAT.floor(), scale: [2.2, 1, 2.2], lod: false });
+  const inlay = engine.spawn({ geoName: 'Plane', position: [0, 0.01, 0], material: { color: [0.01, 0.012, 0.02], metallic: 0.85, roughness: 0.08 }, scale: [0.9, 1, 0.9], lod: false });
+  const cyan = { color: [0.02, 0.05, 0.06], emissive: [0.1, 0.95, 1], emissiveIntensity: 2.8, roughness: 0.2 };
+  const magenta = { color: [0.06, 0.02, 0.05], emissive: [1, 0.15, 0.75], emissiveIntensity: 2.8, roughness: 0.2 };
+  for (let i = -3; i <= 3; i++) {
+    engine.spawn({ geoName: 'Cube', position: [i * 2.1, 0.03, 0], material: i % 2 ? cyan : magenta, scale: [0.05, 0.03, 7.5], lod: false });
+    engine.spawn({ geoName: 'Cube', position: [0, 0.03, i * 2.1], material: i % 2 ? magenta : cyan, scale: [7.5, 0.03, 0.05], lod: false });
+  }
+  for (let i = 0; i < 8; i++) {
+    const a = (i / 8) * Math.PI * 2;
+    const x = Math.cos(a) * 21, z = Math.sin(a) * 21;
+    engine.spawn({ geoName: 'Cube', position: [x, 3, z], material: { color: [0.06, 0.07, 0.09], metallic: 0.9, roughness: 0.28 }, scale: [0.9, 6, 0.9], lod: false });
+    engine.addLight('point', { color: i % 2 ? [0.1, 0.9, 1] : [1, 0.15, 0.7], intensity: 26, range: 18, position: [x, 5.2, z] });
+  }
+
+  // ---- input + net + co-op ----
+  const input = new InputManager().enable();
+  let net = null;
+  try {
+    net = new NetSession({ transport: new BroadcastChannelTransport('fourjs-crystal-rush'), name: 'Tab ' + (1 + Math.floor(Math.random() * 90)) });
+  } catch { net = null; }
+  const game = new CoOpGame(engine, { crystals: 9, bots: 1, net });
+  const me = game.addLocalPlayer({ name: net ? net.name : 'You', input, id: net?.selfId });
+  if (net) net.start();
+
+  const pill = document.getElementById('pill');
+  const scoreEl = document.getElementById('score');
+  const comboEl = document.getElementById('combo');
+  const chatEl = document.getElementById('chat');
+  const chatin = document.getElementById('chatin');
+  const chatbox = document.getElementById('chatbox');
+  const intro = document.getElementById('intro');
+  const feed = [];
+  let chatting = false;
+
+  game.onChat = (m) => pushChat(m.name, m.text);
+  function pushChat(name, text) {
+    feed.push({ name, text });
+    if (feed.length > 6) feed.shift();
+    chatEl.innerHTML = feed.map((f) => `<div><b>${f.name.replace(/[<>&]/g, '')}</b> ${String(f.text).replace(/[<>&]/g, '')}</div>`).join('');
+  }
+
+  const myBotId = game.players.find((p) => p.kind === 'bot')?.id;
+  function syncStatus() {
+    if (!net) { pill.textContent = 'SOLO · bot teammate'; return; }
+    if (net.isHost) {
+      pill.textContent = `HOST · ${net.playerCount} tabs · rtt ${net.rtt}ms`;
+      pill.className = 'ui' + (net.playerCount > 1 ? ' live' : '');
+    } else {
+      pill.textContent = `CO-OP LIVE · ${net.playerCount} tabs · rtt ${net.rtt}ms`;
+      pill.className = 'ui live';
+      // client: the host's sim owns the bots — drop our local one
+      const bot = game.players.find((p) => p.id === myBotId);
+      if (bot) game.removePlayer(bot.id);
+    }
+  }
+  if (net) {
+    net.onStatus = () => syncStatus();
+    net.onJoin = () => syncStatus();
+    net.onHost = () => syncStatus();
+    net.onLeave = () => syncStatus();
+    // say goodbye so the other tab removes us instantly (not just via timeout)
+    window.addEventListener('pagehide', () => { try { net.leave(); } catch { /* closing */ } });
+    window.addEventListener('beforeunload', () => { try { net.leave(); } catch { /* closing */ } });
+  }
+
+  // ---- chat input ----
+  window.addEventListener('keydown', (e) => {
+    if (e.code === 'KeyT' && !chatting) {
+      chatting = true; chatin.style.display = 'block'; chatbox.focus();
+      e.preventDefault(); e.stopImmediatePropagation();
+    } else if (e.code === 'Escape' && chatting) {
+      chatting = false; chatin.style.display = 'none'; chatbox.value = '';
+    }
+  }, true);
+  chatbox.addEventListener('keydown', (e) => {
+    e.stopPropagation();
+    if (e.code === 'Enter' && chatbox.value.trim()) {
+      const text = chatbox.value.trim();
+      pushChat(me.name, text);
+      if (net) game.chat(text);
+      chatbox.value = ''; chatting = false; chatin.style.display = 'none';
+    }
+    if (e.code === 'Escape') { chatting = false; chatin.style.display = 'none'; chatbox.value = ''; }
+  });
+  chatbox.addEventListener('keyup', (e) => e.stopPropagation());
+
+  // ---- music on first interaction ----
+  let musicOn = false;
+  const startMusic = () => { if (!musicOn && engine.audio.ensure()) { engine.audio.music('synthwave'); musicOn = true; } };
+  window.addEventListener('pointerdown', startMusic, { once: true });
+  window.addEventListener('keydown', startMusic, { once: true });
+
+  // ---- main loop (fixed 60 Hz sim via engine.fixedStep) ----
+  let lastComboShown = 0;
+  engine.onFrame((dt) => {
+    input.pollPads();
+    game.update(dt);
+    net?.tick(dt);
+    input.endFrame();
+    scoreEl.innerHTML = `${Math.floor(game.score)} <small>team score</small>`;
+    if (game.combo !== lastComboShown) {
+      lastComboShown = game.combo;
+      comboEl.style.opacity = game.combo > 1 ? '1' : '0';
+      if (game.combo > 1) comboEl.textContent = `COMBO ×${game.combo}`;
+    }
+  });
+
+  setTimeout(() => { intro.style.opacity = '0'; setTimeout(() => intro.remove(), 700); }, 2600);
+  syncStatus();
+  window.__READY = true;
+  window.__GAME = game;
+  window.__NET = net;
+</script>
+</body>
+</html>

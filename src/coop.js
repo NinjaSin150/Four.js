@@ -219,9 +219,9 @@ export class CoOpGame {
     if (this.engine.scene?.touch) this.engine.scene.touch(crystal.entity);
   }
 
-  addLocalPlayer({ name = 'You', input = null, slot } = {}) {
+  addLocalPlayer({ name = 'You', input = null, slot, id } = {}) {
     const rig = new PlayerRig(this, {
-      id: `local-${this.players.length}`,
+      id: id || `local-${this.players.length}`,
       name,
       color: PLAYER_COLORS[this.players.length % PLAYER_COLORS.length],
       kind: 'local',
@@ -238,7 +238,8 @@ export class CoOpGame {
   addBot(name = null) {
     const n = this.players.filter((p) => p.kind === 'bot').length + 1;
     const bot = new PlayerRig(this, {
-      id: `bot-${this.players.length}`,
+      // netted bots carry the host's peer id prefix so clients can adopt them from snapshots
+      id: this.net ? `${this.net.selfId}-bot-${n}` : `bot-${n}`,
       name: name || `Bot ${n}`,
       color: PLAYER_COLORS[this.players.length % PLAYER_COLORS.length],
       kind: 'bot',
@@ -376,7 +377,16 @@ export class CoOpGame {
         const entries = Array.isArray(snap.d) ? snap.d : (Array.isArray(snap.d.p) ? snap.d.p : null);
         if (entries) {
           for (const e of entries) {
-            const rig = this.players.find((p) => p.id === e[0]);
+            let rig = this.players.find((p) => p.id === e[0]);
+            if (!rig && e[0] !== this.net.selfId) {
+              // adopt rigs we have not seen yet (e.g. the host's bots) — only if the id
+              // belongs to a roster peer (exact id or "<peerId>-*" bot prefix)
+              const owner = this.net.players.get(e[0])
+                || [...this.net.players.values()].find((p) => e[0].startsWith(p.id + '-'));
+              if (owner) {
+                rig = this.addRemotePlayer(e[0], e[0] === owner.id ? owner.name : `${owner.name}'s bot`);
+              }
+            }
             if (rig && rig.kind === 'remote') rig.applyEncoded(e);
           }
           if (!Array.isArray(snap.d) && Number.isFinite(snap.d.s)) this.score = snap.d.s;

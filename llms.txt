@@ -119,7 +119,7 @@ Actions: up/down/left/right/action/boost/extra (WASD+arrows, Space, Shift, E/Q; 
 import { NetSession, BroadcastChannelTransport, CoOpGame, InputManager } from 'four.js';
 const net = new NetSession({ transport: new BroadcastChannelTransport('room'), name: 'You' });
 const game = new CoOpGame(engine, { net, crystals: 9, bots: 1 });
-const me  = game.addLocalPlayer({ name: 'You', input: new InputManager().enable() });
+const me  = game.addLocalPlayer({ name: 'You', input: new InputManager().enable(), id: net.selfId });
 net.start();                                     // two tabs of the same page connect instantly
 ```
 Model: host-authoritative. Clients `sendInput()` at ~30 Hz; host simulates at fixed timestep and
@@ -140,12 +140,14 @@ Helpers: `encodePlayerState`, `decodePlayerState`, `interpolateSnapshots`, `PLAY
 ## CoOpGame (drop-in co-op ruleset)
 `new CoOpGame(engineLike, { players, bots, crystals, net })` — works with the real Engine or a
 headless facade (`spawn/remove/scene/burst/audio/setCamera`).
-API: `addLocalPlayer({ name, input })`, `addBot()`, `addRemotePlayer(id, name)`, `removePlayer(id)`,
+API: `addLocalPlayer({ name, input, id })` (pass `id: net.selfId` when netted), `addBot()`, `addRemotePlayer(id, name)`, `removePlayer(id)`,
 `chat(text)`, `update(dt)` (fixed dt!), `worldHash()` (FNV-1a state hash for determinism tests).
 Events: `onPickup({ rig, gain, combo, score })`, `onScore(score, combo)`, `onPlayerJoin/Leave`, `onChat`.
 Rules: shared team score, combo ×N when pickups chain within 2 s, crystals respawn at
 deterministic golden-angle spots, arena radius 20, respawn after leaving it, camera frames all
 players (centroid + spread → dist 13..30). Bots seek the nearest crystal deterministically.
+Netted rigs use net ids (pass `id: net.selfId` to addLocalPlayer); the host's bots broadcast as
+`<hostId>-bot-N` and clients adopt them from snapshots automatically.
 
 ## MCP server
 `node mcp/server.js` (stdio, JSON-RPC 2.0). Tools:

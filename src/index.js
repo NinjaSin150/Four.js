@@ -53,7 +53,7 @@ export class Vector3 {
   constructor(x = 0, y = 0, z = 0) { this.x = num(x); this.y = num(y); this.z = num(z); }
   set(x, y, z) { this.x = num(x); this.y = num(y); this.z = num(z); return this; }
   copy(v) { this.x = v.x; this.y = v.y; this.z = v.z; return this; }
-  clone(v) { return new Vector3(this.x, this.y, this.z); }
+  clone() { return new Vector3(this.x, this.y, this.z); }
   add(v) { this.x += v.x; this.y += v.y; this.z += v.z; return this; }
   sub(v) { this.x -= v.x; this.y -= v.y; this.z -= v.z; return this; }
   multiplyScalar(s) { this.x *= s; this.y *= s; this.z *= s; return this; }

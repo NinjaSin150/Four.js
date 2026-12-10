@@ -3,7 +3,8 @@
 //   import { create } from 'four.js'
 //   <script src="https://unpkg.com/four.js/dist/four.global.js"></script>  -> window.FOUR
 // One import, zero dependencies: PBR + Lumen-style GI + Nanite-style LOD +
-// ACES + SSR/SSAO/bloom/volumetric fog + physics + particles + audio + HUD.
+// ACES + SSR/SSAO/bloom/volumetric fog + physics + particles + audio + HUD +
+// input + co-op multiplayer.
 
 import { Engine, PRESETS, detectGPU } from './engine.js';
 import { Renderer } from './renderer.js';
@@ -19,8 +20,11 @@ import { quat } from './math.js';
 import * as geo from './geometry.js';
 import { buildDemo, DEMOS } from './demos.js';
 import { GENERATORS } from './geometry.js';
+import { InputManager, BTN } from './input.js';
+import { NetSession, LoopbackTransport, BroadcastChannelTransport, WebSocketTransport, ManualTransport, encodePlayerState, decodePlayerState, interpolateSnapshots, PLAYER_COLORS as NET_COLORS } from './net.js';
+import { CoOpGame, PlayerRig } from './coop.js';
 
-export const VERSION = '1.0.0';
+export const VERSION = '1.1.0';
 
 /** Boot a full engine on a canvas or selector. opts: quality, demo, hud, adaptive. */
 export function create(target, opts = {}) {
@@ -137,6 +141,10 @@ export {
   Material, material, MAT, Texture, fallbackTexture,
   PhysicsWorld, Body, RigidBody, ParticleSystem, AudioEngine, HUD,
   math, geo, quat, DEMOS, GENERATORS, buildDemo,
+  InputManager, BTN,
+  NetSession, LoopbackTransport, BroadcastChannelTransport, WebSocketTransport, ManualTransport,
+  encodePlayerState, decodePlayerState, interpolateSnapshots,
+  CoOpGame, PlayerRig,
 };
 
 const BASE = {
@@ -146,6 +154,10 @@ const BASE = {
   PhysicsWorld, Body, RigidBody, ParticleSystem, AudioEngine, HUD,
   math, geo, quat, GENERATORS,
   Vector3, Color, Camera, PerspectiveCamera, OrthographicCamera,
+  InputManager, BTN, NetSession, LoopbackTransport, BroadcastChannelTransport,
+  WebSocketTransport, ManualTransport, encodePlayerState, decodePlayerState, interpolateSnapshots,
+  CoOpGame, PlayerRig,
+  PLAYER_COLORS: NET_COLORS,
   Mesh, Group, PointLight, SpotLight, AmbientLight, DirectionalLight, HemisphereLight,
   Fog, Clock, Animator,
   BoxGeometry, CubeGeometry, SphereGeometry, PlaneGeometry, CylinderGeometry,

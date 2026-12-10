@@ -58,7 +58,7 @@
       <td>${x.metric}</td>
       <td class="num ${x.winner === 'four' ? 'win' : 'lose'}">${x.four}</td>
       <td class="num ${x.winner === 'three' ? 'win' : 'lose'}">${x.three}</td>
-      <td class="${x.winner === 'four' ? 'win' : 'lose'}">${x.winner === 'four' ? 'FOUR.JS' : x.winner === 'three' ? 'THREE.JS' : 'TIE'}</td>
+      <td class="${x.winner === 'four' ? 'win' : 'lose'}">${x.winner === 'four' ? 'FOUR.JS' : x.winner === 'three' ? 'THREE.JS' : x.winner === 'unavailable' ? 'N/A' : 'TIE'}</td>
     </tr>`).join('');
     if (d.note) document.getElementById('method').textContent = d.note;
   } catch {

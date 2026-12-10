@@ -258,6 +258,19 @@ export const FS_DEPTH = `#version 300 es
 precision highp float;
 void main(){}`;
 
+/** Instanced depth variant — the shadow pass batches stacked/identical geometry. */
+export const VS_DEPTH_INST = `#version 300 es
+layout(location=0) in vec3 aPos;
+layout(location=3) in vec4 iM0;
+layout(location=4) in vec4 iM1;
+layout(location=5) in vec4 iM2;
+layout(location=6) in vec4 iM3;
+uniform mat4 uLightVP;
+void main(){
+  mat4 model = mat4(iM0, iM1, iM2, iM3);
+  gl_Position = uLightVP * model * vec4(aPos, 1.0);
+}`;
+
 export const VS_PART = `#version 300 es
 layout(location=0) in vec3 aCorner;
 layout(location=1) in vec3 iPos;

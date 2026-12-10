@@ -7,7 +7,7 @@ mkdirSync(`${outdir}/converter`, { recursive: true });
 copyFileSync('src/converter/convert.py', `${outdir}/converter/convert.py`);
 
 const banner = {
-  js: '/* Four.js v1.1.0 — MIT License — https://github.com/NinjaSin150/Four.js */',
+  js: '/* Four.js v1.2.0 — MIT License — https://github.com/NinjaSin150/Four.js */',
 };
 
 const common = {

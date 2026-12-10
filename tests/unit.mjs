@@ -62,9 +62,9 @@ check('material clamps roughness', m.roughness === 0.02);
 check('material clamps metallic', mClamp.metallic === 1);
 check('material parses css color', m.color[0] === 1 && m.color[1] === 0 && m.color[2] === 0);
 
-// v1.1.0 — input / net / co-op surface
+// v1.1.0+ — input / net / co-op surface
 {
-  check('v1.1.0 version bump', VERSION === '1.1.0');
+  check('v1.2.0 version bump', VERSION === '1.2.0');
   const im = new InputManager();
   check('input manager headless-safe', im.enabled === false);
   im.press('KeyW');

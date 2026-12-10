@@ -29,3 +29,5 @@ desktop.ini
 .env
 .env.local
 npm-debug.log*
+# vendored three.js r187 (fetched + checksum-pinned by scripts/fetch-vendor.mjs)
+examples/siege/vendor/

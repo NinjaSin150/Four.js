@@ -1,10 +1,11 @@
 # Four.js
 
-**Unreal-style 3D for the open web. One import. Zero dependencies. 110 kB.**
+**Unreal-style 3D for the open web. One import. Zero dependencies. 132 kB — co-op multiplayer included.**
 
 Four.js is a WebGL2 game engine with Blender DNA: PBR materials, Lumen-style bounce lighting,
 Nanite-style auto-LOD, ACES filmic tone mapping, screen-space reflections, SSAO, volumetric fog,
-HDR bloom, deterministic physics, pooled particles and procedural audio — in a single ES module.
+HDR bloom, deterministic physics, pooled particles, procedural audio and **zero-server co-op
+multiplayer** — in a single ES module.
 
 ```bash
 npm install four.js
@@ -12,7 +13,7 @@ npm install four.js
 
 ```html
 <script type="module">
-  import { create } from 'https://unpkg.com/four.js@1.0.0/dist/four.js';
+  import { create } from 'https://unpkg.com/four.js@1.1.0/dist/four.js';
 
   const app = create('#stage', { demo: 'neon', quality: 'high' });
   app.onFrame((dt) => {
@@ -23,7 +24,7 @@ npm install four.js
 
 ```html
 <!-- Classic script, no build step -->
-<script src="https://cdn.jsdelivr.net/npm/four.js@1.0.0/dist/four.global.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/four.js@1.1.0/dist/four.global.js"></script>
 <script>
   const app = FOUR.create('#stage', { demo: 'arena' });
 </script>
@@ -39,7 +40,7 @@ npm install four.js
 
 | | Four.js | Three.js r187 |
 |---|---|---|
-| Minified engine | **110 kB** | 643 kB |
+| Minified engine | **132 kB** (co-op + input included) | 643 kB |
 | Built-in GI / LOD / SSR / SSAO / bloom / ACES | **Yes** | Add-ons and custom shaders |
 | Auto GPU instancing | **Yes** | Manual `InstancedMesh` |
 | Dynamic resolution + GPU tier detection | **Yes** | Manual |
@@ -95,6 +96,49 @@ Standing on the shoulders of giants is the only way we know how to build.
    bloom, never before.
 5. **Layered post-processing** — SSR, SSAO, volumetric fog, HDR bloom, FXAA, vignette and grain,
    each toggleable and resolution-scaled.
+
+---
+
+## Co-op multiplayer with zero servers
+
+v1.1.0 adds a complete multiplayer layer in the same zero-dependency file. Host-authoritative
+netcode, four swappable transports, deterministic fixed-step simulation — and it works across
+two browser tabs with **no server at all**:
+
+```js
+import { create, InputManager, NetSession, BroadcastChannelTransport, CoOpGame } from 'four.js';
+
+const app = create('#stage', { fixedStep: 60 });          // fixed 60 Hz sim = deterministic netcode
+const net = new NetSession({ transport: new BroadcastChannelTransport('my-game') });
+const game = new CoOpGame(app, { net, crystals: 9, bots: 1 });
+const me = game.addLocalPlayer({ name: 'You', input: new InputManager().enable() });
+net.start();
+// open a second tab of the same page: the two tabs connect and share a world instantly
+```
+
+- **Transports** — `BroadcastChannelTransport` (two tabs, zero server), `LoopbackTransport`
+  (in-memory, deterministic — powers the test suite), `WebSocketTransport` (any relay),
+  `ManualTransport` (bring your own: WebRTC data channels, postMessage). Switching transports
+  changes one line; the game code never knows.
+- **Host-authoritative** — clients send ~30 Hz quantized input snapshots (7-bit axes + button
+  bitmask, ~20 bytes); the host simulates at a fixed timestep and broadcasts 15 Hz interpolated
+  snapshots. Position quantized to 1 cm, yaw wrapped to 16 bits.
+- **Reliable channel** — chats and roster events ride an ack/resend layer that survives 35% packet
+  loss in the test suite, deduplicates, and gives up cleanly after 10 tries.
+- **Host migration** — the earliest joiner hosts; if the host tab closes, the room re-elects and
+  keeps playing. Pinned hosts (`{ host: true }`) never yield.
+- **Bot teammates** — empty slots fill with deterministic seek-and-collect bots, so a solo visitor
+  sees a full game immediately. Bots hand over to humans as tabs join.
+- **Shared camera** — frames every player automatically, pulling back as the squad spreads.
+- **Input** — keyboard, gamepads (deadzone, rumble via `vibrationActuator`) and a touch joystick,
+  unified into one analog axis + button state that snapshots straight into the netcode.
+
+Live demo: [Crystal Rush Co-Op](examples/game-coop.html) — open it twice and play against
+yourself.
+
+## Everyday API
+
+Ten lines from empty page to a physical, lit scene:
 
 ```js
 import { create } from 'four.js';
@@ -159,6 +203,7 @@ crash. The converter is an optional external tool; the engine itself has no Blen
 | [Asteroid Belt](examples/asteroids.html) | 70 instanced asteroids, ringed planet |
 | [Neon Drift — Four.js](examples/game-four.html) | Complete endless runner, 180 lines |
 | [Neon Drift — Three.js](examples/game-three.html) | Same game, 232 lines |
+| [Crystal Rush Co-Op](examples/game-coop.html) | Two-tab multiplayer, bots, chat — new in v1.1.0 |
 | [Benchmark](examples/benchmark.html) | Measured comparison table |
 
 Run them locally:
@@ -183,22 +228,26 @@ src/            engine source (ES modules)
   physics.js    rigid bodies, impulses, triggers, raycasts
   particles.js  pooled GPU-instanced particles
   audio.js      procedural WebAudio SFX and music
-  engine.js     loop, camera, presets, dynamic resolution
+  input.js      keyboard + gamepad + touch, netcode-ready snapshots
+  net.js        transports + host-authoritative NetSession
+  coop.js       CoOpGame: rigs, bots, shared camera, combo scoring
+  engine.js     loop, camera, presets, dynamic resolution, fixed timestep
   demos.js      the four showcase scenes
   converter/    Blender .blend → .glb pipeline
 dist/           four.js, four.min.js, four.global.js, four.d.ts
-examples/       live showcases, twin game, benchmark
-tests/          unit + 10-stage torture gauntlet
+examples/       live showcases, twin game, co-op game, benchmark
+tests/          unit + net + co-op + two-tab browser + 10-stage torture gauntlet
 mcp/            fourjs-mcp stdio server
-scripts/        build, screenshots, benchmark
+scripts/        build, screenshots, benchmark, video
 docs/           benchmark results
 ```
 
 ## Testing
 
 ```bash
-npm run test        # 10-stage torture gauntlet, fails on any console error
-npm run test:unit   # headless math/scene/physics checks
+npm test            # 10-stage torture gauntlet, fails on any console error
+npm run test:node   # unit + netcode + co-op suites (headless, 96 checks)
+node tests/coop-browser.mjs  # two-tab multiplayer integration test (Playwright)
 npm run bench       # regenerate docs/benchmark.json
 npm run shots       # regenerate example screenshots
 ```
@@ -233,4 +282,5 @@ are available at https://www.blender.org/about/license/.
 
 ## Status
 
-v1.0.0 — GitHub and npm ready. 10/10 torture tests passing, zero console errors.
+v1.1.0 — co-op multiplayer, gamepad/touch input, fixed-timestep determinism. 96 headless checks,
+12 two-tab browser checks and the 10/10 torture gauntlet all green, zero console errors.

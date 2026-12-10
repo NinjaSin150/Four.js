@@ -1,5 +1,6 @@
 // Four.js — engine runtime. Owns the loop, camera, quality presets, GPU sniffing,
 // dynamic resolution, tab sleep, physics sync, particles, HUD and disposal.
+// v1.1.0: fixed-timestep simulation (opts.fixedStep) for deterministic netcode.
 
 import { Renderer } from './renderer.js';
 import { Scene } from './scene.js';
@@ -97,6 +98,8 @@ export class Engine {
     this._raf = 0;
     this._last = 0;
     this._time = 0;
+    this.fixedHz = opts.fixedStep > 0 ? Math.min(240, opts.fixedStep | 0) : 0;
+    this._acc = 0;
     this._hooks = [];
     this._scriptErrT = 0;
     this._stats = { fps: 60, tris: 0, drawCalls: 0, instances: 0, particles: 0, lods: 0 };
@@ -283,7 +286,6 @@ export class Engine {
       this._last = t;
       if (!Number.isFinite(dt) || dt <= 0) dt = 1 / 60;
       dt = Math.min(dt, 0.05);
-      this._time += dt;
       try { this._tick(dt); }
       catch (err) {
         if (performance.now() - this._scriptErrT > 1000) {
@@ -305,7 +307,11 @@ export class Engine {
 
   onFrame(fn) { if (typeof fn === 'function') this._hooks.push(fn); return () => { this._hooks = this._hooks.filter((h) => h !== fn); }; }
 
-  _tick(dt) {
+  get time() { return this._time; }
+
+  /** Fixed-timestep simulation (deterministic — used by netcode & replays). */
+  _simulate(dt) {
+    this._time += dt;
     for (const fn of this._hooks) {
       try { fn(dt, this._time, this); }
       catch (err) {
@@ -325,6 +331,19 @@ export class Engine {
       }
     }
     this.particles.update(dt);
+  }
+
+  _tick(dt) {
+    if (this.fixedHz > 0) {
+      const step = 1 / this.fixedHz;
+      this._acc += dt;
+      if (this._acc > 0.25) this._acc = 0.25; // death-spiral guard
+      let n = 0;
+      while (this._acc >= step && n < 5) { this._simulate(step); this._acc -= step; n++; }
+      if (n === 5) this._acc = 0;
+    } else {
+      this._simulate(dt);
+    }
     this.updateCamera();
     const state = this._renderState(dt);
     this.renderer.render(this.scene, this.camera, state);

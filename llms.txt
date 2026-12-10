@@ -1,8 +1,8 @@
-# Four.js v1.0.0 — AI cheat sheet
+# Four.js v1.1.0 — AI cheat sheet
 
-Four.js is a zero-dependency WebGL2 game engine (MIT). One ES module, ~110 kB minified.
-Import: `import { create } from 'four.js'` or `import * as FOUR from 'four.js'`.
-CDN: `https://unpkg.com/four.js@1.0.0/dist/four.js` (ESM) or `dist/four.global.js` (window.FOUR).
+Four.js is a zero-dependency WebGL2 game engine (MIT). One ES module, ~132 kB minified, with
+built-in co-op multiplayer. Import: `import { create } from 'four.js'` or `import * as FOUR from 'four.js'`.
+CDN: `https://unpkg.com/four.js@1.1.0/dist/four.js` (ESM) or `dist/four.global.js` (window.FOUR).
 Global compatibility alias: `window.VoltForge` points to the same namespace.
 
 ## Boot
@@ -14,11 +14,15 @@ const app = create('#canvas', {
   hud: true,           // DOM stats overlay
   adaptive: true,      // dynamic resolution
   controls: true,      // orbit / wheel zoom
+  fixedStep: 60,       // fixed-timestep sim (deterministic — required for netcode determinism)
   autoStart: true,
 });
 app.onFrame((dt, time, engine) => { /* game loop */ });
 ```
 `create()` returns an Engine. `createScene()` returns a headless Scene with no canvas.
+With `fixedStep`, hooks + physics + particles run at exact 1/60 slices per rAF frame
+(up to 5 slices, accumulator clamped at 250 ms); rendering stays per-rAF.
+`engine.time` is the accumulated simulation time.
 
 ## Engine API
 - `engine.scene` Scene; `engine.camera` Camera; `engine.renderer` Renderer
@@ -82,6 +86,20 @@ Audio starts after the first user gesture.
 Quality presets set these automatically; dynamic resolution lowers `engine._resScale` when FPS < 45.
 `engine.renderer.shaderFailures` lists any shader that fell back.
 
+## Input (v1.1.0)
+```js
+import { InputManager } from 'four.js';
+const input = new InputManager().enable();       // keyboard + gamepad + touch joystick
+input.pollPads();                                // call once per frame before reading
+const [x, y] = input.axis();                     // unified analog axis (y screen-down)
+input.down('up'); input.pressed('action');       // digital read + per-frame edge
+input.endFrame();                                // call at END of frame to clear edges
+input.snapshot(seq)  -> { s, x, y, b }           // quantized netcode state (axes*127, BTN bitmask)
+InputManager.decode(snap) -> { axis, down(name), seq }
+```
+Actions: up/down/left/right/action/boost/extra (WASD+arrows, Space, Shift, E/Q; pad dpad/A/B).
+`BTN` bitmask constants exported. Gamepad rumble: `navigator.getGamepads()[i].vibrationActuator`.
+
 ## Guardrails / auto-fixers
 - `FOUR.MeshStandardMaterial`, `FOUR.BoxGeometry`, `FOUR.PointLight`, `FOUR.Vector3`, `FOUR.Color`, `FOUR.Fog` are real aliases.
 - Unknown exports and typos return the closest match with a console tip (Levenshtein <= 3).
@@ -96,6 +114,41 @@ Quality presets set these automatically; dynamic resolution lowers `engine._resS
 `create('#c', { demo: 'asteroids' })` — Asteroid Belt
 `buildDemo(engine, name)` rebuilds a showcase on an existing engine.
 
+## Co-op multiplayer (v1.1.0, zero servers)
+```js
+import { NetSession, BroadcastChannelTransport, CoOpGame, InputManager } from 'four.js';
+const net = new NetSession({ transport: new BroadcastChannelTransport('room'), name: 'You' });
+const game = new CoOpGame(engine, { net, crystals: 9, bots: 1 });
+const me  = game.addLocalPlayer({ name: 'You', input: new InputManager().enable(), id: net.selfId });
+net.start();                                     // two tabs of the same page connect instantly
+```
+Model: host-authoritative. Clients `sendInput()` at ~30 Hz; host simulates at fixed timestep and
+`broadcastSnapshot()` at ~15 Hz; clients render `net.interpolated()` (110 ms buffer).
+Transports (swap one line, game code unchanged):
+- `BroadcastChannelTransport(room)` — same-browser tabs, zero server
+- `LoopbackTransport.pair({ latency, loss, seed })` — in-memory, synchronous, deterministic (tests)
+- `WebSocketTransport(url)` — any relay/room server
+- `ManualTransport` — `onSend(fn)` out, `.receive(msg)` in (WebRTC, postMessage)
+NetSession API: `isHost`, `players` Map, `hostId`, `rtt`, `stats`,
+`sendInput(snap)`, `clientInput(peerId)`, `broadcastSnapshot(tick, data)`, `broadcastRoster()`,
+`chat(text)` (reliable), `interpolated(delayMs)`, `tick(dt)` (call per frame), `leave()`, `close()`.
+Callbacks: `onJoin/onLeave/onChat/onSnapshot/onRoster/onHost/onStatus/onInput`.
+Host migration: earliest joiner wins; pinned `host: true` never yields. Stale peers timeout at 9 s.
+Snapshot payload: `{ p: [[id, qx, qy, qz, yaw, flags], ...], s: score }` — positions in cm.
+Helpers: `encodePlayerState`, `decodePlayerState`, `interpolateSnapshots`, `PLAYER_COLORS`.
+
+## CoOpGame (drop-in co-op ruleset)
+`new CoOpGame(engineLike, { players, bots, crystals, net })` — works with the real Engine or a
+headless facade (`spawn/remove/scene/burst/audio/setCamera`).
+API: `addLocalPlayer({ name, input, id })` (pass `id: net.selfId` when netted), `addBot()`, `addRemotePlayer(id, name)`, `removePlayer(id)`,
+`chat(text)`, `update(dt)` (fixed dt!), `worldHash()` (FNV-1a state hash for determinism tests).
+Events: `onPickup({ rig, gain, combo, score })`, `onScore(score, combo)`, `onPlayerJoin/Leave`, `onChat`.
+Rules: shared team score, combo ×N when pickups chain within 2 s, crystals respawn at
+deterministic golden-angle spots, arena radius 20, respawn after leaving it, camera frames all
+players (centroid + spread → dist 13..30). Bots seek the nearest crystal deterministically.
+Netted rigs use net ids (pass `id: net.selfId` to addLocalPlayer); the host's bots broadcast as
+`<hostId>-bot-N` and clients adopt them from snapshots automatically.
+
 ## MCP server
 `node mcp/server.js` (stdio, JSON-RPC 2.0). Tools:
 `get_fourjs_docs({ query })`, `list_blender_presets({})`, `capture_screenshot({ url, output })`,
@@ -104,6 +157,8 @@ Quality presets set these automatically; dynamic resolution lowers `engine._resS
 ## Repository
 `npm run build` -> dist/four.js, four.min.js, four.global.js, four.global.min.js
 `npm test` -> 10-stage torture gauntlet (fails on any console error)
+`npm run test:node` -> unit + netcode + co-op headless suites (96 checks)
+`node tests/coop-browser.mjs` -> two-tab multiplayer integration test (12 checks)
 `npm run bench` -> docs/benchmark.json
 `npm run shots` -> examples/screenshots/*.png
 

@@ -137,7 +137,7 @@ function makeGame(opts = {}) {
   const clientGame = new CoOpGame(stubEngine(), { bots: 0, crystals: 5, net: clientSession });
   hostSession.start(); clientSession.start();
   const input = new InputManager();
-  const rig = clientGame.addLocalPlayer({ name: 'RemoteGuy', input });
+  const rig = clientGame.addLocalPlayer({ name: 'RemoteGuy', input, id: clientSession.selfId });
   input.press('KeyD');
   for (let i = 0; i < 60; i++) {
     hostGame.update(1 / 60); hostSession.tick(1 / 60);
@@ -149,6 +149,7 @@ function makeGame(opts = {}) {
   check('client input moved host-side rig', remote && remote.pos[0] > 0.5, remote ? `x=${remote.pos[0].toFixed(2)}` : '');
   check('client received host snapshots', clientSession.stats.snapIn > 0);
   check('client session sees 2 players', hostSession.players.size === 2 && clientSession.players.size === 2);
+  check('client sees its own rig under its net id', clientGame.players.some((p) => p.id === clientSession.selfId));
 }
 
 // ---- 8. chat over the co-op session ----

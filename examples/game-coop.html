@@ -48,7 +48,10 @@
 <script type="module">
   import { create, InputManager, NetSession, BroadcastChannelTransport, CoOpGame } from '../dist/four.js';
 
-  const engine = create('#c', { quality: 'medium', hud: false, demo: 'none', fixedStep: 60, title: 'crystal-rush-coop' });
+  // ?quality=low|medium|high|ultra URL override (low = fast on software GPUs / CI)
+  const quality = ['low', 'medium', 'high', 'ultra'].includes(new URLSearchParams(location.search).get('quality'))
+    ? new URLSearchParams(location.search).get('quality') : 'medium';
+  const engine = create('#c', { quality, hud: false, demo: 'none', fixedStep: 60, title: 'crystal-rush-coop' });
   const s = engine.scene;
   s.sky = { top: [0.0008, 0.001, 0.004], bottom: [0.006, 0.002, 0.014], sun: [0.4, 0.75, 1], sunIntensity: 0.5, stars: 0.12 };
   s.fog = { density: 0.008, color: [0.012, 0.005, 0.03] };
@@ -79,7 +82,7 @@
     net = new NetSession({ transport: new BroadcastChannelTransport('fourjs-crystal-rush'), name: 'Tab ' + (1 + Math.floor(Math.random() * 90)) });
   } catch { net = null; }
   const game = new CoOpGame(engine, { crystals: 9, bots: 1, net });
-  const me = game.addLocalPlayer({ name: net ? net.name : 'You', input });
+  const me = game.addLocalPlayer({ name: net ? net.name : 'You', input, id: net?.selfId });
   if (net) net.start();
 
   const pill = document.getElementById('pill');

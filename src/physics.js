@@ -28,6 +28,11 @@ export class Body {
     this.linearDamping = clamp(finite(opts.linearDamping, 0.02), 0, 1);
     this.angularDamping = clamp(finite(opts.angularDamping, 0.12), 0, 1);
     this.isTrigger = !!opts.isTrigger;
+    // Mortar/frozen mode: body starts locked in place (treated as static) and
+    // unfreezes when a contact impulse exceeds its mortar strength. Perfect for
+    // stacked demolition scenes — stable until genuinely struck.
+    this.frozen = !!opts.frozen;
+    this.mortar = Math.max(0, finite(opts.mortar, 9));
     this.entity = opts.entity ?? null;
     this.onCollide = opts.onCollide || null;
     this.onTriggerEnter = opts.onTriggerEnter || null;
@@ -44,7 +49,7 @@ export class Body {
     ];
   }
   applyImpulse(imp) {
-    if (!this.dynamic || !imp) return;
+    if (!this.dynamic || this.frozen || !imp) return;
     this.vel[0] += finite(imp[0], 0) * this.invMass;
     this.vel[1] += finite(imp[1], 0) * this.invMass;
     this.vel[2] += finite(imp[2], 0) * this.invMass;
@@ -86,7 +91,7 @@ export class PhysicsWorld {
     dt = clamp(finite(dt, 1 / 60), 0.0001, 1 / 20);
     const g = this.gravity;
     for (const b of this.bodies) {
-      if (!b.dynamic || b.sleeping) continue;
+      if (!b.dynamic || b.frozen || b.sleeping) continue;
       b.vel[0] += g[0] * dt; b.vel[1] += g[1] * dt; b.vel[2] += g[2] * dt;
       const ld = Math.exp(-b.linearDamping * dt * 60);
       b.vel[0] *= ld; b.vel[1] *= ld; b.vel[2] *= ld;
@@ -105,15 +110,24 @@ export class PhysicsWorld {
       q[0] /= l; q[1] /= l; q[2] /= l; q[3] /= l;
     }
     this._broadphase();
+    if (!this._byId) this._byId = new Map();
+    this._byId.clear();
+    for (const b of this.bodies) this._byId.set(b.id, b);
     for (let it = 0; it < this.iterations; it++) {
-      for (const pair of this._pairs) {
-        const [a, b] = pair;
-        if (!a.dynamic && !b.dynamic) continue;
+      for (const key of this._pairs) {
+        const sep = key.indexOf('|');
+        const a = this._byId.get(+key.slice(0, sep));
+        const b = this._byId.get(+key.slice(sep + 1));
+        if (!a || !b) continue;
+        // resolve only when at least one body can actually respond
+        const aLive = a.dynamic && !a.frozen;
+        const bLive = b.dynamic && !b.frozen;
+        if (!aLive && !bLive) continue;
         this._narrow(a, b);
       }
     }
     for (const b of this.bodies) {
-      if (!b.dynamic) continue;
+      if (!b.dynamic || b.frozen) continue;
       const v2 = b.vel[0] ** 2 + b.vel[1] ** 2 + b.vel[2] ** 2;
       if (v2 < 0.0009 && this.allowSleep) {
         b.sleepTimer += dt;
@@ -137,7 +151,10 @@ export class PhysicsWorld {
         for (const other of cell) {
           if (other === b) continue;
           if (!other.dynamic && !b.dynamic) continue;
-          this._pairs.add(other.id < b.id ? [other, b] : [b, other]);
+          // key by body ids so a pair spanning several cells resolves ONCE
+          const lo2 = other.id < b.id ? other.id : b.id;
+          const hi2 = other.id < b.id ? b.id : other.id;
+          this._pairs.add(`${lo2}|${hi2}`);
         }
         cell.push(b);
       }
@@ -198,14 +215,17 @@ export class PhysicsWorld {
       this.events.push({ type: 'trigger', trigger: trig, other });
       return;
     }
+    // Frozen bodies act as static until struck harder than their mortar strength.
+    const ia = a.frozen ? 0 : a.invMass;
+    const ib = b.frozen ? 0 : b.invMass;
     const wasTouching = a._touching.has(b.id);
     a._touching.add(b.id);
     b._touching.add(a.id);
-    const invSum = a.invMass + b.invMass;
+    const invSum = ia + ib;
     if (invSum <= 0) return;
     const corr = Math.max(pen - 0.0005, 0) * 0.85 / invSum;
-    if (a.dynamic) { a.pos[0] -= n[0] * corr * a.invMass; a.pos[1] -= n[1] * corr * a.invMass; a.pos[2] -= n[2] * corr * a.invMass; }
-    if (b.dynamic) { b.pos[0] += n[0] * corr * b.invMass; b.pos[1] += n[1] * corr * b.invMass; b.pos[2] += n[2] * corr * b.invMass; }
+    if (a.dynamic && !a.frozen) { a.pos[0] -= n[0] * corr * ia; a.pos[1] -= n[1] * corr * ia; a.pos[2] -= n[2] * corr * ia; }
+    if (b.dynamic && !b.frozen) { b.pos[0] += n[0] * corr * ib; b.pos[1] += n[1] * corr * ib; b.pos[2] += n[2] * corr * ib; }
     const rv = [b.vel[0] - a.vel[0], b.vel[1] - a.vel[1], b.vel[2] - a.vel[2]];
     const vn = rv[0] * n[0] + rv[1] * n[1] + rv[2] * n[2];
     if (vn >= 0) {
@@ -216,8 +236,10 @@ export class PhysicsWorld {
       }
       return;
     }
-    const e = Math.min(a.restitution, b.restitution);
+    const e = Math.min(a.frozen ? 0.3 : a.restitution, b.frozen ? 0.3 : b.restitution);
     const j = -(1 + e) * vn / invSum;
+    this._unlock(a, j);
+    this._unlock(b, j);
     const imp = [n[0] * j, n[1] * j, n[2] * j];
     a.applyImpulse([-imp[0], -imp[1], -imp[2]]);
     b.applyImpulse(imp);
@@ -234,6 +256,13 @@ export class PhysicsWorld {
     this.events.push({ type: 'collide', a, b, impulse: j });
     if (a.onCollide) a.onCollide(b, j);
     if (b.onCollide) b.onCollide(a, j);
+  }
+  _unlock(body, impulse) {
+    if (body.frozen && body.dynamic && impulse >= body.mortar) {
+      body.frozen = false;
+      body.sleeping = false;
+      this.events.push({ type: 'break', body, impulse });
+    }
   }
   _endTouch(a, b) {
     if (a._touching.delete(b.id) && a.isTrigger && a.onTriggerExit) a.onTriggerExit(b, a);

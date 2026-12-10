@@ -3,8 +3,7 @@
 //   import { create } from 'four.js'
 //   <script src="https://unpkg.com/four.js/dist/four.global.js"></script>  -> window.FOUR
 // One import, zero dependencies: PBR + Lumen-style GI + Nanite-style LOD +
-// ACES + SSR/SSAO/bloom/volumetric fog + physics + particles + audio + HUD +
-// input + co-op multiplayer.
+// ACES + SSR/SSAO/bloom/volumetric fog + physics + particles + audio + HUD.
 
 import { Engine, PRESETS, detectGPU } from './engine.js';
 import { Renderer } from './renderer.js';
@@ -21,10 +20,12 @@ import * as geo from './geometry.js';
 import { buildDemo, DEMOS } from './demos.js';
 import { GENERATORS } from './geometry.js';
 import { InputManager, BTN } from './input.js';
+import { Signal, Node, Component, updateTree, createRoot } from './graph.js';
+import { cinematicDefaults, CINEMATIC_LOOKS } from './cinematic.js';
 import { NetSession, LoopbackTransport, BroadcastChannelTransport, WebSocketTransport, ManualTransport, encodePlayerState, decodePlayerState, interpolateSnapshots, PLAYER_COLORS as NET_COLORS } from './net.js';
 import { CoOpGame, PlayerRig } from './coop.js';
 
-export const VERSION = '1.1.0';
+export const VERSION = '1.2.0';
 
 /** Boot a full engine on a canvas or selector. opts: quality, demo, hud, adaptive. */
 export function create(target, opts = {}) {
@@ -52,7 +53,7 @@ export class Vector3 {
   constructor(x = 0, y = 0, z = 0) { this.x = num(x); this.y = num(y); this.z = num(z); }
   set(x, y, z) { this.x = num(x); this.y = num(y); this.z = num(z); return this; }
   copy(v) { this.x = v.x; this.y = v.y; this.z = v.z; return this; }
-  clone() { return new Vector3(this.x, this.y, this.z); }
+  clone(v) { return new Vector3(this.x, this.y, this.z); }
   add(v) { this.x += v.x; this.y += v.y; this.z += v.z; return this; }
   sub(v) { this.x -= v.x; this.y -= v.y; this.z -= v.z; return this; }
   multiplyScalar(s) { this.x *= s; this.y *= s; this.z *= s; return this; }
@@ -145,6 +146,7 @@ export {
   NetSession, LoopbackTransport, BroadcastChannelTransport, WebSocketTransport, ManualTransport,
   encodePlayerState, decodePlayerState, interpolateSnapshots,
   CoOpGame, PlayerRig,
+  Signal, Node, Component, updateTree, createRoot, cinematicDefaults, CINEMATIC_LOOKS,
 };
 
 const BASE = {
@@ -158,6 +160,7 @@ const BASE = {
   WebSocketTransport, ManualTransport, encodePlayerState, decodePlayerState, interpolateSnapshots,
   CoOpGame, PlayerRig,
   PLAYER_COLORS: NET_COLORS,
+  Signal, Node, Component, updateTree, createRoot, cinematicDefaults, CINEMATIC_LOOKS,
   Mesh, Group, PointLight, SpotLight, AmbientLight, DirectionalLight, HemisphereLight,
   Fog, Clock, Animator,
   BoxGeometry, CubeGeometry, SphereGeometry, PlaneGeometry, CylinderGeometry,

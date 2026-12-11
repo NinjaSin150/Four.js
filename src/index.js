@@ -1,7 +1,7 @@
 // Four.js — public entry point.
-//   import * as FOUR from 'four.js'      (npm / CDN)
-//   import { create } from 'four.js'
-//   <script src="https://unpkg.com/four.js/dist/four.global.js"></script>  -> window.FOUR
+//   import * as FOUR from '@ninjasin150/four.js'      (npm / CDN)
+//   import { create } from '@ninjasin150/four.js'
+//   <script src="https://unpkg.com/@ninjasin150/four.js/dist/four.global.js"></script>  -> window.FOUR
 // One import, zero dependencies: PBR + Lumen-style GI + Nanite-style LOD +
 // ACES + SSR/SSAO/bloom/volumetric fog + physics + particles + audio + HUD.
 
@@ -24,8 +24,18 @@ import { Signal, Node, Component, updateTree, createRoot } from './graph.js';
 import { cinematicDefaults, CINEMATIC_LOOKS } from './cinematic.js';
 import { NetSession, LoopbackTransport, BroadcastChannelTransport, WebSocketTransport, ManualTransport, encodePlayerState, decodePlayerState, interpolateSnapshots, PLAYER_COLORS as NET_COLORS } from './net.js';
 import { CoOpGame, PlayerRig } from './coop.js';
+import { WasmCore, loadWasmCore, wasmStatus } from './wasm.js';
+import { setWasmPhysicsCore, getWasmPhysicsCore } from './physics.js';
+import { WebGPURenderer, resolveBackend } from './webgpu.js';
+import { importThreeScene, fromThree, syncThreeScene, convertThreeGeometry, convertThreeMaterial } from './three-import.js';
+import { createThreeShim } from './three-shim.js';
 
-export const VERSION = '1.2.0';
+export const VERSION = '1.3.0';
+
+// Fire-and-forget: bring the Wasm speed core online and route the physics
+// integration hot path through it (bit-identical to the JS path; silent no-op
+// if the binary is missing or fails its self-test).
+loadWasmCore({ silent: true }).then((core) => { if (core) setWasmPhysicsCore(core); }).catch(() => { });
 
 /** Boot a full engine on a canvas or selector. opts: quality, demo, hud, adaptive. */
 export function create(target, opts = {}) {
@@ -147,6 +157,11 @@ export {
   encodePlayerState, decodePlayerState, interpolateSnapshots,
   CoOpGame, PlayerRig,
   Signal, Node, Component, updateTree, createRoot, cinematicDefaults, CINEMATIC_LOOKS,
+  // v1.3.0 — Wasm speed core, WebGPU backend, Three.js migration
+  WasmCore, loadWasmCore, wasmStatus, setWasmPhysicsCore, getWasmPhysicsCore,
+  WebGPURenderer, resolveBackend,
+  importThreeScene, fromThree, syncThreeScene, convertThreeGeometry, convertThreeMaterial,
+  createThreeShim,
 };
 
 const BASE = {
@@ -161,6 +176,10 @@ const BASE = {
   CoOpGame, PlayerRig,
   PLAYER_COLORS: NET_COLORS,
   Signal, Node, Component, updateTree, createRoot, cinematicDefaults, CINEMATIC_LOOKS,
+  WasmCore, loadWasmCore, wasmStatus, setWasmPhysicsCore, getWasmPhysicsCore,
+  WebGPURenderer, resolveBackend,
+  importThreeScene, fromThree, syncThreeScene, convertThreeGeometry, convertThreeMaterial,
+  createThreeShim,
   Mesh, Group, PointLight, SpotLight, AmbientLight, DirectionalLight, HemisphereLight,
   Fog, Clock, Animator,
   BoxGeometry, CubeGeometry, SphereGeometry, PlaneGeometry, CylinderGeometry,

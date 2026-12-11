@@ -1,6 +1,6 @@
 // Four.js — Three.js drop-in compatibility shim bundle entry (v1.3.0).
-// Built as `dist/three-compat.js` (npm subpath `four.js/three-compat`):
-//   import { createThreeShim } from 'four.js/three-compat';
+// Built as `dist/three-compat.js` (npm subpath `@ninjasin150/four.js/three-compat`):
+//   import { createThreeShim } from '@ninjasin150/four.js/three-compat';
 //   const THREE = createThreeShim();
 // Re-exports a few four.js escape hatches alongside the shim namespace.
 

@@ -1,0 +1,19 @@
+[package]
+name = "four-wasm"
+version = "1.3.0"
+edition = "2021"
+description = "Four.js Wasm speed core — shared-memory mat4 / transform / physics-integration hot paths"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+# Release build: fat LTO, one codegen unit, size+speed optimized, symbols
+# stripped. Verified with `cargo build --release --target wasm32-unknown-unknown`.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

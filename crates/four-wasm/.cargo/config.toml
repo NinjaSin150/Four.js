@@ -1,0 +1,11 @@
+[target.wasm32-unknown-unknown]
+# Export linear memory (shared Float32Array/Float64Array views live in it) and
+# the heap-base symbol the JS wrapper uses to place its bump allocations.
+# --allow-undefined turns the js_exp / js_hypot externs into real wasm imports
+# from the "env" module (JS binds them to Math.exp / Math.hypot) instead of
+# letting the linker fail or resolve them against compiler-builtins.
+rustflags = [
+  "-C", "link-arg=--export-memory",
+  "-C", "link-arg=--export=__heap_base",
+  "-C", "link-arg=--allow-undefined",
+]

@@ -1,7 +1,7 @@
 {
-  "name": "four.js",
-  "version": "1.2.0",
-  "description": "Four.js — a Blender-DNA, Unreal-style 3D game engine for the web. PBR + Lumen-style GI + Nanite-style LOD + ACES + SSR/SSAO/bloom, physics, particles, audio, input and zero-server co-op multiplayer in one zero-dependency ES module.",
+  "name": "@ninjasin150/four.js",
+  "version": "1.3.0",
+  "description": "Four.js — a Blender-DNA, Unreal-style 3D game engine for the web. Rust/Wasm speed core, WebGPU->WebGL2 auto backend, drop-in Three.js migration shim, PBR + GI + ACES + post FX, deterministic physics, particles, audio, input and zero-server co-op multiplayer in zero-dependency ES modules.",
   "type": "module",
   "main": "./dist/four.js",
   "module": "./dist/four.js",
@@ -19,6 +19,10 @@
       "import": "./dist/four.js",
       "default": "./dist/four.js"
     },
+    "./three-compat": {
+      "import": "./dist/three-compat.js",
+      "default": "./dist/three-compat.js"
+    },
     "./package.json": "./package.json"
   },
   "files": [
@@ -29,27 +33,37 @@
   ],
   "scripts": {
     "build": "node scripts/build.mjs",
+    "build:wasm": "node scripts/build-wasm.mjs",
     "test": "node tests/torture-test.mjs",
     "test:unit": "node tests/unit.mjs",
     "test:graph": "node tests/graph-test.mjs",
     "test:net": "node tests/net-test.mjs",
     "test:coop": "node tests/coop-test.mjs",
-    "test:node": "node tests/unit.mjs && node tests/graph-test.mjs && node tests/net-test.mjs && node tests/coop-test.mjs",
+    "test:wasm": "node tests/wasm-test.mjs",
+    "test:webgpu": "node tests/webgpu-test.mjs",
+    "test:three": "node tests/three-compat-test.mjs",
+    "test:node": "node tests/unit.mjs && node tests/graph-test.mjs && node tests/net-test.mjs && node tests/coop-test.mjs && node tests/wasm-test.mjs && node tests/webgpu-test.mjs && node tests/three-compat-test.mjs",
     "shots": "node scripts/screenshots.mjs",
     "bench": "node scripts/benchmark.mjs",
+    "bench:wasm": "node scripts/wasm-parity.mjs",
+    "migrate": "node scripts/four-migrate.mjs",
     "mcp": "node mcp/server.js"
   },
   "keywords": [
     "threejs",
     "webgl",
     "webgpu",
+    "wasm",
+    "rust",
     "3d",
     "engine",
     "gamedev",
     "blender",
     "pbr",
+    "physics",
     "multiplayer",
     "co-op",
+    "migration",
     "gamepad"
   ],
   "license": "MIT",

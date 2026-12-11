@@ -53,6 +53,36 @@ const hit = world.raycast([0, 8, 0], [0, -1, 0], 20);
 check('physics raycast', !!hit && hit.body === ball, hit ? `dist=${hit.distance.toFixed(2)}` : 'no hit');
 check('physics no NaN', ball.pos.every(Number.isFinite) && ball.quat.every(Number.isFinite));
 
+// v1.3.0 — collision fixes: clean resting contact + CCD (no tunneling)
+{
+  const wRest = new PhysicsWorld({ gravity: [0, -9.81, 0] });
+  wRest.add({ shape: 'box', half: [10, 0.5, 10], pos: [0, -0.5, 0], dynamic: false });
+  const ballRest = wRest.add({ shape: 'sphere', radius: 0.5, pos: [0, 1, 0], dynamic: true, restitution: 0.2 });
+  for (let i = 0; i < 240; i++) wRest.step(1 / 60);
+  check('sphere rests ON the floor surface (was embedding 0.22 deep)', Math.abs(ballRest.pos[1] - 0.5) < 0.02, `y=${ballRest.pos[1].toFixed(4)}`);
+  check('resting sphere actually sleeps', ballRest.sleeping === true);
+
+  const wWall = new PhysicsWorld({ gravity: [0, 0, 0] });
+  wWall.add({ shape: 'box', half: [0.5, 3, 3], pos: [5, 0, 0], dynamic: false });
+  const slider = wWall.add({ shape: 'sphere', radius: 0.5, pos: [0, 0, 0], dynamic: true, vel: [8, 0, 0], restitution: 0, linearDamping: 0, angularDamping: 0 });
+  for (let i = 0; i < 120; i++) wWall.step(1 / 60);
+  check('sphere dead-stops at the wall face (was embedding 0.2 deep)', Math.abs(slider.pos[0] - 4.0) < 0.02, `x=${slider.pos[0].toFixed(4)}`);
+
+  const wCcd = new PhysicsWorld({ gravity: [0, 0, 0] });
+  wCcd.add({ shape: 'box', half: [0.15, 2, 2], pos: [0, 0, 0], dynamic: false });
+  const fast = wCcd.add({ shape: 'sphere', radius: 0.5, pos: [-8, 0, 0], dynamic: true, vel: [40, 0, 0], restitution: 0.5, linearDamping: 0, ccd: true });
+  let crossed = false;
+  for (let i = 0; i < 20; i++) { wCcd.step(1 / 60); if (fast.pos[0] > 0.35) { crossed = true; break; } }
+  check('CCD body never tunnels through a thin wall', !crossed, `x=${fast.pos[0].toFixed(3)} vx=${fast.vel[0].toFixed(2)}`);
+
+  const wNoCcd = new PhysicsWorld({ gravity: [0, 0, 0] });
+  wNoCcd.add({ shape: 'box', half: [0.15, 2, 2], pos: [0, 0, 0], dynamic: false });
+  const fast2 = wNoCcd.add({ shape: 'sphere', radius: 0.5, pos: [-8, 0, 0], dynamic: true, vel: [40, 0, 0], restitution: 0.5, linearDamping: 0 });
+  let tunneled = false;
+  for (let i = 0; i < 20; i++) { wNoCcd.step(1 / 60); if (fast2.pos[0] > 0.35) { tunneled = true; break; } }
+  check('non-CCD fast body still tunnels (CCD is opt-in and works)', tunneled === true);
+}
+
 // material guardrails
 const m = material({ color: '#ff0000', metalness: 0.5, emissiveI: 3, roughness: -2 });
 const mClamp = material({ metallic: 9 });
@@ -64,7 +94,7 @@ check('material parses css color', m.color[0] === 1 && m.color[1] === 0 && m.col
 
 // v1.1.0+ — input / net / co-op surface
 {
-  check('v1.2.0 version bump', VERSION === '1.2.0');
+  check('v1.3.0 version bump', VERSION === '1.3.0');
   const im = new InputManager();
   check('input manager headless-safe', im.enabled === false);
   im.press('KeyW');

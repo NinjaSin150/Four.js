@@ -1,8 +1,8 @@
 // Four.js — engine runtime. Owns the loop, camera, quality presets, GPU sniffing,
 // dynamic resolution, tab sleep, physics sync, particles, HUD and disposal.
-// v1.1.0: fixed-timestep simulation (opts.fixedStep) for deterministic netcode.
 
 import { Renderer } from './renderer.js';
+import { WebGPURenderer, resolveBackend } from './webgpu.js';
 import { Scene } from './scene.js';
 import { PhysicsWorld, Body } from './physics.js';
 import { ParticleSystem } from './particles.js';
@@ -63,12 +63,26 @@ export class Engine {
     this.scene = new Scene();
     this.world = new PhysicsWorld();
     this._bodies = new Map();
-    this.renderer = new Renderer(canvas, opts);
-    if (this.renderer.noGL) {
-      this._showFallback('Four.js needs WebGL2. Enable hardware acceleration or use a modern browser.');
-      this.gpu = { name: 'none', tier: 'low' };
+    // Backend selection (v1.3.0): 'auto' (default) tries WebGPU first when
+    // navigator.gpu exists, then falls back to WebGL2 — never throws. The
+    // WebGPU device is created asynchronously, so while it boots we render
+    // through a PendingRenderer placeholder that grabs NO canvas context
+    // (a canvas can only ever hold one context type). On failure the WebGL2
+    // Renderer takes over seamlessly. opts.backend = 'webgl2' skips WebGPU.
+    this.backend = 'webgl2';
+    const choice = resolveBackend(opts, typeof navigator !== 'undefined' ? navigator : null);
+    if (choice === 'webgpu') {
+      this.renderer = new PendingRenderer(canvas);
+      this.backend = 'pending';
+      this.gpu = { name: 'pending', tier: 'high', backend: 'pending' };
     } else {
-      this.gpu = detectGPU(this.renderer.gl || {});
+      this.renderer = new Renderer(canvas, opts);
+      if (this.renderer.noGL) {
+        this._showFallback('Four.js needs WebGL2. Enable hardware acceleration or use a modern browser.');
+        this.gpu = { name: 'none', tier: 'low' };
+      } else {
+        this.gpu = detectGPU(this.renderer.gl || {});
+      }
     }
     this.adaptive = opts.adaptive !== false;
     this.quality = opts.quality || this.gpu.tier;
@@ -140,6 +154,51 @@ export class Engine {
       this._last = performance.now();
     };
     if (opts.autoStart !== false) this.start();
+    if (this.backend === 'pending') this._bootBackend();
+  }
+
+  /**
+   * Async WebGPU boot with seamless WebGL2 fallback. Swaps this.renderer once
+   * the device is ready (or immediately falls back on any failure). Runs after
+   * autoStart, so frames already flow through the placeholder meanwhile.
+   */
+  async _bootBackend() {
+    try {
+      const gpu = await WebGPURenderer.create(this.canvas, this.opts);
+      const old = this.renderer;
+      this.renderer = gpu;
+      this.backend = 'webgpu';
+      this.gpu = {
+        ...(this.gpu || {}),
+        name: gpu.adapterName || this.gpu?.name || 'webgpu',
+        backend: 'webgpu',
+        tier: this.gpu?.tier || 'high',
+      };
+      gpu.onContextLost = () => this.log('WebGPU device lost — render loop paused safely.', 'warn');
+      gpu.onContextRestored = () => this.log('WebGPU device restored — resources rebuilt automatically.');
+      this.log(`Renderer backend: WebGPU (${gpu.adapterName})`);
+      old.dispose();
+    } catch (err) {
+      // Seamless fallback — WebGL2, same canvas, zero API impact.
+      this.renderer = new Renderer(this.canvas, this.opts);
+      this.backend = this.renderer.noGL ? 'none' : 'webgl2';
+      if (this.renderer.noGL) {
+        this._showFallback('Four.js needs WebGL2 or WebGPU. Enable hardware acceleration or use a modern browser.');
+        this.gpu = { name: 'none', tier: 'low', backend: 'none' };
+      } else {
+        this.gpu = { ...detectGPU(this.renderer.gl || {}), backend: 'webgl2' };
+        this.log(`WebGPU unavailable (${err?.message || err}) — using WebGL2.`, 'warn');
+      }
+    }
+    // Re-derive quality from the real GPU tier unless the user locked one.
+    if (!this._qualityLocked && this.gpu?.tier && PRESETS[this.gpu.tier] && this.gpu.tier !== this.quality) {
+      this.quality = this.gpu.tier;
+      this.preset = { ...PRESETS[this.quality] };
+      this._baseScale = this.preset.resolutionScale;
+      this._resScale = this._baseScale;
+      this.dprCap = this.preset.dprCap;
+    }
+    this.resize();
   }
 
   _showFallback(msg) {
@@ -475,7 +534,7 @@ export class Engine {
     try { return this.canvas.toDataURL(type); } catch { return null; }
   }
 
-  get stats() { return { ...this._stats, fps: this._fps, resolutionScale: this._resScale, quality: this.quality, gpu: this.gpu.name }; }
+  get stats() { return { ...this._stats, fps: this._fps, resolutionScale: this._resScale, quality: this.quality, gpu: this.gpu.name, backend: this.backend }; }
 
   dispose() {
     this.stop();
@@ -494,3 +553,21 @@ export class Engine {
 }
 
 export { Body };
+
+/** Placeholder renderer while the async WebGPU backend boots. Grabs no canvas
+ * context (a canvas can hold only one context type) and draws nothing. */
+class PendingRenderer {
+  constructor(canvas) {
+    this.canvas = canvas;
+    this.pending = true;
+    this.gl = null;
+    this.stats = { drawCalls: 0, tris: 0, instances: 0, particles: 0, lods: 0, culled: 0 };
+    this._invVP = null;
+    this.onContextLost = null;
+    this.onContextRestored = null;
+  }
+  get noGL() { return true; } // compat: v1.2.0-era harnesses check noGL synchronously; the real backend swaps in moments later (see _bootBackend)
+  render() { /* placeholder: no context grabbed, nothing drawn yet */ }
+  releaseGeo() { }
+  dispose() { }
+}

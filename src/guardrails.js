@@ -31,6 +31,14 @@ const ALIASES = {
   Fog: 'Fog',
   Clock: 'Clock',
   AnimationMixer: 'Animator',
+  // v1.3.0 migration aliases
+  importScene: 'importThreeScene',
+  loadThree: 'importThreeScene',
+  importGLTF: 'importThreeScene',
+  createShim: 'createThreeShim',
+  threeShim: 'createThreeShim',
+  useWebGPU: 'WebGPURenderer',
+  webgpu: 'WebGPURenderer',
 };
 
 const warned = new WeakSet();
@@ -80,7 +88,7 @@ export function guardNamespace(ns) {
         const mapped = near in ALIASES ? ALIASES[near] : near;
         return target[mapped];
       }
-      tip(`Unknown export \`${String(key)}\`. See https://github.com/NinjaSin150/Four.js for the API list.`);
+      tip(`Unknown export \`${String(key)}\`. See https://github.com/fourjs/four.js for the API list.`);
       return undefined;
     },
     has(target, key) { return key in target || key in ALIASES; },

@@ -23,6 +23,7 @@ const DOCS = resolve(ROOT, 'llms.txt');
 const TOOLS = [
   {
     name: 'get_fourjs_docs',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     description: 'Return the Four.js API cheat sheet, optionally filtered to lines matching a query. Use this before writing Four.js code.',
     inputSchema: {
       type: 'object',
@@ -34,11 +35,13 @@ const TOOLS = [
   },
   {
     name: 'list_blender_presets',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     description: 'List the optional external .blend -> .glb converter presets. Blender is GPL; the converter runs bpy in a separate Blender process, is GPL-2.0-or-later, and is not linked into the MIT engine (clean-room concepts only).',
     inputSchema: { type: 'object', properties: {} },
   },
   {
     name: 'capture_screenshot',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     description: 'Open a URL in headless Chromium (WebGL2 via SwiftShader) and save a PNG screenshot.',
     inputSchema: {
       type: 'object',
@@ -54,6 +57,7 @@ const TOOLS = [
   },
   {
     name: 'get_v2_api_docs',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     description: 'Return Four.js v2.0.0 API docs for one topic: rig, animator, physics, render-mode, glb, combat, editor, modifier, procedural, material, collection, quality, geometry, particles, audio, core or showdown. General creative engine docs (modifiers/scatter/materials/collections/quality) plus Rig/Animator/CombatSystem, Physics, SceneEditor, GLB and headed/headless/hybrid render modes.',
     inputSchema: {
       type: 'object',
@@ -64,6 +68,7 @@ const TOOLS = [
   },
   {
     name: 'fourjs_scene_codegen',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     description: 'Generate a general Four.js creative scene snippet: spawn geometry/generators, PBR materials, lights, particles, procedural audio and an onFrame loop. Use for building any scene, not just fights.',
     inputSchema: {
       type: 'object',
@@ -74,6 +79,7 @@ const TOOLS = [
   },
   {
     name: 'fourjs_look_codegen',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     description: 'Generate a Four.js look-dev snippet: tweak materials (metallic/roughness/emissive), lighting, sky/fog and post-processing (bloom, ssao, ssr, volumetric, exposure) for a chosen mood.',
     inputSchema: {
       type: 'object',
@@ -84,11 +90,13 @@ const TOOLS = [
   },
   {
     name: 'fourjs_export_codegen',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     description: 'Generate a Four.js export/capture snippet: exportGLB(scene) to binary glTF, engine.captureFrame()/capture() screenshots, and headless step/renderOnce for agents.',
     inputSchema: { type: 'object', properties: {} },
   },
   {
     name: 'fourjs_fight_codegen',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     description: 'Generate a copy-pasteable Four.js v2 skeletal fight-animation snippet (createFighter, createFightClips, Animator.play with fade/loop/layer/mask/rootMotion, rig.attachHitbox, attachFighterBoxes, CombatSystem, engine.hitStop/shake).',
     inputSchema: {
       type: 'object',
@@ -100,11 +108,13 @@ const TOOLS = [
   },
   {
     name: 'fourjs_physics_codegen',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     description: 'Generate a Four.js v2 physics snippet using Physics.World, Physics.Body/RigidBody and CharacterController.',
     inputSchema: { type: 'object', properties: {} },
   },
   {
     name: 'fourjs_render_mode_codegen',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     description: 'Generate a Four.js v2 render-mode snippet: headed (humans), headless (AI agents/tests: engine.step/renderOnce/captureFrame) or hybrid, plus engine.setRenderMode.',
     inputSchema: {
       type: 'object',
@@ -115,6 +125,7 @@ const TOOLS = [
   },
   {
     name: 'fourjs_modifier_codegen',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     description: 'Generate a Four.js v2.0.0 modifier-stack snippet (ModifierStack + modifiers.subdivision/mirror/array/solidify/bevel, non-destructive until stack.apply()). Blender-inspired concepts, clean-room Four.js API.',
     inputSchema: {
       type: 'object',
@@ -130,6 +141,7 @@ const TOOLS = [
   },
   {
     name: 'fourjs_procedural_codegen',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     description: 'Generate a Four.js v2.0.0 procedural scatter snippet: seededRandom(seed) for reproducibility, scatter({ count, seed, area, minDistance }) transforms, createInstances({ geoName, material, transforms }) merged into one entity.',
     inputSchema: {
       type: 'object',
@@ -142,6 +154,7 @@ const TOOLS = [
   },
   {
     name: 'fourjs_material_codegen',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     description: 'Generate a Four.js v2.0.0 principled-material snippet with procedural texture nodes: principledMaterial({ baseColor, metallic, roughness, clearcoat, ... }) driven by noiseTexture through a colorRamp (one procedural spec per material; voronoiTexture can drive the ramp instead).',
     inputSchema: {
       type: 'object',
@@ -153,6 +166,7 @@ const TOOLS = [
   },
   {
     name: 'fourjs_collection_constraint_codegen',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     description: 'Generate a Four.js v2.0.0 collections + constraints snippet: new Collection(name) grouping, constraints.copyLocation/copyRotation/limitLocation/limitRotation/lookAt via entity.addConstraint, entity.keyframe(path, value, time) and entity.addDriver(path, { target, path, expression }).',
     inputSchema: {
       type: 'object',
@@ -163,6 +177,7 @@ const TOOLS = [
   },
   {
     name: 'fourjs_geometry_codegen',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     description: 'Generate a Four.js geometry snippet: every geoName generator (Cube, RoundedBox, Sphere, Icosphere, Cylinder, Cone, Torus, TorusKnot, Capsule, Plane, Tube, Lathe) plus direct geo.* calls and GENERATORS lookup.',
     inputSchema: {
       type: 'object',
@@ -173,6 +188,7 @@ const TOOLS = [
   },
   {
     name: 'fourjs_fx_codegen',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     description: 'Generate a Four.js particles + procedural audio snippet: app.burst/app.trail, audio.sfx/music/stopMusic/setMuted (no audio assets; starts after a user gesture).',
     inputSchema: {
       type: 'object',
@@ -183,6 +199,7 @@ const TOOLS = [
   },
   {
     name: 'check_console_errors',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     description: 'Open a URL and report console errors, uncaught exceptions and failed requests.',
     inputSchema: {
       type: 'object',

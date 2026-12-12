@@ -1,13 +1,40 @@
-# Four.js v1.1.0 — AI cheat sheet
+# Four.js v1.3.0 — AI cheat sheet
 
-Four.js is a zero-dependency WebGL2 game engine (MIT). One ES module, ~132 kB minified, with
-built-in co-op multiplayer. Import: `import { create } from 'four.js'` or `import * as FOUR from 'four.js'`.
-CDN: `https://unpkg.com/four.js@1.1.0/dist/four.js` (ESM) or `dist/four.global.js` (window.FOUR).
+Four.js is a zero-dependency game engine (MIT) with a Rust/Wasm speed core, automatic
+WebGPU->WebGL2 backend fallback and drop-in Three.js migration. Install: `npm install @ninjasin150/four.js`.
+Import: `import { create } from '@ninjasin150/four.js'` or `import * as FOUR from '@ninjasin150/four.js'`.
+CDN: `https://unpkg.com/@ninjasin150/four.js@1.3.0/dist/four.js` (ESM) or `dist/four.global.js` (window.FOUR).
 Global compatibility alias: `window.VoltForge` points to the same namespace.
+Three.js migration: `import { createThreeShim } from '@ninjasin150/four.js/three-compat'`.
+
+## Wasm speed core (v1.3.0)
+Optional shared-memory kernels (2.9 kB binary, auto-loaded, silent JS fallback):
+- Physics integration runs in wasm when >= 8 bodies exist; bit-identical to JS in
+  default `exact` mode (replay-safe). `wasmStatus()` -> { enabled, abi, version, exact, memoryMB }.
+- `FOUR.setWasmPhysicsCore(core)` / `FOUR.getWasmPhysicsCore()` — manual control (null = pure JS).
+- `core.mat4Mul({off},{off},{off},count)` / `core.transformPoints(...)` — zero-copy batched math
+  on Float32Array views of wasm memory.
+
+## Renderer backends (v1.3.0)
+- `create('#canvas')` defaults to `backend: 'auto'`: WebGPU first (WGSL PBR + sky + MSAA),
+  silent WebGL2 fallback if WebGPU is missing or fails. `app.backend` -> 'webgpu' | 'webgl2' | 'none'.
+- Force: `create('#canvas', { backend: 'webgl2' })`. WebGPU v1 skips SSAO/SSR/GI post passes.
+
+## Three.js migration (v1.3.0)
+```js
+// 1) convert an existing three scene (duck-typed, no three dependency):
+const { scene, map, report } = FOUR.importThreeScene(threeScene);
+// 2) or drop-in the whole app:
+import { createThreeShim } from '@ninjasin150/four.js/three-compat';
+const THREE = createThreeShim(); // THREE.Scene, WebGLRenderer, PerspectiveCamera, OrbitControls...
+// 3) or migrate files: node scripts/four-migrate.mjs ./app.js -o migrated/
+```
+`report` lists converted meshes/lights/cameras/instances and anything skipped. `syncThreeScene()`
+keeps imports live (transforms, add/remove) — the shim renderer calls it every frame.
 
 ## Boot
 ```js
-import { create } from 'four.js';
+import { create } from '@ninjasin150/four.js';
 const app = create('#canvas', {
   quality: 'high',     // 'low' | 'medium' | 'high' | 'ultra' (auto-detected if omitted)
   demo: 'neon',        // 'island' | 'arena' | 'neon' | 'asteroids' | 'none'
@@ -35,7 +62,8 @@ With `fixedStep`, hooks + physics + particles run at exact 1/60 slices per rAF f
 - `engine.setQuality('low'|'medium'|'high'|'ultra')`, `engine.setAdaptive(bool)`
 - `engine.burst(pos, opts)`, `engine.trail(pos, opts)`
 - `engine.capture()` -> PNG data URL
-- `engine.stats` -> { fps, tris, drawCalls, instances, particles, lods, resolutionScale, quality, gpu }
+- `engine.stats` -> { fps, tris, drawCalls, instances, particles, lods, resolutionScale, quality, gpu, backend }
+- `engine.backend` -> 'webgpu' | 'webgl2' | 'none' | 'pending'
 
 ## Entity / scene
 ```js
@@ -67,7 +95,9 @@ Textures: `new Texture('url')` or pass a string / image / canvas. Broken URLs fa
 Up to 8 point/spot lights are active per frame (sorted by intensity × range); extras are culled.
 
 ## Physics
-`engine.attachBody(entity, { dynamic, shape: 'sphere'|'box', radius, half, mass, restitution, friction, vel, isTrigger, onCollide, onTriggerEnter, onTriggerExit })`
+`engine.attachBody(entity, { dynamic, shape: 'sphere'|'box', radius, half, mass, restitution, friction, vel, isTrigger, onCollide, onTriggerEnter, onTriggerExit, ccd })`
+Body `ccd: true` enables continuous collision detection (swept per tick — fast bodies
+cannot tunnel through thin geometry).
 World: `world.step(dt)`, `world.raycast(origin, dir, maxDist)`, `world.remove(body)`.
 Body: `applyImpulse(v)`, `pos`, `vel`, `quat`, `sleeping`, `isTrigger`.
 
@@ -88,7 +118,7 @@ Quality presets set these automatically; dynamic resolution lowers `engine._resS
 
 ## Input (v1.1.0)
 ```js
-import { InputManager } from 'four.js';
+import { InputManager } from '@ninjasin150/four.js';
 const input = new InputManager().enable();       // keyboard + gamepad + touch joystick
 input.pollPads();                                // call once per frame before reading
 const [x, y] = input.axis();                     // unified analog axis (y screen-down)
@@ -116,7 +146,7 @@ Actions: up/down/left/right/action/boost/extra (WASD+arrows, Space, Shift, E/Q; 
 
 ## Co-op multiplayer (v1.1.0, zero servers)
 ```js
-import { NetSession, BroadcastChannelTransport, CoOpGame, InputManager } from 'four.js';
+import { NetSession, BroadcastChannelTransport, CoOpGame, InputManager } from '@ninjasin150/four.js';
 const net = new NetSession({ transport: new BroadcastChannelTransport('room'), name: 'You' });
 const game = new CoOpGame(engine, { net, crystals: 9, bots: 1 });
 const me  = game.addLocalPlayer({ name: 'You', input: new InputManager().enable(), id: net.selfId });
@@ -155,11 +185,14 @@ Netted rigs use net ids (pass `id: net.selfId` to addLocalPlayer); the host's bo
 `check_console_errors({ url })`.
 
 ## Repository
-`npm run build` -> dist/four.js, four.min.js, four.global.js, four.global.min.js
+`npm run build` -> dist/four.js, four.min.js, four.global.js, four.global.min.js, three-compat.js
+`npm run build:wasm` -> dist/four_core.wasm (Rust, fat LTO, 2.9 kB)
+`npm run test:node` -> unit + graph + netcode + co-op + wasm + webgpu + three-migration headless suites
 `npm test` -> 10-stage torture gauntlet (fails on any console error)
-`npm run test:node` -> unit + netcode + co-op headless suites (96 checks)
 `node tests/coop-browser.mjs` -> two-tab multiplayer integration test (12 checks)
+`npm run bench:wasm` -> wasm bit-parity + speed benchmarks
 `npm run bench` -> docs/benchmark.json
 `npm run shots` -> examples/screenshots/*.png
+`npm run migrate` -> three.js project migrator CLI
 
 License: MIT. Optional Blender converter: GPL-2.0-or-later (Blender is GPL).

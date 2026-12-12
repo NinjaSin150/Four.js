@@ -1,7 +1,7 @@
 {
-  "name": "@ninjasin150/four.js",
-  "version": "1.3.0",
-  "description": "Four.js — a Blender-DNA, Unreal-style 3D game engine for the web. Rust/Wasm speed core, WebGPU->WebGL2 auto backend, drop-in Three.js migration shim, PBR + GI + ACES + post FX, deterministic physics, particles, audio, input and zero-server co-op multiplayer in zero-dependency ES modules.",
+  "name": "four.js",
+  "version": "2.0.0",
+  "description": "Four.js \u2014 a Blender-DNA, Unreal-style creative 3D game engine for the web. PBR + Lumen-style GI + Nanite-style LOD + ACES + SSR/SSAO/bloom, skeletal animation and rigging (fighting is one flagship showcase), GLB loading, physics, a scene editor, particles and audio in one zero-dependency ES module.",
   "type": "module",
   "main": "./dist/four.js",
   "module": "./dist/four.js",
@@ -15,75 +15,75 @@
       "default": "./dist/four.js"
     },
     "./core": {
+      "types": "./dist/four.core.d.ts",
+      "import": "./dist/four.core.js",
+      "default": "./dist/four.core.js"
+    },
+    "./package.json": "./package.json",
+    "./wasm": {
       "types": "./dist/four.d.ts",
       "import": "./dist/four.js",
       "default": "./dist/four.js"
-    },
-    "./three-compat": {
-      "import": "./dist/three-compat.js",
-      "default": "./dist/three-compat.js"
-    },
-    "./package.json": "./package.json"
+    }
   },
   "files": [
     "dist/",
+    "mcp/",
     "llms.txt",
     "README.md",
     "LICENSE"
   ],
   "scripts": {
     "build": "node scripts/build.mjs",
-    "build:wasm": "node scripts/build-wasm.mjs",
     "test": "node tests/torture-test.mjs",
     "test:unit": "node tests/unit.mjs",
-    "test:graph": "node tests/graph-test.mjs",
-    "test:net": "node tests/net-test.mjs",
-    "test:coop": "node tests/coop-test.mjs",
-    "test:wasm": "node tests/wasm-test.mjs",
-    "test:webgpu": "node tests/webgpu-test.mjs",
-    "test:three": "node tests/three-compat-test.mjs",
-    "test:node": "node tests/unit.mjs && node tests/graph-test.mjs && node tests/net-test.mjs && node tests/coop-test.mjs && node tests/wasm-test.mjs && node tests/webgpu-test.mjs && node tests/three-compat-test.mjs",
+    "test:all": "node tests/unit.mjs && node tests/torture-test.mjs",
     "shots": "node scripts/screenshots.mjs",
     "bench": "node scripts/benchmark.mjs",
-    "bench:wasm": "node scripts/wasm-parity.mjs",
-    "migrate": "node scripts/four-migrate.mjs",
-    "mcp": "node mcp/server.js"
+    "mcp": "node mcp/server.js",
+    "build:wasm": "node scripts/build-wasm.mjs",
+    "test:wasm": "node rust/test-wasm.mjs"
   },
   "keywords": [
     "threejs",
     "webgl",
-    "webgpu",
-    "wasm",
-    "rust",
     "3d",
     "engine",
     "gamedev",
     "blender",
     "pbr",
+    "skeletal-animation",
+    "rigging",
     "physics",
-    "multiplayer",
-    "co-op",
-    "migration",
-    "gamepad"
+    "editor"
   ],
-  "license": "MIT",
+  "license": "MIT AND GPL-2.0-or-later",
+  "author": "NinjaSin150",
   "engines": {
     "node": ">=18"
   },
   "devDependencies": {
     "esbuild": "^0.28.2",
-    "playwright": "^1.65.2",
-    "three": "^0.187.0"
+    "playwright": "1.57.0"
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/NinjaSin150/four.js.git"
+    "url": "git+https://github.com/NinjaSin150/Four.js.git"
   },
-  "homepage": "https://github.com/NinjaSin150/four.js#readme",
+  "homepage": "https://ninjasin150.github.io/Four.js/examples/",
   "bugs": {
-    "url": "https://github.com/NinjaSin150/four.js/issues"
+    "url": "https://github.com/NinjaSin150/Four.js/issues"
   },
   "publishConfig": {
     "access": "public"
+  },
+  "sideEffects": [
+    "./dist/four.js",
+    "./dist/four.min.js",
+    "./dist/four.global.js",
+    "./dist/four.global.min.js"
+  ],
+  "bin": {
+    "fourjs-mcp": "mcp/server.js"
   }
 }

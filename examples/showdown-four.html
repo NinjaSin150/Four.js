@@ -1,0 +1,757 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>NEON DRIFT: Crystal Rush — Four.js</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin:0; height:100%; overflow:hidden; background:#03020a; font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; color:#eaf6ff; }
+  #c { position:fixed; inset:0; width:100%; height:100%; display:block; }
+  .hud { position:fixed; z-index:5; pointer-events:none; text-shadow:0 2px 14px rgba(0,0,0,.9); }
+  .panel { background:linear-gradient(160deg,rgba(8,10,34,.72),rgba(4,2,18,.55)); border:1px solid rgba(56,224,255,.35);
+           border-radius:12px; padding:10px 14px; backdrop-filter:blur(8px); box-shadow:0 0 24px rgba(56,224,255,.12), inset 0 0 18px rgba(80,40,255,.08); }
+  #hudTL { top:18px; left:18px; min-width:190px; }
+  #hudTL .label, #hudTR .label { font-size:10px; letter-spacing:.28em; color:rgba(180,230,255,.65); }
+  #score { font-size:34px; font-weight:800; line-height:1.05; color:#fff; letter-spacing:.02em; }
+  #score b { color:#38e0ff; }
+  #crystals { font-size:15px; font-weight:700; color:#ffd166; letter-spacing:.12em; margin-top:2px; }
+  #hudTC { top:18px; left:50%; transform:translateX(-50%); text-align:center; min-width:170px; }
+  #timer { font-size:32px; font-weight:800; line-height:1; }
+  #timer.low { color:#ff3e6c; animation:pulse .5s infinite alternate; }
+  #wave { font-size:11px; letter-spacing:.34em; color:#ff3ea5; margin-top:4px; font-weight:700; }
+  @keyframes pulse { from{opacity:.55} to{opacity:1} }
+  #hudTR { top:18px; right:18px; text-align:right; min-width:150px; }
+  #speed { font-size:30px; white-space:nowrap; font-weight:800; line-height:1.05; color:#ff3ea5; }
+  #speed small { font-size:11px; color:rgba(234,246,255,.6); letter-spacing:.2em; }
+  #hudBL { left:18px; bottom:18px; width:250px; }
+  #hudBR { right:18px; bottom:18px; width:250px; text-align:right; }
+  .barLabel { display:flex; justify-content:space-between; font-size:10px; letter-spacing:.28em; color:rgba(180,230,255,.7); margin-bottom:6px; }
+  #hudBR .barLabel { flex-direction:row-reverse; }
+  .bar { height:12px; border-radius:7px; background:rgba(255,255,255,.08); border:1px solid rgba(255,255,255,.18); overflow:hidden; }
+  .fill { height:100%; width:100%; transform-origin:left center; border-radius:7px; transition:transform .12s linear; }
+  #hullFill { background:linear-gradient(90deg,#ff3e6c,#ffd166 45%,#2dffb3); box-shadow:0 0 14px rgba(45,255,179,.55); }
+  #boostFill { background:linear-gradient(90deg,#7b2fff,#38e0ff,#bffcff); box-shadow:0 0 14px rgba(56,224,255,.7); transform-origin:right center; }
+  #radarWrap { left:50%; bottom:16px; transform:translateX(-50%); padding:8px; border-radius:50%; }
+  #radar { display:block; width:118px; height:118px; }
+  #banner { top:26%; left:50%; transform:translate(-50%,-50%) scale(.92); font-size:56px; font-weight:900; letter-spacing:.18em;
+            color:#fff; opacity:0; transition:opacity .25s, transform .25s; text-align:center;
+            text-shadow:0 0 18px #ff3ea5,0 0 46px rgba(255,62,165,.8),0 4px 24px #000; }
+  #banner.show { opacity:1; transform:translate(-50%,-50%) scale(1); }
+  #banner small { display:block; font-size:13px; letter-spacing:.42em; color:#9beaff; text-shadow:0 0 14px #38e0ff; margin-top:8px; }
+  #toast { top:64%; left:50%; transform:translateX(-50%); font-size:15px; font-weight:700; letter-spacing:.22em; color:#ffd166;
+           opacity:0; transition:opacity .2s; text-shadow:0 0 16px rgba(255,209,102,.8),0 2px 10px #000; }
+  #toast.show { opacity:1; }
+  #damage { position:fixed; inset:0; z-index:4; pointer-events:none; opacity:0;
+            background:radial-gradient(ellipse at center, transparent 42%, rgba(255,20,70,.55) 100%); transition:opacity .35s; }
+  .overlay { position:fixed; inset:0; z-index:10; display:grid; place-items:center; text-align:center;
+             background:radial-gradient(ellipse at 50% 72%, rgba(20,4,48,.18), rgba(2,1,12,.66) 78%); }
+  .overlay.hidden { display:none; }
+  .card { max-width:680px; padding:34px 44px; }
+  .kicker { font-size:11px; letter-spacing:.5em; color:#38e0ff; font-weight:700; text-shadow:0 0 16px rgba(56,224,255,.9); }
+  h1 { margin:10px 0 2px; font-size:72px; line-height:.95; letter-spacing:.04em; font-weight:900;
+       background:linear-gradient(92deg,#bffcff,#38e0ff 34%,#7b2fff 68%,#ff3ea5); -webkit-background-clip:text; background-clip:text; color:transparent;
+       filter:drop-shadow(0 0 22px rgba(80,60,255,.55)); }
+  .sub { font-size:19px; letter-spacing:.62em; color:#ffd166; font-weight:800; text-indent:.62em; text-shadow:0 0 18px rgba(255,209,102,.65); }
+  .desc { margin:18px auto 4px; max-width:520px; font-size:13px; line-height:1.75; color:rgba(220,240,255,.82); }
+  .controls { margin:20px auto 0; display:grid; grid-template-columns:auto auto; gap:6px 22px; justify-content:center; font-size:12px; text-align:left; color:rgba(220,240,255,.75); }
+  .controls b { color:#fff; letter-spacing:.14em; text-align:right; }
+  .cta { margin-top:26px; display:inline-block; padding:14px 34px; border-radius:10px; border:1px solid rgba(56,224,255,.8);
+         background:linear-gradient(92deg,rgba(56,224,255,.22),rgba(255,62,165,.22)); color:#fff; font:800 13px ui-monospace,monospace;
+         letter-spacing:.3em; cursor:pointer; pointer-events:auto; box-shadow:0 0 28px rgba(56,224,255,.35); animation:pulse .7s infinite alternate; }
+  .cta:hover { background:linear-gradient(92deg,rgba(56,224,255,.42),rgba(255,62,165,.42)); }
+  h2.end { margin:8px 0; font-size:58px; letter-spacing:.08em; }
+  .finalStats { font-size:14px; line-height:2; color:rgba(220,240,255,.85); letter-spacing:.14em; }
+  .finalStats b { color:#ffd166; font-size:20px; }
+  #hint { bottom:16px; left:50%; transform:translateX(-50%); font-size:10px; letter-spacing:.24em; color:rgba(200,235,255,.42); display:none; }
+  @media (max-width:760px){ h1{font-size:44px} #radarWrap{display:none} #hudBL,#hudBR{width:150px} #score,#speed{font-size:24px} }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="damage"></div>
+
+<div class="hud panel" id="hudTL"><div class="label">SCORE</div><div id="score">0</div><div id="crystals">◆ 0 / 24 CRYSTALS</div></div>
+<div class="hud panel" id="hudTC"><div id="timer">2:00</div><div id="wave">WAVE 1</div></div>
+<div class="hud panel" id="hudTR"><div class="label">SPEED</div><div id="speed">0 <small>KM/H</small></div><div class="label" id="engineTag">FOUR.JS</div></div>
+<div class="hud panel" id="hudBL"><div class="barLabel"><span>HULL</span><span id="hullNum">100</span></div><div class="bar"><div class="fill" id="hullFill"></div></div></div>
+<div class="hud panel" id="hudBR"><div class="barLabel"><span>BOOST</span><span id="boostNum">100</span></div><div class="bar"><div class="fill" id="boostFill"></div></div></div>
+<div class="hud panel" id="radarWrap"><canvas id="radar" width="236" height="236"></canvas></div>
+<div class="hud" id="banner"></div>
+<div class="hud" id="toast"></div>
+<div class="hud" id="hint">WASD DRIVE · SHIFT BOOST · SPACE JUMP · P PAUSE</div>
+
+<div class="overlay" id="startScreen"><div class="card">
+  <div class="kicker">FOUR.JS PRESENTS</div>
+  <h1>NEON DRIFT</h1><div class="sub">CRYSTAL RUSH</div>
+  <p class="desc">Grab all <b>24 energy crystals</b> before the clock dies. Six hunter drones guard the arena —
+     ram them <b>while boosting</b> to shatter them, or they'll chew through your hull.</p>
+  <div class="controls">
+    <b>W A S D / ←↑↓→</b><span>accelerate · steer · brake</span>
+    <b>SHIFT</b><span>boost (ram drones to destroy)</span>
+    <b>SPACE</b><span>jump / hop</span>
+    <b>P / ESC</b><span>pause</span><b>R</b><span>restart</span><b>M</b><span>mute</span>
+  </div>
+  <button class="cta" id="startBtn">▶&nbsp; START ENGINE</button>
+  <p class="desc" style="font-size:11px;opacity:.65">or press ENTER</p>
+</div></div>
+
+<div class="overlay hidden" id="pauseScreen"><div class="card">
+  <div class="kicker">PAUSED</div><h2 class="end">STANDBY</h2>
+  <p class="desc">Press P / ESC to resume · R to restart</p>
+</div></div>
+
+<div class="overlay hidden" id="endScreen"><div class="card">
+  <div class="kicker" id="endKicker">RUN COMPLETE</div>
+  <h2 class="end" id="endTitle">VICTORY</h2>
+  <div class="finalStats" id="endStats"></div>
+  <button class="cta" id="restartBtn">↻&nbsp; RUN IT AGAIN (R)</button>
+</div></div>
+
+<script type="module">
+import * as FOUR from '../dist/four.js';
+const { create, material, MAT, quat, geo } = FOUR;
+
+// ------------------------------------------------------------------ params
+const params = new URLSearchParams(location.search);
+const BENCH = params.has('bench');
+const SEED = (Number(params.get('seed')) || 1234) >>> 0;
+const QUALITY = ['low','medium','high','ultra','cinematic','performance'].includes((params.get('quality')||'').toLowerCase())
+  ? params.get('quality').toLowerCase() : 'high';
+const POST_OFF = (params.get('post')||'').toLowerCase() === 'off';
+const RENDER_MODE = params.get('render') || undefined;
+
+// Deterministic RNG (mulberry32) — identical crystal layout in both engines.
+function mulberry32(seed){ let a = seed >>> 0; return () => {
+  a = (a + 0x6D2B79F5) >>> 0; let t = Math.imul(a ^ (a >>> 15), a | 1);
+  t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+
+const errors = [];
+addEventListener('error', e => errors.push(String(e.message || e.error || 'error')));
+addEventListener('unhandledrejection', e => errors.push(String(e.reason?.message || e.reason || 'rejection')));
+const _consoleError = console.error.bind(console);
+console.error = (...a) => { errors.push(a.map(x => String(x?.message || x)).join(' ')); _consoleError(...a); };
+
+// ------------------------------------------------- creative-tool feature detect
+// Newer dist builds may export Modifiers / Procedural / principled; use them
+// when present (guarded + validated), fall back to MAT presets on current dist.
+const Modifiers  = FOUR.Modifiers  || FOUR.modifiers  || null;
+const Procedural = FOUR.Procedural || FOUR.procedural || null;
+const principledFn = (typeof FOUR.principled === 'function' && FOUR.principled)
+  || (MAT && typeof MAT.principled === 'function' && MAT.principled) || null;
+function premiumMat(opts, fallback){
+  if (principledFn){ try { const m = principledFn(opts); if (m && typeof m === 'object' && 'color' in m) return m; } catch {} }
+  return fallback;
+}
+function tryProceduralTex(kind){
+  const fn = Procedural && (Procedural[kind] || Procedural.texture || Procedural.generate);
+  if (typeof fn !== 'function') return null;
+  try { const t = fn(kind); return (t && typeof t === 'object') ? t : null; } catch { return null; }
+}
+function tryBevel(g){
+  const fn = Modifiers && (Modifiers.bevel || Modifiers.Bevel);
+  if (typeof fn !== 'function') return g;
+  try { const out = fn(g, { width: 0.04, segments: 2 });
+    return (out && out.positions && out.positions.length >= g.positions.length) ? out : g; } catch { return g; }
+}
+
+// ------------------------------------------------------------------ engine
+const app = create('#c', {
+  quality: QUALITY, hud: false, demo: 'none', controls: false, adaptive: false,
+  ...(RENDER_MODE ? { renderMode: RENDER_MODE } : {}),
+  ...(POST_OFF ? { post: { bloom:false, ssao:false, ssr:false, volumetric:false, fxaa:false, gi:false, shadows:false } } : {}),
+});
+if (POST_OFF && typeof app.setPost === 'function')
+  app.setPost({ bloom:false, ssao:false, ssr:false, volumetric:false, fxaa:false, gi:false, shadows:false });
+app.dprCap = BENCH ? 1 : 1.5;               // spec: DPR cap 1.5, bench 1
+if (typeof app.resize === 'function') app.resize();
+if ('exposure' in app) app.exposure = 1.12;
+const s = app.scene;
+
+// Cinematic neon night staging.
+s.sky = { top:[0.002,0.004,0.028], bottom:[0.055,0.012,0.10], sun:[1,0.25,0.75], sunIntensity:0.85, stars:0.9 };
+s.fog = { density:0.0062, color:[0.022,0.009,0.05] };
+s.background = [0.004,0.002,0.014];
+app.addLight('sun',     { color:[0.62,0.78,1], intensity:2.6, direction:[-0.45,0.9,0.35] });
+app.addLight('ambient', { color:[0.42,0.3,0.95], intensity:0.62 });
+const ARENA_R = 34;
+for (let i=0;i<4;i++){ const a=i*Math.PI/2+Math.PI/4;
+  app.addLight('point',{ color:i%2?[1,0.16,0.72]:[0.1,0.9,1], intensity:85, range:42,
+    position:[Math.cos(a)*26,7,Math.sin(a)*26] }); }
+app.addLight('point',{ color:[1,0.72,0.25], intensity:55, range:30, position:[0,9,0] });       // gold crown
+app.addLight('point',{ color:[0.45,0.3,1],   intensity:60, range:46, position:[0,6,-30] });      // violet backwash
+const playerLight = app.addLight('point',{ color:[0.25,0.85,1], intensity:17, range:15, position:[0,3,26] });
+
+// ---------------------------------------------------------------- materials
+const floorTex = tryProceduralTex('noise');
+const M = {
+  floor:   premiumMat({ color:[0.016,0.02,0.042], metallic:0.85, roughness:0.09, ...(floorTex?{tex:floorTex}:{}) },
+                      MAT.obsidian({ color:[0.016,0.02,0.042], roughness:0.09, castShadow:false })),
+  inlay:   MAT.obsidian({ color:[0.03,0.035,0.07], roughness:0.05, castShadow:false }),
+  outer:   MAT.carbon({ color:[0.008,0.008,0.018], roughness:0.5, castShadow:false }),
+  steel:   MAT.armor({ color:[0.09,0.12,0.19] }),
+  darkSteel: MAT.armor({ color:[0.045,0.055,0.09] }),
+  carbon:  MAT.carbon(),
+  gold:    MAT.gold(),
+  chrome:  MAT.chrome(),
+  cyan:    MAT.neon({ emissive:[0.1,0.92,1],  emissiveIntensity:2.6, castShadow:false }),
+  cyanDim: MAT.neon({ emissive:[0.08,0.55,0.75], emissiveIntensity:0.38, castShadow:false }),
+  magenta: MAT.neon({ emissive:[1,0.14,0.68], emissiveIntensity:2.6, castShadow:false }),
+  magentaDim: MAT.neon({ emissive:[0.65,0.1,0.45], emissiveIntensity:0.55, castShadow:false }),
+  violet:  MAT.neon({ emissive:[0.5,0.3,1], emissiveIntensity:0.65, castShadow:false }),
+  goldGlow:MAT.neon({ emissive:[1,0.7,0.18], emissiveIntensity:2.2, castShadow:false }),
+  redGlow: MAT.neon({ emissive:[1,0.08,0.16], emissiveIntensity:3.0, castShadow:false }),
+  whiteGlow: MAT.neon({ emissive:[0.85,0.97,1], emissiveIntensity:2.8, castShadow:false }),
+  crystal: premiumMat({ color:[0.04,0.45,0.55], emissive:[0.05,0.65,0.8], emissiveIntensity:0.9, metallic:0.25, roughness:0.14, flat:true },
+                      material({ color:[0.04,0.45,0.55], emissive:[0.05,0.65,0.8], emissiveIntensity:0.9,
+                                 metallic:0.25, roughness:0.14, flat:true, castShadow:false })),
+  crystalGold: material({ color:[0.55,0.36,0.06], emissive:[0.85,0.5,0.08], emissiveIntensity:0.9,
+                          metallic:0.4, roughness:0.16, flat:true, castShadow:false }),
+  vehBody: MAT.armor({ color:[0.17,0.26,0.4], roughness:0.2 }),
+  vehAccent: MAT.neon({ emissive:[0.1,0.92,1], emissiveIntensity:2.8, castShadow:false }),
+  vehTail: MAT.neon({ emissive:[1,0.14,0.55], emissiveIntensity:2.8, castShadow:false }),
+  canopy:  MAT.visor({ emissive:[0.15,0.8,1], emissiveIntensity:1.5, castShadow:false }),
+  droneBody: MAT.armor({ color:[0.16,0.06,0.1], roughness:0.3 }),
+  flame:   MAT.neon({ emissive:[0.3,0.85,1], emissiveIntensity:3.6, castShadow:false }),
+};
+
+// Shared geometry => Four.js auto-batching (one draw per material group).
+const G = {
+  cube: tryBevel(geo.cube()), ico: geo.icosphere(0.5,1), ico0: geo.icosphere(0.5,0),
+  sphere: geo.uvSphere(0.5,24,16), cyl: geo.cylinder(0.5,1,24), cyl72: geo.cylinder(0.5,1,72),
+  cyl8: geo.cylinder(0.5,1,8), cone: geo.cone(0.5,1,24), plane: geo.plane(),
+  knot: geo.torusKnot(0.55,0.16,140,12),
+  intakeRing: geo.torus(0.34,0.055,36,10), droneRing: geo.torus(0.85,0.06,48,10),
+  crystalRing: geo.torus(0.95,0.05,48,10),
+};
+const ringGeo = (R,tube,seg=96) => geo.torus(R,tube,seg,10);
+const spawn = (g,mat,pos,opts={}) => app.spawn({ geo:g, material:mat, position:pos, ...opts });
+const yawQ = a => [0,Math.sin(a/2),0,Math.cos(a/2)];
+
+// ------------------------------------------------------------------- arena
+spawn(G.plane, M.outer, [0,-0.32,0], { scale:[220,1,220] });
+spawn(G.cyl72, M.floor, [0,-0.16,0], { scale:[ARENA_R*2,0.32,ARENA_R*2] });          // arena disc, top y=0
+spawn(G.cyl72, M.inlay, [0,0.012,0], { scale:[52,0.025,52] });                        // glossy inlay
+for (const [R,mat,tube] of [[8,M.cyanDim,.055],[16,M.magentaDim,.055],[24,M.cyanDim,.055],[31.5,M.goldGlow,.07]])
+  spawn(ringGeo(R,tube), mat, [0,0.045,0]);
+for (let i=0;i<16;i++){ const a=i/16*Math.PI*2;                                        // radial light spokes
+  spawn(G.cube, i%2?M.magentaDim:M.cyanDim, [Math.cos(a)*19.5,0.03,Math.sin(a)*19.5],
+        { scale:[23,0.035,0.09], rotation:yawQ(-a) }); }
+for (let i=0;i<32;i++){ const a=i/32*Math.PI*2;                                        // boundary tick marks
+  spawn(G.cube, i%2?M.magenta:M.cyan, [Math.cos(a)*32.6,0.05,Math.sin(a)*32.6],
+        { scale:[1.5,0.06,0.22], rotation:yawQ(-a) }); }
+// Glowing boundary: twin rings + light posts.
+spawn(ringGeo(ARENA_R,0.15,128), M.cyan, [0,0.4,0]);
+spawn(ringGeo(ARENA_R,0.09,128), M.magenta, [0,2.7,0]);
+for (let i=0;i<24;i++){ const a=i/24*Math.PI*2, x=Math.cos(a)*ARENA_R, z=Math.sin(a)*ARENA_R;
+  spawn(G.cyl, M.darkSteel, [x,1.35,z], { scale:[0.34,2.7,0.34] });
+  spawn(G.sphere, i%2?M.magenta:M.cyan, [x,2.85,z], { scale:[0.42,0.42,0.42] });
+  spawn(G.cube, i%2?M.cyanDim:M.magentaDim, [x,1.35,z], { scale:[0.1,2.2,0.1], rotation:yawQ(-a) }); }
+
+// Centre monument: pedestal + levitating halo knot (gameplay obstacle r=2.4).
+const obstacles = [{ x:0, z:0, r:2.4 }];
+spawn(G.cyl8, M.darkSteel, [0,0.45,0], { scale:[4.6,0.9,4.6] });
+spawn(G.cyl8, M.steel, [0,1.0,0], { scale:[3.4,0.35,3.4] });
+spawn(ringGeo(2.05,0.06,72), M.goldGlow, [0,1.22,0]);
+const monument = spawn(G.knot, M.violet, [0,4.6,0], { scale:[1.7,1.7,1.7], lod:false });
+const haloA = spawn(ringGeo(2.9,0.05,96), M.cyan, [0,4.6,0], { lod:false });
+const haloB = spawn(ringGeo(3.5,0.035,96), M.gold, [0,4.6,0], { lod:false });
+
+// Inner pillars (collidable) with neon slits.
+for (let i=0;i<6;i++){ const a=i/6*Math.PI*2, x=Math.cos(a)*16, z=Math.sin(a)*16;
+  obstacles.push({ x, z, r:1.25 });
+  spawn(G.cyl8, M.darkSteel, [x,0.3,z], { scale:[2.6,0.6,2.6] });
+  spawn(G.cube, M.steel, [x,3.1,z], { scale:[1.5,5.6,1.5], rotation:yawQ(-a) });
+  spawn(G.cube, i%2?M.magenta:M.cyan, [Math.cos(a)*15.18,3.1,Math.sin(a)*15.18],
+        { scale:[0.12,4.6,0.12], rotation:yawQ(-a) });
+  spawn(G.cube, M.gold, [x,6.05,z], { scale:[1.9,0.3,1.9], rotation:yawQ(-a) });
+  spawn(G.sphere, i%2?M.cyan:M.magenta, [x,6.55,z], { scale:[0.5,0.5,0.5] }); }
+
+// Outer monoliths + distant skyline silhouettes in the fog.
+const decoRand = mulberry32(777);
+for (let i=0;i<14;i++){ const a=i/14*Math.PI*2+0.22, r=43+decoRand()*9;
+  const x=Math.cos(a)*r, z=Math.sin(a)*r, h=10+decoRand()*13;
+  spawn(G.cube, i%2?M.carbon:M.darkSteel, [x,h/2-0.3,z], { scale:[3.2,h,3.2], rotation:yawQ(-a) });
+  spawn(G.cube, i%2?M.magenta:M.cyan, [Math.cos(a)*(r-1.68),h/2,Math.sin(a)*(r-1.68)],
+        { scale:[0.34,h*0.8,0.34], rotation:yawQ(-a) });
+  spawn(G.cube, M.gold, [x,h-0.15,z], { scale:[3.7,0.35,3.7], rotation:yawQ(-a) }); }
+for (let i=0;i<22;i++){ const a=i/22*Math.PI*2+decoRand()*0.2, r=68+decoRand()*22, h=14+decoRand()*26;
+  spawn(G.cube, M.outer, [Math.cos(a)*r,h/2-0.4,Math.sin(a)*r], { scale:[7,h,7], rotation:yawQ(-a+0.3) });
+  spawn(G.cube, i%3?M.cyanDim:M.magentaDim, [Math.cos(a)*r,h+0.05,Math.sin(a)*r], { scale:[7.2,0.22,7.2], rotation:yawQ(-a+0.3) }); }
+// Floating shards drifting over the rim.
+const shards = [];
+for (let i=0;i<16;i++){ const a=decoRand()*Math.PI*2, r=37+decoRand()*8, y=5.5+decoRand()*7;
+  const e = spawn(G.ico0, i%4===0?M.gold:M.darkSteel, [Math.cos(a)*r,y,Math.sin(a)*r],
+                  { scale:[0.8,2.4+decoRand()*1.6,0.8] });
+  shards.push({ e, y, phase:decoRand()*6.28, spin:0.2+decoRand()*0.45 }); }
+
+// Moon + halo: cinematic sky focal point.
+spawn(G.sphere, material({ color:[0.75,0.82,1], emissive:[0.65,0.75,1], emissiveIntensity:1.35, roughness:0.9, castShadow:false }),
+      [-40,31,-98], { scale:[13,13,13] });
+spawn(ringGeo(10.5,0.16,72), M.violet, [-40,31,-98], { rotation:quat.fromEulerDeg([68,0,-18]) });
+
+// Ramps: angled launch slabs (drive over fast => airborne + boost refill).
+const ramps = [];
+for (let i=0;i<3;i++){ const a=i/3*Math.PI*2+0.9, x=Math.cos(a)*23, z=Math.sin(a)*23;
+  const yaw = -a+Math.PI/2;
+  const q = quat.mul(yawQ(yaw), quat.fromEulerDeg([-16,0,0]));
+  spawn(G.cube, M.steel, [x,0.55,z], { scale:[4.4,0.28,5.2], rotation:q });
+  for (const side of [-2.05,2.05]){
+    const lx = x+Math.cos(yaw)*side, lz = z-Math.sin(yaw)*side;
+    spawn(G.cube, M.gold, [lx,0.72,lz], { scale:[0.18,0.18,5.2], rotation:q }); }
+  for (let k=0;k<3;k++) spawn(G.cube, M.cyanDim, [x-Math.sin(yaw)*(k-1)*1.4, 0.78+(k)*0.12, z-Math.cos(yaw)*(k-1)*1.4],
+        { scale:[2.6-k*0.6,0.1,0.4], rotation:q });
+  ramps.push({ x, z, cool:0 }); }
+
+// ------------------------------------------------------------------ vehicle
+// Parts are placed manually each frame (position + quaternion from heading,
+// bank and pitch) so the craft is one rigid, premium-looking assembly.
+function part(list,g,mat,off,scale,rot=[0,0,0]){
+  const e = spawn(g,mat,[0,-10,0],{ scale, lod:false });
+  const entry = { e, off, baseScale:[...scale], q:quat.fromEulerDeg(rot) }; list.push(entry); return entry; }
+const vehParts = [];
+part(vehParts,G.cube,M.vehBody,[0,0,0.15],[1.55,0.4,2.7]);                       // hull
+part(vehParts,G.cone,M.vehBody,[0,-0.02,-1.95],[0.95,1.5,0.5],[-90,0,0]);         // nose
+part(vehParts,G.cube,M.gold,[0,0.24,-0.9],[0.72,0.12,1.3]);
+part(vehParts,G.cube,M.vehAccent,[0,0.68,1.78],[2.3,0.09,0.12]);                        // spine
+part(vehParts,G.sphere,M.canopy,[0,0.32,-0.25],[0.95,0.62,1.5]);                  // canopy
+part(vehParts,G.cube,M.vehAccent,[0,0.12,-1.62],[0.72,0.09,0.12]);                // nose light bar
+for (const side of [-1,1]){
+  part(vehParts,G.cyl,M.darkSteel,[side*0.98,-0.05,0.55],[0.62,2.0,0.62],[90,0,0]);   // side pods
+  part(vehParts,G.intakeRing,M.vehAccent,[side*0.98,-0.05,-0.48],[1,1,1],[90,0,0]); // intakes
+  part(vehParts,G.cube,M.vehAccent,[side*0.8,0.1,0.3],[0.07,0.09,2.3]);               // trim strips
+  part(vehParts,G.cube,M.darkSteel,[side*1.05,0.42,1.42],[0.1,0.62,0.75]);            // wing endplates
+  part(vehParts,G.sphere,M.whiteGlow,[side*0.42,0.02,-1.78],[0.2,0.16,0.2]);          // headlights
+  part(vehParts,G.cyl,M.vehAccent,[side*0.72,-0.34,-0.95],[0.55,0.09,0.55]);          // hover pads F
+  part(vehParts,G.cyl,M.vehAccent,[side*0.72,-0.34,1.05],[0.55,0.09,0.55]);           // hover pads R
+}
+part(vehParts,G.cube,M.darkSteel,[0,0.62,1.45],[2.3,0.1,0.8],[-8,0,0]);            // rear wing
+part(vehParts,G.cube,M.vehTail,[0,0.18,1.52],[1.5,0.13,0.1]);                      // tail light
+part(vehParts,G.cube,M.carbon,[0,0.55,0.95],[0.12,0.7,0.9]);                       // fin
+const underglow = part(vehParts,G.cyl,M.vehAccent,[0,-0.42,0.1],[2.05,0.05,3.0]);
+const flames = [];
+for (const side of [-1,1])
+  flames.push(part(vehParts,G.cone,M.flame,[side*0.98,-0.05,1.85],[0.42,1.1,0.42],[90,0,0]));
+
+// ----------------------------------------------------------------- crystals
+// Spec placement: angle = i/24*2π + rand*0.5, ring radius 6..30, seed 1234.
+const crystalRand = mulberry32(SEED);
+const crystals = [];
+for (let i=0;i<24;i++){
+  const a = i/24*Math.PI*2 + crystalRand()*0.5;
+  const r = 6 + crystalRand()*24;
+  const x = Math.cos(a)*r, z = Math.sin(a)*r, gold = i%4===3;
+  const gem = spawn(G.ico, gold?M.crystalGold:M.crystal, [x,1.25,z], { scale:[0.56,1.65,0.56], lod:false });
+  const core = spawn(G.ico0, M.whiteGlow, [x,1.25,z], { scale:[0.11,0.26,0.11], lod:false });
+  const base = spawn(G.crystalRing, gold?M.goldGlow:M.cyan, [x,0.07,z], { lod:false });
+  crystals.push({ x, z, gem, core, base, taken:false, phase:i*0.7, gold });
+}
+
+// ------------------------------------------------------------------- drones
+const drones = [];
+for (let i=0;i<6;i++){
+  const parts = [];
+  part(parts,G.sphere,M.droneBody,[0,0,0],[1.15,0.72,1.35]);
+  part(parts,G.sphere,M.redGlow,[0,0.05,-0.62],[0.42,0.42,0.3]);                    // eye
+  part(parts,G.droneRing,M.redGlow,[0,0.12,0],[1,1,1]);                   // halo ring
+  part(parts,G.cone,M.chrome,[0,-0.55,0],[0.4,0.7,0.4],[180,0,0]);                  // stinger
+  part(parts,G.cyl,M.redGlow,[0,-0.42,0],[1.5,0.05,1.5]);                           // underglow
+  const rotors = [];
+  for (const [rx,rz] of [[-0.85,-0.7],[0.85,-0.7],[-0.85,0.7],[0.85,0.7]]){
+    part(parts,G.cube,M.carbon,[rx*0.55,0.28,rz*0.55],[Math.abs(rx)*1.1,0.09,0.16],[0,Math.atan2(rz,rx)*180/Math.PI,0]);
+    rotors.push(part(parts,G.cyl,M.chrome,[rx,0.4,rz],[0.85,0.05,0.85])); }
+  const a = i/6*Math.PI*2;
+  drones.push({ parts, rotors, x:Math.cos(a)*24, z:Math.sin(a)*24, y:1.7, vx:0, vz:0,
+                heading:a, alive:true, respawn:0, phase:i*1.13, patrolA:a });
+}
+
+// -------------------------------------------------------------------- audio
+// Procedural WebAudio: engine hum + boost noise here; event SFX route through
+// Four.js AudioEngine when present, with local fallbacks. Muted in bench.
+let AC=null, humOsc=null, humOsc2=null, humGain=null, humFilter=null, boostGain=null, muted=false;
+function initAudio(){
+  if (BENCH || AC) return;
+  try {
+    AC = new (window.AudioContext || window.webkitAudioContext)();
+    const master = AC.createGain(); master.gain.value = 0.8; master.connect(AC.destination);
+    humFilter = AC.createBiquadFilter(); humFilter.type='lowpass'; humFilter.frequency.value=420;
+    humGain = AC.createGain(); humGain.gain.value=0;
+    humOsc = AC.createOscillator(); humOsc.type='sawtooth'; humOsc.frequency.value=55;
+    humOsc2 = AC.createOscillator(); humOsc2.type='sine'; humOsc2.frequency.value=28;
+    humOsc.connect(humFilter); humOsc2.connect(humFilter);
+    humFilter.connect(humGain); humGain.connect(master); humOsc.start(); humOsc2.start();
+    const len = AC.sampleRate*1.5, buf = AC.createBuffer(1,len,AC.sampleRate), d = buf.getChannelData(0);
+    for (let i=0;i<len;i++) d[i]=Math.random()*2-1;
+    const noise = AC.createBufferSource(); noise.buffer=buf; noise.loop=true;
+    const bp = AC.createBiquadFilter(); bp.type='bandpass'; bp.frequency.value=900; bp.Q.value=0.7;
+    boostGain = AC.createGain(); boostGain.gain.value=0;
+    noise.connect(bp); bp.connect(boostGain); boostGain.connect(master); noise.start();
+    AC._master = master;
+  } catch { AC=null; }
+}
+function tone(freq,end,dur,type='sine',gain=0.18,delay=0){
+  if (!AC || muted) return; const t=AC.currentTime+delay;
+  const o=AC.createOscillator(), g=AC.createGain();
+  o.type=type; o.frequency.setValueAtTime(freq,t);
+  if (end) o.frequency.exponentialRampToValueAtTime(Math.max(20,end),t+dur);
+  g.gain.setValueAtTime(gain,t); g.gain.exponentialRampToValueAtTime(0.0001,t+dur);
+  o.connect(g); g.connect(AC._master); o.start(t); o.stop(t+dur+0.05);
+}
+function sfx(name){
+  if (BENCH || muted) return;
+  if (app.audio && typeof app.audio.sfx === 'function'){ try { app.audio.sfx(name); return; } catch {} }
+  if (name==='pickup'){ tone(740,1480,0.14,'triangle',0.2); tone(1180,2360,0.12,'sine',0.12,0.06); }
+  else if (name==='hit'){ tone(120,45,0.25,'sawtooth',0.28); }
+  else if (name==='explosion'){ tone(95,30,0.65,'sine',0.4); tone(300,60,0.4,'sawtooth',0.16); }
+  else if (name==='jump'){ tone(240,680,0.18,'square',0.1); }
+  else tone(660,null,0.09,'sine',0.12);
+}
+
+// --------------------------------------------------------------------- game
+const $ = id => document.getElementById(id);
+const els = { score:$('score'), crystals:$('crystals'), timer:$('timer'), wave:$('wave'), speed:$('speed'),
+  hullFill:$('hullFill'), hullNum:$('hullNum'), boostFill:$('boostFill'), boostNum:$('boostNum'),
+  banner:$('banner'), toast:$('toast'), damage:$('damage'), start:$('startScreen'),
+  pause:$('pauseScreen'), end:$('endScreen'), endTitle:$('endTitle'), endKicker:$('endKicker'),
+  endStats:$('endStats'), radar:$('radar').getContext('2d') };
+$('engineTag').textContent = `FOUR.JS · ${QUALITY.toUpperCase()}${POST_OFF?' · POST OFF':''}`;
+
+const G_ = { state: BENCH ? 'playing' : 'menu', time:0, timeLeft:120, score:0, got:0,
+  hull:100, boost:100, wave:1, kills:0, invuln:0, bannerT:0, toastT:0, radarT:0, dustT:0 };
+const P = { x:0, z:26, y:0.62, vy:0, vx:0, vz:0, heading:0, steer:0, bank:0, pitch:0, grounded:true, boosting:false };
+const keys = new Set();
+let camPos = [16,9,38], camLook = [0,1.4,0], fov = 62, menuT = 0;
+
+function resetGame(){
+  Object.assign(G_, { time:0, timeLeft:120, score:0, got:0, hull:100, boost:100, wave:1, kills:0, invuln:0 });
+  Object.assign(P, { x:0, z:26, y:0.62, vy:0, vx:0, vz:0, heading:0, steer:0, bank:0, pitch:0, grounded:true, boosting:false });
+  for (const c of crystals){ c.taken=false; c.gem.visible=c.core.visible=c.base.visible=true; }
+  drones.forEach((d,i)=>{ const a=i/6*Math.PI*2;
+    Object.assign(d,{ x:Math.cos(a)*24, z:Math.sin(a)*24, vx:0, vz:0, alive:true, respawn:0, patrolA:a }); });
+  camPos=[0,6.4,38.5]; camLook=[0,1.2,18];
+  els.wave.textContent='WAVE 1';
+}
+function banner(main,sub=''){ els.banner.innerHTML = `${main}${sub?`<small>${sub}</small>`:''}`;
+  els.banner.classList.add('show'); G_.bannerT=2.2; }
+function toast(msg){ els.toast.textContent=msg; els.toast.classList.add('show'); G_.toastT=1.6; }
+function startGame(){
+  initAudio(); if (AC && AC.state==='suspended') AC.resume().catch(()=>{});
+  resetGame(); G_.state='playing';
+  els.start.classList.add('hidden'); els.end.classList.add('hidden'); els.pause.classList.add('hidden');
+  banner('GO!','COLLECT 24 CRYSTALS'); sfx('ui');
+}
+function endGame(win,reason){
+  G_.state='over';
+  let bonus=0;
+  if (win){ bonus=Math.ceil(G_.timeLeft)*10; G_.score+=bonus; }
+  els.endKicker.textContent = win ? 'ALL 24 CRYSTALS RECOVERED' : reason;
+  els.endTitle.textContent = win ? '🏆 VICTORY' : '💥 WRECKED';
+  els.endTitle.style.color = win ? '#ffd166' : '#ff3e6c';
+  els.endStats.innerHTML =
+    `FINAL SCORE <b>${G_.score}</b><br>CRYSTALS ${G_.got}/24 · DRONES SHATTERED ${G_.kills}` +
+    (win?`<br>TIME BONUS +${bonus} (${Math.ceil(G_.timeLeft)}s LEFT)`:`<br>HULL ${Math.max(0,Math.ceil(G_.hull))} · TIME ${Math.ceil(G_.timeLeft)}s`);
+  els.end.classList.remove('hidden');
+  if (win){ tone(523,null,0.22,'triangle',0.2); tone(659,null,0.22,'triangle',0.2,0.14);
+            tone(784,null,0.34,'triangle',0.22,0.28); tone(1046,null,0.5,'sine',0.2,0.44);
+            app.burst([P.x,2,P.z],{count:120,color:[1,0.8,0.25,1],speed:9,size:0.22,life:1.1}); }
+  else sfx('explosion');
+}
+addEventListener('keydown',e=>{
+  if (['Space','ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(e.code)) e.preventDefault();
+  keys.add(e.code);
+  if (e.code==='Enter' && G_.state==='menu') startGame();
+  else if (e.code==='Enter' && G_.state==='over') startGame();
+  else if ((e.code==='KeyP'||e.code==='Escape') && (G_.state==='playing'||G_.state==='paused')){
+    G_.state = G_.state==='playing' ? 'paused' : 'playing';
+    els.pause.classList.toggle('hidden', G_.state!=='paused'); }
+  else if (e.code==='KeyR' && G_.state!=='menu') startGame();
+  else if (e.code==='KeyM'){ muted=!muted; toast(muted?'🔇 MUTED':'🔊 SOUND ON');
+    if (app.audio) app.audio.muted=muted; }
+});
+addEventListener('keyup',e=>keys.delete(e.code));
+$('startBtn').addEventListener('click',startGame);
+$('restartBtn').addEventListener('click',startGame);
+addEventListener('pointerdown',()=>{ if (G_.state==='playing') initAudio(); });
+
+// Bench AI: fixed waypoint circuit (same waypoints for both engines).
+const WAYPOINTS = [[16,-14],[22,5],[11,20],[-10,20],[-22,4],[-14,-16],[2,-23]];
+let wpIndex = 0;
+function benchInput(){
+  const [wx,wz] = WAYPOINTS[wpIndex];
+  const dx=wx-P.x, dz=wz-P.z;
+  if (dx*dx+dz*dz < 30) wpIndex=(wpIndex+1)%WAYPOINTS.length;
+  const desired = Math.atan2(-dx,-dz);
+  let diff = desired-P.heading;
+  while (diff>Math.PI) diff-=Math.PI*2; while (diff<-Math.PI) diff+=Math.PI*2;
+  return { throttle:1, steer:Math.max(-1,Math.min(1,diff*1.6)),
+           boost:Math.abs(diff)<0.35 && G_.boost>25, jump:false };
+}
+function playerInput(){
+  const up=keys.has('KeyW')||keys.has('ArrowUp'), down=keys.has('KeyS')||keys.has('ArrowDown');
+  const left=keys.has('KeyA')||keys.has('ArrowLeft'), right=keys.has('KeyD')||keys.has('ArrowRight');
+  return { throttle:(up?1:0)-(down?1:0), steer:(left?1:0)-(right?1:0),
+           boost:keys.has('ShiftLeft')||keys.has('ShiftRight'), jump:keys.has('Space') };
+}
+
+const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+const lerp=(a,b,t)=>a+(b-a)*t;
+function rotByQuat(q,v){ const [x,y,z,w]=q, [vx,vy,vz]=v;
+  const ix=w*vx+y*vz-z*vy, iy=w*vy+z*vx-x*vz, iz=w*vz+x*vy-y*vx, iw=-x*vx-y*vy-z*vz;
+  return [ix*w+iw*-x+iy*-z-iz*-y, iy*w+iw*-y+iz*-x-ix*-z, iz*w+iw*-z+ix*-y-iy*-x]; }
+function placeParts(parts,cx,cy,cz,q,mul=1){
+  for (const p of parts){ const o=rotByQuat(q,[p.off[0]*mul,p.off[1]*mul,p.off[2]*mul]);
+    p.e.position=[cx+o[0],cy+o[1],cz+o[2]];
+    p.e.rotation=quat.mul(q,p.q);
+    if (mul!==1) p.e.scale=[p.baseScale[0]*mul,p.baseScale[1]*mul,p.baseScale[2]*mul]; } }
+
+// ------------------------------------------------------------------ update
+let frameMsEMA = 16.7, readyFrames = 0, lastNow = performance.now();
+window.__GAME_STATS = { fps:0, frameMs:0, drawCalls:0, triangles:0, entities:0, crystals:0, score:0, errors };
+window.__READY = false;
+window.__GAME = { get state(){ return G_.state; }, get stats(){ return window.__GAME_STATS; },
+  player:P, game:G_, start:startGame, app };
+if (BENCH){ els.start.classList.add('hidden'); resetGame(); banner('GO!','BENCH · AI DRIVER'); }
+
+app.onFrame((rawDt)=>{
+  const dt = clamp(rawDt||0.016, 0.0001, 0.05);
+  const nowMs = performance.now();
+  frameMsEMA = lerp(frameMsEMA, clamp(nowMs-lastNow,0.01,5000), 0.08); lastNow = nowMs;
+  const t = (G_.time += (G_.state==='playing'||G_.state==='menu') ? dt : 0);
+
+  // Ambient life always animates (menu attract mode included).
+  monument.rotation = quat.fromEulerDeg([Math.sin(t*0.4)*24, t*36, Math.cos(t*0.3)*18]);
+  monument.position = [0,4.6+Math.sin(t*0.9)*0.22,0];
+  haloA.rotation = quat.fromEulerDeg([72+Math.sin(t*0.5)*10, t*22, 0]);
+  haloA.position = monument.position;
+  haloB.rotation = quat.fromEulerDeg([108-Math.sin(t*0.4)*8, -t*16, 0]);
+  haloB.position = monument.position;
+  for (const sh of shards){ sh.e.position=[sh.e.position[0], sh.y+Math.sin(t*0.6+sh.phase)*0.35, sh.e.position[2]];
+    sh.e.rotation=quat.fromEulerDeg([Math.sin(t*sh.spin+sh.phase)*22, t*sh.spin*40, 0]); }
+  for (const c of crystals){ if (c.taken) continue;
+    const bob = 1.25+Math.sin(t*2.2+c.phase)*0.22;
+    c.gem.position=[c.x,bob,c.z]; c.core.position=[c.x,bob,c.z];
+    c.gem.rotation=yawQ(t*1.7+c.phase); c.core.rotation=yawQ(-t*2.6+c.phase);
+    const pulse = 1+Math.sin(t*3.4+c.phase)*0.1;
+    c.base.scale=[pulse,pulse,pulse]; }
+
+  if (G_.state==='playing'){
+    const input = BENCH ? benchInput() : playerInput();
+    G_.timeLeft -= dt;
+    if (G_.timeLeft<=0){ G_.timeLeft=0; endGame(false,'TIME EXPIRED'); }
+    G_.invuln = Math.max(0,G_.invuln-dt);
+
+    // --- hover vehicle physics: thrust + lateral-grip drift model
+    const fx=-Math.sin(P.heading), fz=-Math.cos(P.heading);       // forward
+    const rx=-fz, rz=fx;                                          // right
+    let vF=P.vx*fx+P.vz*fz, vR=P.vx*rx+P.vz*rz;
+    P.boosting = input.boost && G_.boost>0.5 && input.throttle>0;
+    if (P.boosting) G_.boost=Math.max(0,G_.boost-34*dt);
+    else G_.boost=Math.min(100,G_.boost+11*dt);
+    const maxF = P.boosting?39:26;
+    if (input.throttle>0) vF += (P.boosting?34:24)*dt;
+    else if (input.throttle<0) vF -= (vF>1?38:15)*dt;
+    vF -= vF*0.32*dt;                                             // drag
+    vF = clamp(vF,-11,maxF);
+    const grip = P.boosting?2.1:4.6;                              // low grip = drift
+    vR *= Math.exp(-grip*dt);
+    const speedFac = clamp(Math.abs(vF)/9,0,1)*(vF<0?-0.65:1);
+    P.steer = lerp(P.steer,input.steer,1-Math.exp(-9*dt));
+    P.heading += P.steer*1.85*speedFac*dt*(P.boosting?0.78:1);
+    const nfx=-Math.sin(P.heading), nfz=-Math.cos(P.heading), nrx=-nfz, nrz=nfx;
+    P.vx=nfx*vF+nrx*vR; P.vz=nfz*vF+nrz*vR;
+    P.x+=P.vx*dt; P.z+=P.vz*dt;
+    const speed=Math.hypot(P.vx,P.vz);
+
+    // Jump / hover height
+    if (input.jump && P.grounded){ P.vy=8.6; P.grounded=false; sfx('jump');
+      app.burst([P.x,0.3,P.z],{count:16,color:[0.3,0.9,1,1],speed:3.4,size:0.14,life:0.45,gravity:-2}); }
+    if (!P.grounded){ P.vy-=21*dt; P.y+=P.vy*dt;
+      if (P.y<=0.62){ P.y=0.62; P.vy=0; P.grounded=true;
+        app.burst([P.x,0.25,P.z],{count:20,color:[0.5,0.8,1,1],speed:4,size:0.15,life:0.5,gravity:-3}); } }
+    else P.y=0.62+Math.sin(t*5.2)*0.045+clamp(speed,0,30)*0.002;
+
+    // Ramps launch
+    for (const r of ramps){ r.cool=Math.max(0,r.cool-dt);
+      if (r.cool===0 && P.grounded && speed>10 && (P.x-r.x)**2+(P.z-r.z)**2<6.5){
+        P.vy=6.5+speed*0.22; P.grounded=false; r.cool=1.2;
+        G_.boost=Math.min(100,G_.boost+25); toast('🚀 LAUNCH +BOOST'); sfx('jump'); } }
+
+    // Boundary ring bounce
+    const distC=Math.hypot(P.x,P.z);
+    if (distC>ARENA_R-1.4){ const nx=P.x/distC, nz=P.z/distC;
+      P.x=nx*(ARENA_R-1.4); P.z=nz*(ARENA_R-1.4);
+      const vRad=P.vx*nx+P.vz*nz;
+      if (vRad>0){ P.vx-=1.65*vRad*nx; P.vz-=1.65*vRad*nz;
+        if (vRad>7){ app.shake?.(0.14,0.25); sfx('hit');
+          app.burst([P.x,1,P.z],{count:24,color:[0.2,0.9,1,1],speed:6,size:0.15,life:0.5}); } } }
+    // Obstacle push-out
+    for (const o of obstacles){ const dx=P.x-o.x, dz=P.z-o.z, d2=dx*dx+dz*dz, rr=o.r+1.05;
+      if (d2<rr*rr && d2>0.0001){ const d=Math.sqrt(d2), nx=dx/d, nz=dz/d;
+        P.x=o.x+nx*rr; P.z=o.z+nz*rr;
+        const vRad=P.vx*nx+P.vz*nz;
+        if (vRad<0){ P.vx-=1.7*vRad*nx; P.vz-=1.7*vRad*nz;
+          if (-vRad>8){ app.shake?.(0.16,0.28); sfx('hit');
+            app.burst([P.x,1.1,P.z],{count:26,color:[1,0.75,0.3,1],speed:6.5,size:0.16,life:0.55}); } } } }
+
+    // Banking / pitch from steering + acceleration feel
+    P.bank = lerp(P.bank, clamp(-P.steer*clamp(speed/24,0,1)*0.52 - vR*0.018,-0.62,0.62), 1-Math.exp(-7*dt));
+    P.pitch = lerp(P.pitch, clamp((input.throttle>0?-0.05:0.04)+(P.boosting?-0.07:0)+(P.grounded?0:-P.vy*0.012),-0.3,0.3), 1-Math.exp(-6*dt));
+
+    // Boost trail + ambient dust
+    if (P.boosting) app.trail([P.x-nfx*1.9,P.y,P.z-nfz*1.9],
+      { rate:150, dt, color:[0.25,0.85,1,1], size:0.34, life:0.5, vel:[-P.vx*0.35,0.4,-P.vz*0.35], spread:1.6 });
+    else if (speed>7) app.trail([P.x-nfx*1.7,P.y-0.25,P.z-nfz*1.7],
+      { rate:34, dt, color:[0.2,0.55,0.9,0.8], size:0.2, life:0.55, vel:[0,0.5,0], spread:0.7 });
+    G_.dustT-=dt;
+    if (G_.dustT<=0){ G_.dustT=0.14;
+      app.trail([(Math.random()-0.5)*56,0.5+Math.random()*3.4,(Math.random()-0.5)*56],
+        { rate:26, dt:0.14, color:[0.55,0.75,1,0.55], size:0.09, life:2.4, vel:[0,0.35,0], spread:0.3 }); }
+
+    // Crystals
+    for (const c of crystals){ if (c.taken) continue;
+      const dx=P.x-c.x, dz=P.z-c.z;
+      if (dx*dx+dz*dz<4.4 && P.y<2.9){ c.taken=true;
+        c.gem.visible=c.core.visible=c.base.visible=false;
+        G_.got++; G_.score+=100; G_.boost=Math.min(100,G_.boost+14);
+        app.burst([c.x,1.4,c.z],{count:38,color:c.gold?[1,0.75,0.25,1]:[0.2,0.95,1,1],speed:6.5,size:0.19,life:0.7});
+        sfx('pickup'); toast(`◆ CRYSTAL ${G_.got}/24  +100`);
+        if (G_.got===12 && G_.wave===1){ G_.wave=2; els.wave.textContent='⚠ WAVE 2';
+          banner('WAVE 2','DRONES ACCELERATING'); tone(196,null,0.4,'sawtooth',0.16);
+          tone(294,null,0.45,'sawtooth',0.16,0.16); }
+        if (G_.got>=24) endGame(true);
+      } }
+
+    // Drones: patrol, chase in range, ram-kill while boosting
+    const chaseR = G_.wave===2?25:18, chaseSpd = G_.wave===2?11.6:8.8;
+    for (const d of drones){
+      if (!d.alive){ d.respawn-=dt;
+        if (d.respawn<=0){ const a=Math.random()*Math.PI*2;
+          d.x=Math.cos(a)*29; d.z=Math.sin(a)*29; d.vx=d.vz=0; d.alive=true;
+          app.burst([d.x,1.8,d.z],{count:26,color:[1,0.2,0.4,1],speed:5,size:0.17,life:0.6}); }
+        for (const p of d.parts) p.e.visible=d.alive;
+        continue; }
+      const dx=P.x-d.x, dz=P.z-d.z, dist=Math.hypot(dx,dz);
+      let tx,tz,spd;
+      if (dist<chaseR){ tx=dx/(dist||1); tz=dz/(dist||1); spd=chaseSpd; }
+      else { d.patrolA+=dt*0.22; const px=Math.cos(d.patrolA)*21, pz=Math.sin(d.patrolA)*21;
+        const pdx=px-d.x, pdz=pz-d.z, pd=Math.hypot(pdx,pdz)||1; tx=pdx/pd; tz=pdz/pd; spd=5.2; }
+      d.vx=lerp(d.vx,tx*spd,1-Math.exp(-2.4*dt));
+      d.vz=lerp(d.vz,tz*spd,1-Math.exp(-2.4*dt));
+      d.x+=d.vx*dt; d.z+=d.vz*dt;
+      const dc=Math.hypot(d.x,d.z);
+      if (dc>ARENA_R-2){ d.x*=(ARENA_R-2)/dc; d.z*=(ARENA_R-2)/dc; }
+      d.y=1.7+Math.sin(t*3.1+d.phase)*0.24;
+      if (Math.hypot(d.vx,d.vz)>0.6) d.heading=Math.atan2(-d.vx,-d.vz);
+      // contact
+      if (dist<1.85 && Math.abs(P.y+0.3-d.y)<1.7){
+        if (P.boosting && speed>17){
+          d.alive=false; d.respawn=5; G_.kills++; G_.score+=250;
+          for (const p of d.parts) p.e.visible=false;
+          app.burst([d.x,d.y,d.z],{count:85,color:[1,0.3,0.35,1],speed:10,size:0.24,life:0.95});
+          app.burst([d.x,d.y,d.z],{count:36,color:[1,0.8,0.35,1],speed:6,size:0.18,life:0.7});
+          app.shake?.(0.22,0.35); app.hitStop?.(0.045); sfx('explosion');
+          toast('💥 DRONE SHATTERED  +250');
+        } else if (G_.invuln<=0){
+          G_.hull-=15; G_.invuln=1.25;
+          const nx=dx/(dist||1), nz=dz/(dist||1);
+          P.vx+=nx*15; P.vz+=nz*15; d.vx-=nx*9; d.vz-=nz*9;
+          els.damage.style.opacity='1';
+          setTimeout(()=>els.damage.style.opacity='0',140);
+          app.burst([P.x,P.y+0.5,P.z],{count:42,color:[1,0.25,0.4,1],speed:7.5,size:0.2,life:0.65});
+          app.shake?.(0.3,0.4); sfx('hit'); toast(`⚠ HULL ${Math.max(0,Math.ceil(G_.hull))}`);
+          if (G_.hull<=0){ G_.hull=0; endGame(false,'HULL DESTROYED'); }
+        } }
+    }
+    P._speed=speed; P._vF=vF;
+  }
+
+  // Place vehicle + drones (also in menu, for the attract shot)
+  const vehQ = quat.mul(yawQ(P.heading), quat.fromEulerDeg([P.pitch*57.3,0,P.bank*57.3]));
+  placeParts(vehParts,P.x,P.y,P.z,vehQ,1.52);
+  const flameScale = P.boosting && G_.state==='playing' ? 1.5+Math.sin(t*46)*0.35 : 0.45;
+  for (const f of flames) f.e.scale=[0.42*flameScale,1.1*flameScale,0.42*flameScale];
+  M.vehAccent.emissiveIntensity = (G_.invuln>0 && Math.sin(t*34)>0) ? 0.5 : 2.8;  // invuln blink
+  playerLight.position=[P.x,P.y+2.6,P.z];
+  for (const d of drones){ if (!d.alive) continue;
+    const dq=quat.mul(yawQ(d.heading),quat.fromEulerDeg([Math.sin(t*2.4+d.phase)*7,0,Math.cos(t*2.9+d.phase)*9]));
+    placeParts(d.parts,d.x,d.y,d.z,dq);
+    for (const r of d.rotors) r.e.rotation=quat.mul(dq,yawQ(t*38+d.phase)); }
+
+  // Camera: cinematic orbit in menu, smoothed chase cam in play (bench = same).
+  if (G_.state==='menu'){
+    menuT+=dt;
+    const a=menuT*0.14;
+    camPos=[Math.sin(a)*24,8.5+Math.sin(menuT*0.23)*1.6,Math.cos(a)*24];
+    camLook=[0,1.6,4]; fov=lerp(fov,56,dt*2);
+  } else {
+    const fx=-Math.sin(P.heading), fz=-Math.cos(P.heading);
+    const back=P.boosting?9.8:8.4, up=P.boosting?4.1:3.6;
+    const want=[P.x-fx*back, P.y+up, P.z-fz*back];
+    const k=1-Math.exp(-(BENCH?5.5:4.2)*dt);
+    camPos=[lerp(camPos[0],want[0],k),lerp(camPos[1],want[1],k),lerp(camPos[2],want[2],k)];
+    camLook=[P.x+fx*4.6,P.y+0.95,P.z+fz*4.6];
+    fov=lerp(fov,P.boosting?71:62,1-Math.exp(-3.4*dt));
+  }
+  app.setCamera({ pos:camPos, lookAt:camLook, fov });
+
+  // Audio hum follows speed
+  if (AC && humGain){ const sp=P._speed||0, on=G_.state==='playing'&&!muted;
+    const ct=AC.currentTime;
+    humOsc.frequency.setTargetAtTime(52+sp*3.4+(P.boosting?26:0),ct,0.06);
+    humOsc2.frequency.setTargetAtTime(26+sp*1.7,ct,0.06);
+    humFilter.frequency.setTargetAtTime(380+sp*26,ct,0.08);
+    humGain.gain.setTargetAtTime(on?0.028+clamp(sp/38,0,1)*0.05:0,ct,0.09);
+    boostGain.gain.setTargetAtTime(on&&P.boosting?0.075:0,ct,0.07); }
+
+  // HUD
+  const uiDt = clamp((nowMs-(G_._lastUiMs||nowMs))/1000,0,0.6); G_._lastUiMs=nowMs;
+  if (G_.bannerT>0){ G_.bannerT-=uiDt; if (G_.bannerT<=0) els.banner.classList.remove('show'); }
+  if (G_.toastT>0){ G_.toastT-=uiDt; if (G_.toastT<=0) els.toast.classList.remove('show'); }
+  els.score.innerHTML=`<b>${G_.score}</b>`;
+  els.crystals.textContent=`◆ ${G_.got} / 24 CRYSTALS`;
+  const tl=Math.max(0,Math.ceil(G_.timeLeft));
+  els.timer.textContent=`${Math.floor(tl/60)}:${String(tl%60).padStart(2,'0')}`;
+  els.timer.classList.toggle('low',tl<=15&&G_.state==='playing');
+  els.speed.innerHTML=`${Math.round((P._speed||0)*3.6)} <small>KM/H</small>`;
+  els.hullFill.style.transform=`scaleX(${clamp(G_.hull/100,0,1)})`;
+  els.hullNum.textContent=Math.ceil(G_.hull);
+  els.boostFill.style.transform=`scaleX(${clamp(G_.boost/100,0,1)})`;
+  els.boostNum.textContent=Math.ceil(G_.boost);
+
+  // Radar (throttled)
+  G_.radarT-=dt;
+  if (G_.radarT<=0){ G_.radarT=0.1; drawRadar(); }
+
+  // Bench / stats contract
+  const st=app.stats||{};
+  window.__GAME_STATS={
+    fps: Math.round((1000/Math.max(frameMsEMA,0.01))*10)/10,
+    frameMs: Math.round(frameMsEMA*100)/100,
+    drawCalls: st.drawCalls||0, triangles: st.tris||0,
+    entities: s.entities? s.entities.size : 0,
+    crystals: G_.got, score: G_.score, errors,
+  };
+  if (!window.__READY && ++readyFrames>=3) window.__READY=true;
+});
+
+function drawRadar(){
+  const g=els.radar, W=236, C=W/2, R=C-8, k=R/ARENA_R;
+  g.clearRect(0,0,W,W);
+  g.beginPath(); g.arc(C,C,R,0,6.29); g.fillStyle='rgba(6,10,36,0.72)'; g.fill();
+  g.strokeStyle='rgba(56,224,255,0.75)'; g.lineWidth=2; g.stroke();
+  g.beginPath(); g.arc(C,C,R*0.5,0,6.29); g.strokeStyle='rgba(56,224,255,0.22)'; g.lineWidth=1; g.stroke();
+  for (const c of crystals){ if (c.taken) continue;
+    g.beginPath(); g.arc(C+c.x*k,C+c.z*k,c.gold?4:3.2,0,6.29);
+    g.fillStyle=c.gold?'#ffd166':'#38e0ff'; g.fill(); }
+  for (const d of drones){ if (!d.alive) continue;
+    g.beginPath(); g.arc(C+d.x*k,C+d.z*k,4.4,0,6.29); g.fillStyle='#ff3e6c'; g.fill(); }
+  const fx=-Math.sin(P.heading), fz=-Math.cos(P.heading);
+  g.save(); g.translate(C+P.x*k,C+P.z*k); g.rotate(Math.atan2(fz,fx));
+  g.beginPath(); g.moveTo(9,0); g.lineTo(-6,-5.5); g.lineTo(-6,5.5); g.closePath();
+  g.fillStyle='#ffffff'; g.shadowColor='#38e0ff'; g.shadowBlur=8; g.fill(); g.restore();
+}
+resetGame();
+drawRadar();
+</script>
+</body>
+</html>

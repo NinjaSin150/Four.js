@@ -1,0 +1,1365 @@
+{
+  "generatedAt": "2026-12-08T02:43:07.920Z",
+  "tool": "scripts/showdown-benchmark.mjs",
+  "note": "SHOWDOWN: same game spec (examples/showdown-spec.md), same seed and AI waypoint circuit, matched 1280x720 DPR 1. Showcase = post on + quality high (each engine at its best); fair = post off + quality medium. Software rasterisation (SwiftShader) exaggerates per-draw/per-pixel cost; absolute FPS is environment-specific.",
+  "methodology": [
+    "Both games implement examples/showdown-spec.md: identical gameplay, mulberry32 seed 1234 crystal layout, fixed AI waypoint circuit and fixed camera behaviour in bench mode (?bench=1).",
+    "Scenarios: showcase = ?bench=1&seed=1234&quality=high (post on by spec default); fair = ?bench=1&seed=1234&quality=medium&post=off. \"Medium\"/\"high\" quality presets are engine-defined, so fair is a closer match, not a guaranteed identical workload.",
+    "Matched viewport 1280x720, deviceScaleFactor 1, fresh browser context per run, engine order alternated per run, 3 run(s) per engine per scenario, 2s warm-up then 5s measured.",
+    "Load-to-ready is navigation start until window.__READY === true (not first frame).",
+    "FPS avg/median/1% low come from requestAnimationFrame deltas collected in-page during the measured window; __GAME_STATS.fps samples from the same frames are reported as a cross-check (gameStatsFps).",
+    "Draw calls/triangles are medians of __GAME_STATS samples (engine-reported, including shadow/post passes as each engine counts them). Lower means fewer submitted, which is a workload/efficiency signal, not a visual-quality verdict — showcase may intentionally draw more.",
+    "Payload is exact bytes of the engine files each page loads (Four: dist/four.js; Three: examples/vendor/three.module.js + three.core.js, its import), plus dist/four.min.js for Four.js. No minified Three.js is vendored, so no minified-vs-minified claim is made. Per-run network records list what was actually fetched.",
+    "Console errors, page errors and __GAME_STATS.errors are captured per run; an erroring run that becomes ready is still measured and flagged, never dropped.",
+    "Headline rows are medians across runs. Low-sample conditions (few runs, <30 frames, incomplete runs, missing __GAME_STATS) are listed in warnings.",
+    "Headless Chromium uses ANGLE/SwiftShader (software WebGL) unless a real GPU is available; treat absolute FPS as environment-specific.",
+    "Screenshots are taken after the measured window of the first successful run (showcase preferred when both scenarios run) at examples/screenshots/showdown-{four,three}.png.",
+    "A missing game page is reported as skipped and the other engine still runs; winner rows involving it are \"skipped\"."
+  ],
+  "environment": {
+    "browser": "Chromium 143.0.7499.4 (headless)",
+    "executablePath": "(playwright bundled chromium)",
+    "launchArgs": [
+      "--use-gl=angle",
+      "--use-angle=swiftshader",
+      "--enable-unsafe-swiftshader",
+      "--enable-webgl",
+      "--ignore-gpu-blocklist"
+    ],
+    "renderer": "ANGLE/SwiftShader software WebGL (requested via launch args)",
+    "viewport": "1280x720",
+    "deviceScaleFactor": 1,
+    "node": "v24.22.1",
+    "platform": "linux/x64"
+  },
+  "config": {
+    "runs": 3,
+    "measuredSeconds": 5,
+    "warmupSeconds": 2,
+    "seed": 1234,
+    "scenarios": {
+      "showcase": {
+        "description": "Post-processing on, quality high (each engine at its best; feature sets may differ).",
+        "query": "bench=1&seed=1234&quality=high"
+      },
+      "fair": {
+        "description": "Post-processing off (?post=off), quality medium (closer matched workload; medium presets are engine-defined).",
+        "query": "bench=1&seed=1234&quality=medium&post=off"
+      }
+    }
+  },
+  "payload": {
+    "four": {
+      "page": {
+        "file": "examples/showdown-four.html",
+        "bytes": 46526,
+        "gzipBytes": 16124
+      },
+      "loadedFiles": [
+        {
+          "file": "dist/four.js",
+          "bytes": 697878,
+          "gzipBytes": 176620
+        }
+      ],
+      "loadedBytes": 697878,
+      "loadedGzipBytes": 176620,
+      "minified": {
+        "file": "dist/four.min.js",
+        "bytes": 411765,
+        "gzipBytes": 137524
+      },
+      "globalMinified": {
+        "file": "dist/four.global.min.js",
+        "bytes": 412253,
+        "gzipBytes": 137929
+      }
+    },
+    "three": {
+      "page": {
+        "file": "examples/showdown-three.html",
+        "bytes": 44860,
+        "gzipBytes": 15458
+      },
+      "loadedFiles": [
+        {
+          "file": "examples/vendor/three.module.js",
+          "bytes": 658900,
+          "gzipBytes": 129714
+        },
+        {
+          "file": "examples/vendor/three.core.js",
+          "bytes": 1474799,
+          "gzipBytes": 290444
+        }
+      ],
+      "loadedBytes": 2133699,
+      "loadedGzipBytes": 420158,
+      "minified": null,
+      "note": "No minified Three.js build is vendored; three.module.js imports three.core.js, so loaded payload is the sum of both. Minified-vs-minified is not reported."
+    }
+  },
+  "games": {
+    "four": {
+      "label": "Four.js",
+      "page": "examples/showdown-four.html",
+      "exists": true,
+      "skipped": false,
+      "screenshot": "examples/screenshots/showdown-four.png",
+      "screenshotScenario": "showcase"
+    },
+    "three": {
+      "label": "Three.js",
+      "page": "examples/showdown-three.html",
+      "exists": true,
+      "skipped": false,
+      "screenshot": "examples/screenshots/showdown-three.png",
+      "screenshotScenario": "showcase"
+    }
+  },
+  "scenarios": {
+    "showcase": {
+      "description": "Post-processing on, quality high (each engine at its best; feature sets may differ).",
+      "query": "bench=1&seed=1234&quality=high",
+      "four": {
+        "skipped": false,
+        "runs": [
+          {
+            "run": 1,
+            "url": "http://127.0.0.1:37511/examples/showdown-four.html?bench=1&seed=1234&quality=high",
+            "ready": true,
+            "loadToReadyMs": 5215,
+            "screenshot": "examples/screenshots/showdown-four.png",
+            "errors": [],
+            "consoleErrors": [],
+            "pageErrors": [],
+            "gameStatsErrors": [],
+            "frames": 0,
+            "lowSample": true,
+            "sampleWarning": "Only 0 frames in the measured window — FPS/draw-call figures are unreliable; rerun on a quiet machine or with --seconds larger.",
+            "measuredMs": 0,
+            "fpsAvg": null,
+            "fpsMedian": null,
+            "fps1PercentLow": null,
+            "frameMsMedian": null,
+            "frameMsP95": null,
+            "gameStatsFps": {
+              "samples": 1,
+              "median": 1.3,
+              "mean": 1.3,
+              "min": 1.3,
+              "max": 1.3
+            },
+            "gameStatsFrameMs": {
+              "samples": 1,
+              "median": 765.6,
+              "mean": 765.6,
+              "min": 765.6,
+              "max": 765.6
+            },
+            "drawCalls": {
+              "samples": 1,
+              "median": 461,
+              "mean": 461,
+              "min": 461,
+              "max": 461
+            },
+            "triangles": {
+              "samples": 1,
+              "median": 86130,
+              "mean": 86130,
+              "min": 86130,
+              "max": 86130
+            },
+            "gameStatsPresent": true,
+            "finalGameStats": {
+              "fps": 1.3,
+              "frameMs": 765.6,
+              "drawCalls": 461,
+              "triangles": 86130,
+              "entities": 472,
+              "crystals": 0,
+              "score": 0,
+              "errors": []
+            },
+            "screenshotScenario": "showcase",
+            "network": {
+              "requests": [
+                {
+                  "path": "examples/showdown-four.html",
+                  "status": 200,
+                  "bytes": null
+                },
+                {
+                  "path": "dist/four.js",
+                  "status": 200,
+                  "bytes": null
+                }
+              ],
+              "totalBytes": 0
+            }
+          },
+          {
+            "run": 2,
+            "url": "http://127.0.0.1:37511/examples/showdown-four.html?bench=1&seed=1234&quality=high",
+            "ready": true,
+            "loadToReadyMs": 1199,
+            "screenshot": null,
+            "errors": [],
+            "consoleErrors": [],
+            "pageErrors": [],
+            "gameStatsErrors": [],
+            "frames": 1,
+            "lowSample": true,
+            "sampleWarning": "Only 1 frames in the measured window — FPS/draw-call figures are unreliable; rerun on a quiet machine or with --seconds larger.",
+            "measuredMs": 3617,
+            "fpsAvg": 0.3,
+            "fpsMedian": 0.3,
+            "fps1PercentLow": 0.3,
+            "frameMsMedian": 3616.5,
+            "frameMsP95": 3616.5,
+            "gameStatsFps": {
+              "samples": 2,
+              "median": 2.2,
+              "mean": 2.2,
+              "min": 1.6,
+              "max": 2.7
+            },
+            "gameStatsFrameMs": {
+              "samples": 2,
+              "median": 496.9,
+              "mean": 496.9,
+              "min": 366.9,
+              "max": 626.9
+            },
+            "drawCalls": {
+              "samples": 2,
+              "median": 457,
+              "mean": 457,
+              "min": 456,
+              "max": 458
+            },
+            "triangles": {
+              "samples": 2,
+              "median": 85246,
+              "mean": 85246,
+              "min": 84786,
+              "max": 85706
+            },
+            "gameStatsPresent": true,
+            "finalGameStats": {
+              "fps": 1.6,
+              "frameMs": 626.88,
+              "drawCalls": 458,
+              "triangles": 85706,
+              "entities": 472,
+              "crystals": 0,
+              "score": 0,
+              "errors": []
+            },
+            "network": {
+              "requests": [
+                {
+                  "path": "examples/showdown-four.html",
+                  "status": 200,
+                  "bytes": null
+                },
+                {
+                  "path": "dist/four.js",
+                  "status": 200,
+                  "bytes": null
+                }
+              ],
+              "totalBytes": 0
+            }
+          },
+          {
+            "run": 3,
+            "url": "http://127.0.0.1:37511/examples/showdown-four.html?bench=1&seed=1234&quality=high",
+            "ready": true,
+            "loadToReadyMs": 1059,
+            "screenshot": null,
+            "errors": [],
+            "consoleErrors": [],
+            "pageErrors": [],
+            "gameStatsErrors": [],
+            "frames": 1,
+            "lowSample": true,
+            "sampleWarning": "Only 1 frames in the measured window — FPS/draw-call figures are unreliable; rerun on a quiet machine or with --seconds larger.",
+            "measuredMs": 283,
+            "fpsAvg": 3.5,
+            "fpsMedian": 3.5,
+            "fps1PercentLow": 3.5,
+            "frameMsMedian": 283.3,
+            "frameMsP95": 283.3,
+            "gameStatsFps": {
+              "samples": 2,
+              "median": 2.7,
+              "mean": 2.7,
+              "min": 2.7,
+              "max": 2.7
+            },
+            "gameStatsFrameMs": {
+              "samples": 2,
+              "median": 372.1,
+              "mean": 372.1,
+              "min": 369,
+              "max": 375.3
+            },
+            "drawCalls": {
+              "samples": 2,
+              "median": 458,
+              "mean": 458,
+              "min": 457,
+              "max": 459
+            },
+            "triangles": {
+              "samples": 2,
+              "median": 85296,
+              "mean": 85296,
+              "min": 84806,
+              "max": 85786
+            },
+            "gameStatsPresent": true,
+            "finalGameStats": {
+              "fps": 2.7,
+              "frameMs": 369.01,
+              "drawCalls": 459,
+              "triangles": 85786,
+              "entities": 472,
+              "crystals": 0,
+              "score": 0,
+              "errors": []
+            },
+            "network": {
+              "requests": [
+                {
+                  "path": "examples/showdown-four.html",
+                  "status": 200,
+                  "bytes": null
+                },
+                {
+                  "path": "dist/four.js",
+                  "status": 200,
+                  "bytes": null
+                }
+              ],
+              "totalBytes": 0
+            }
+          }
+        ],
+        "median": {
+          "runsAttempted": 3,
+          "runsCompleted": 2,
+          "loadToReadyMs": 1129,
+          "fpsAvg": 1.9,
+          "fpsMedian": 1.9,
+          "fps1PercentLow": 1.9,
+          "frameMsMedian": 1949.9,
+          "frames": 1,
+          "drawCallsMedian": 457.5,
+          "trianglesMedian": 85271,
+          "networkBytes": 0,
+          "errors": 0
+        }
+      },
+      "three": {
+        "skipped": false,
+        "runs": [
+          {
+            "run": 1,
+            "url": "http://127.0.0.1:37511/examples/showdown-three.html?bench=1&seed=1234&quality=high",
+            "ready": true,
+            "loadToReadyMs": 3435,
+            "screenshot": "examples/screenshots/showdown-three.png",
+            "errors": [],
+            "consoleErrors": [],
+            "pageErrors": [],
+            "gameStatsErrors": [],
+            "frames": 1,
+            "lowSample": true,
+            "sampleWarning": "Only 1 frames in the measured window — FPS/draw-call figures are unreliable; rerun on a quiet machine or with --seconds larger.",
+            "measuredMs": 1800,
+            "fpsAvg": 0.6,
+            "fpsMedian": 0.6,
+            "fps1PercentLow": 0.6,
+            "frameMsMedian": 1799.9,
+            "frameMsP95": 1799.9,
+            "gameStatsFps": {
+              "samples": 2,
+              "median": 330,
+              "mean": 330,
+              "min": 316.3,
+              "max": 343.7
+            },
+            "gameStatsFrameMs": {
+              "samples": 2,
+              "median": 171.9,
+              "mean": 171.9,
+              "min": 104,
+              "max": 239.7
+            },
+            "drawCalls": {
+              "samples": 2,
+              "median": 104.5,
+              "mean": 104.5,
+              "min": 104,
+              "max": 105
+            },
+            "triangles": {
+              "samples": 2,
+              "median": 25068,
+              "mean": 25068,
+              "min": 24708,
+              "max": 25428
+            },
+            "gameStatsPresent": true,
+            "finalGameStats": {
+              "fps": 316.3,
+              "frameMs": 239.7,
+              "drawCalls": 104,
+              "triangles": 24708,
+              "entities": 31,
+              "crystals": 0,
+              "score": 0,
+              "errors": []
+            },
+            "screenshotScenario": "showcase",
+            "network": {
+              "requests": [
+                {
+                  "path": "examples/showdown-three.html",
+                  "status": 200,
+                  "bytes": null
+                },
+                {
+                  "path": "examples/vendor/three.module.js",
+                  "status": 200,
+                  "bytes": null
+                },
+                {
+                  "path": "examples/vendor/three.core.js",
+                  "status": 200,
+                  "bytes": null
+                }
+              ],
+              "totalBytes": 0
+            }
+          },
+          {
+            "run": 2,
+            "url": "http://127.0.0.1:37511/examples/showdown-three.html?bench=1&seed=1234&quality=high",
+            "ready": true,
+            "loadToReadyMs": 4261,
+            "screenshot": null,
+            "errors": [],
+            "consoleErrors": [],
+            "pageErrors": [],
+            "gameStatsErrors": [],
+            "frames": 1,
+            "lowSample": true,
+            "sampleWarning": "Only 1 frames in the measured window — FPS/draw-call figures are unreliable; rerun on a quiet machine or with --seconds larger.",
+            "measuredMs": 3333,
+            "fpsAvg": 0.3,
+            "fpsMedian": 0.3,
+            "fps1PercentLow": 0.3,
+            "frameMsMedian": 3333.2,
+            "frameMsP95": 3333.2,
+            "gameStatsFps": {
+              "samples": 2,
+              "median": 37,
+              "mean": 37,
+              "min": 37,
+              "max": 37
+            },
+            "gameStatsFrameMs": {
+              "samples": 2,
+              "median": 82.2,
+              "mean": 82.2,
+              "min": 82.2,
+              "max": 82.2
+            },
+            "drawCalls": {
+              "samples": 2,
+              "median": 103.5,
+              "mean": 103.5,
+              "min": 103,
+              "max": 104
+            },
+            "triangles": {
+              "samples": 2,
+              "median": 24700,
+              "mean": 24700,
+              "min": 24692,
+              "max": 24708
+            },
+            "gameStatsPresent": true,
+            "finalGameStats": {
+              "fps": 37,
+              "frameMs": 82.22,
+              "drawCalls": 103,
+              "triangles": 24692,
+              "entities": 31,
+              "crystals": 0,
+              "score": 0,
+              "errors": []
+            },
+            "network": {
+              "requests": [
+                {
+                  "path": "examples/showdown-three.html",
+                  "status": 200,
+                  "bytes": null
+                },
+                {
+                  "path": "examples/vendor/three.module.js",
+                  "status": 200,
+                  "bytes": null
+                },
+                {
+                  "path": "examples/vendor/three.core.js",
+                  "status": 200,
+                  "bytes": null
+                }
+              ],
+              "totalBytes": 0
+            }
+          },
+          {
+            "run": 3,
+            "url": "http://127.0.0.1:37511/examples/showdown-three.html?bench=1&seed=1234&quality=high",
+            "ready": true,
+            "loadToReadyMs": 3001,
+            "screenshot": null,
+            "errors": [],
+            "consoleErrors": [],
+            "pageErrors": [],
+            "gameStatsErrors": [],
+            "frames": 0,
+            "lowSample": true,
+            "sampleWarning": "Only 0 frames in the measured window — FPS/draw-call figures are unreliable; rerun on a quiet machine or with --seconds larger.",
+            "measuredMs": 0,
+            "fpsAvg": null,
+            "fpsMedian": null,
+            "fps1PercentLow": null,
+            "frameMsMedian": null,
+            "frameMsP95": null,
+            "gameStatsFps": {
+              "samples": 1,
+              "median": 15.6,
+              "mean": 15.6,
+              "min": 15.6,
+              "max": 15.6
+            },
+            "gameStatsFrameMs": {
+              "samples": 1,
+              "median": 243.1,
+              "mean": 243.1,
+              "min": 243.1,
+              "max": 243.1
+            },
+            "drawCalls": {
+              "samples": 1,
+              "median": 104,
+              "mean": 104,
+              "min": 104,
+              "max": 104
+            },
+            "triangles": {
+              "samples": 1,
+              "median": 24708,
+              "mean": 24708,
+              "min": 24708,
+              "max": 24708
+            },
+            "gameStatsPresent": true,
+            "finalGameStats": {
+              "fps": 15.6,
+              "frameMs": 243.06,
+              "drawCalls": 104,
+              "triangles": 24708,
+              "entities": 31,
+              "crystals": 0,
+              "score": 0,
+              "errors": []
+            },
+            "network": {
+              "requests": [
+                {
+                  "path": "examples/showdown-three.html",
+                  "status": 200,
+                  "bytes": null
+                },
+                {
+                  "path": "examples/vendor/three.module.js",
+                  "status": 200,
+                  "bytes": null
+                },
+                {
+                  "path": "examples/vendor/three.core.js",
+                  "status": 200,
+                  "bytes": null
+                }
+              ],
+              "totalBytes": 0
+            }
+          }
+        ],
+        "median": {
+          "runsAttempted": 3,
+          "runsCompleted": 2,
+          "loadToReadyMs": 3848,
+          "fpsAvg": 0.4,
+          "fpsMedian": 0.4,
+          "fps1PercentLow": 0.4,
+          "frameMsMedian": 2566.55,
+          "frames": 1,
+          "drawCallsMedian": 104,
+          "trianglesMedian": 24884,
+          "networkBytes": 0,
+          "errors": 0
+        }
+      },
+      "medianRows": [
+        {
+          "metric": "Showcase (post on, quality high): average FPS (rAF deltas)",
+          "basis": "median of 3 run(s)",
+          "four": 1.9,
+          "three": 0.4,
+          "winner": "four"
+        },
+        {
+          "metric": "Showcase (post on, quality high): median FPS",
+          "basis": "median of 3 run(s)",
+          "four": 1.9,
+          "three": 0.4,
+          "winner": "four"
+        },
+        {
+          "metric": "Showcase (post on, quality high): 1% low FPS",
+          "basis": "median of 3 run(s)",
+          "four": 1.9,
+          "three": 0.4,
+          "winner": "four"
+        },
+        {
+          "metric": "Showcase (post on, quality high): draw calls / frame (median, engine-reported; lower = fewer submitted)",
+          "basis": "median of 3 run(s)",
+          "four": 457.5,
+          "three": 104,
+          "winner": "three"
+        },
+        {
+          "metric": "Showcase (post on, quality high): triangles / frame (median, engine-reported; lower = fewer submitted)",
+          "basis": "median of 3 run(s)",
+          "four": 85271,
+          "three": 24884,
+          "winner": "three"
+        },
+        {
+          "metric": "Showcase (post on, quality high): load-to-ready (ms)",
+          "basis": "median of 3 run(s)",
+          "four": 1129,
+          "three": 3848,
+          "winner": "four"
+        },
+        {
+          "metric": "Showcase (post on, quality high): console/page errors",
+          "basis": "median of 3 run(s)",
+          "four": 0,
+          "three": 0,
+          "winner": "tie"
+        }
+      ]
+    },
+    "fair": {
+      "description": "Post-processing off (?post=off), quality medium (closer matched workload; medium presets are engine-defined).",
+      "query": "bench=1&seed=1234&quality=medium&post=off",
+      "four": {
+        "skipped": false,
+        "runs": [
+          {
+            "run": 1,
+            "url": "http://127.0.0.1:37511/examples/showdown-four.html?bench=1&seed=1234&quality=medium&post=off",
+            "ready": true,
+            "loadToReadyMs": 959,
+            "screenshot": null,
+            "errors": [],
+            "consoleErrors": [],
+            "pageErrors": [],
+            "gameStatsErrors": [],
+            "frames": 3,
+            "lowSample": true,
+            "sampleWarning": "Only 3 frames in the measured window — FPS/draw-call figures are unreliable; rerun on a quiet machine or with --seconds larger.",
+            "measuredMs": 3617,
+            "fpsAvg": 0.8,
+            "fpsMedian": 0.6,
+            "fps1PercentLow": 0.6,
+            "frameMsMedian": 1599.9,
+            "frameMsP95": 1799.9,
+            "gameStatsFps": {
+              "samples": 4,
+              "median": 2.5,
+              "mean": 2.5,
+              "min": 1.9,
+              "max": 3.2
+            },
+            "gameStatsFrameMs": {
+              "samples": 4,
+              "median": 408.1,
+              "mean": 411.7,
+              "min": 312.9,
+              "max": 517.6
+            },
+            "drawCalls": {
+              "samples": 4,
+              "median": 271.5,
+              "mean": 272,
+              "min": 270,
+              "max": 275
+            },
+            "triangles": {
+              "samples": 4,
+              "median": 85200,
+              "mean": 85285,
+              "min": 84610,
+              "max": 86130
+            },
+            "gameStatsPresent": true,
+            "finalGameStats": {
+              "fps": 1.9,
+              "frameMs": 517.65,
+              "drawCalls": 272,
+              "triangles": 84610,
+              "entities": 472,
+              "crystals": 0,
+              "score": 0,
+              "errors": []
+            },
+            "network": {
+              "requests": [
+                {
+                  "path": "examples/showdown-four.html",
+                  "status": 200,
+                  "bytes": null
+                },
+                {
+                  "path": "dist/four.js",
+                  "status": 200,
+                  "bytes": null
+                }
+              ],
+              "totalBytes": 0
+            }
+          },
+          {
+            "run": 2,
+            "url": "http://127.0.0.1:37511/examples/showdown-four.html?bench=1&seed=1234&quality=medium&post=off",
+            "ready": true,
+            "loadToReadyMs": 885,
+            "screenshot": null,
+            "errors": [],
+            "consoleErrors": [],
+            "pageErrors": [],
+            "gameStatsErrors": [],
+            "frames": 3,
+            "lowSample": true,
+            "sampleWarning": "Only 3 frames in the measured window — FPS/draw-call figures are unreliable; rerun on a quiet machine or with --seconds larger.",
+            "measuredMs": 3666,
+            "fpsAvg": 0.8,
+            "fpsMedian": 0.6,
+            "fps1PercentLow": 0.6,
+            "frameMsMedian": 1566.7,
+            "frameMsP95": 1699.8,
+            "gameStatsFps": {
+              "samples": 4,
+              "median": 2.2,
+              "mean": 2.5,
+              "min": 2,
+              "max": 3.4
+            },
+            "gameStatsFrameMs": {
+              "samples": 4,
+              "median": 452.3,
+              "mean": 426.1,
+              "min": 297.1,
+              "max": 502.7
+            },
+            "drawCalls": {
+              "samples": 4,
+              "median": 274.5,
+              "mean": 274.3,
+              "min": 272,
+              "max": 276
+            },
+            "triangles": {
+              "samples": 4,
+              "median": 85968,
+              "mean": 85736,
+              "min": 84726,
+              "max": 86282
+            },
+            "gameStatsPresent": true,
+            "finalGameStats": {
+              "fps": 2,
+              "frameMs": 494.84,
+              "drawCalls": 273,
+              "triangles": 84726,
+              "entities": 472,
+              "crystals": 0,
+              "score": 0,
+              "errors": []
+            },
+            "network": {
+              "requests": [
+                {
+                  "path": "examples/showdown-four.html",
+                  "status": 200,
+                  "bytes": null
+                },
+                {
+                  "path": "dist/four.js",
+                  "status": 200,
+                  "bytes": null
+                }
+              ],
+              "totalBytes": 0
+            }
+          },
+          {
+            "run": 3,
+            "url": "http://127.0.0.1:37511/examples/showdown-four.html?bench=1&seed=1234&quality=medium&post=off",
+            "ready": true,
+            "loadToReadyMs": 897,
+            "screenshot": null,
+            "errors": [],
+            "consoleErrors": [],
+            "pageErrors": [],
+            "gameStatsErrors": [],
+            "frames": 3,
+            "lowSample": true,
+            "sampleWarning": "Only 3 frames in the measured window — FPS/draw-call figures are unreliable; rerun on a quiet machine or with --seconds larger.",
+            "measuredMs": 4283,
+            "fpsAvg": 0.7,
+            "fpsMedian": 0.5,
+            "fps1PercentLow": 0.5,
+            "frameMsMedian": 1883.3,
+            "frameMsP95": 2183.2,
+            "gameStatsFps": {
+              "samples": 4,
+              "median": 2.3,
+              "mean": 2.3,
+              "min": 1.7,
+              "max": 3
+            },
+            "gameStatsFrameMs": {
+              "samples": 4,
+              "median": 451.3,
+              "mean": 455.3,
+              "min": 337.7,
+              "max": 580.8
+            },
+            "drawCalls": {
+              "samples": 4,
+              "median": 271.5,
+              "mean": 272,
+              "min": 270,
+              "max": 275
+            },
+            "triangles": {
+              "samples": 4,
+              "median": 85200,
+              "mean": 85285,
+              "min": 84610,
+              "max": 86130
+            },
+            "gameStatsPresent": true,
+            "finalGameStats": {
+              "fps": 1.7,
+              "frameMs": 580.83,
+              "drawCalls": 272,
+              "triangles": 84610,
+              "entities": 472,
+              "crystals": 0,
+              "score": 0,
+              "errors": []
+            },
+            "network": {
+              "requests": [
+                {
+                  "path": "examples/showdown-four.html",
+                  "status": 200,
+                  "bytes": null
+                },
+                {
+                  "path": "dist/four.js",
+                  "status": 200,
+                  "bytes": null
+                }
+              ],
+              "totalBytes": 0
+            }
+          }
+        ],
+        "median": {
+          "runsAttempted": 3,
+          "runsCompleted": 3,
+          "loadToReadyMs": 897,
+          "fpsAvg": 0.8,
+          "fpsMedian": 0.6,
+          "fps1PercentLow": 0.6,
+          "frameMsMedian": 1599.9,
+          "frames": 3,
+          "drawCallsMedian": 271.5,
+          "trianglesMedian": 85200,
+          "networkBytes": 0,
+          "errors": 0
+        }
+      },
+      "three": {
+        "skipped": false,
+        "runs": [
+          {
+            "run": 1,
+            "url": "http://127.0.0.1:37511/examples/showdown-three.html?bench=1&seed=1234&quality=medium&post=off",
+            "ready": true,
+            "loadToReadyMs": 4088,
+            "screenshot": null,
+            "errors": [],
+            "consoleErrors": [],
+            "pageErrors": [],
+            "gameStatsErrors": [],
+            "frames": 1,
+            "lowSample": true,
+            "sampleWarning": "Only 1 frames in the measured window — FPS/draw-call figures are unreliable; rerun on a quiet machine or with --seconds larger.",
+            "measuredMs": 3967,
+            "fpsAvg": 0.3,
+            "fpsMedian": 0.3,
+            "fps1PercentLow": 0.3,
+            "frameMsMedian": 3966.5,
+            "frameMsP95": 3966.5,
+            "gameStatsFps": {
+              "samples": 2,
+              "median": 10.8,
+              "mean": 10.8,
+              "min": 10.8,
+              "max": 10.8
+            },
+            "gameStatsFrameMs": {
+              "samples": 2,
+              "median": 1281.3,
+              "mean": 1281.3,
+              "min": 1281.3,
+              "max": 1281.3
+            },
+            "drawCalls": {
+              "samples": 2,
+              "median": 93.5,
+              "mean": 93.5,
+              "min": 93,
+              "max": 94
+            },
+            "triangles": {
+              "samples": 2,
+              "median": 25048,
+              "mean": 25048,
+              "min": 24688,
+              "max": 25408
+            },
+            "gameStatsPresent": true,
+            "finalGameStats": {
+              "fps": 10.8,
+              "frameMs": 1281.28,
+              "drawCalls": 94,
+              "triangles": 25408,
+              "entities": 31,
+              "crystals": 0,
+              "score": 0,
+              "errors": []
+            },
+            "network": {
+              "requests": [
+                {
+                  "path": "examples/showdown-three.html",
+                  "status": 200,
+                  "bytes": null
+                },
+                {
+                  "path": "examples/vendor/three.module.js",
+                  "status": 200,
+                  "bytes": null
+                },
+                {
+                  "path": "examples/vendor/three.core.js",
+                  "status": 200,
+                  "bytes": null
+                }
+              ],
+              "totalBytes": 0
+            }
+          },
+          {
+            "run": 2,
+            "url": "http://127.0.0.1:37511/examples/showdown-three.html?bench=1&seed=1234&quality=medium&post=off",
+            "ready": true,
+            "loadToReadyMs": 2207,
+            "screenshot": null,
+            "errors": [],
+            "consoleErrors": [],
+            "pageErrors": [],
+            "gameStatsErrors": [],
+            "frames": 1,
+            "lowSample": true,
+            "sampleWarning": "Only 1 frames in the measured window — FPS/draw-call figures are unreliable; rerun on a quiet machine or with --seconds larger.",
+            "measuredMs": 1633,
+            "fpsAvg": 0.6,
+            "fpsMedian": 0.6,
+            "fps1PercentLow": 0.6,
+            "frameMsMedian": 1633.2,
+            "frameMsP95": 1633.2,
+            "gameStatsFps": {
+              "samples": 2,
+              "median": 171,
+              "mean": 171,
+              "min": 163.9,
+              "max": 178.1
+            },
+            "gameStatsFrameMs": {
+              "samples": 2,
+              "median": 269.4,
+              "mean": 269.4,
+              "min": 212.6,
+              "max": 326.3
+            },
+            "drawCalls": {
+              "samples": 2,
+              "median": 93.5,
+              "mean": 93.5,
+              "min": 93,
+              "max": 94
+            },
+            "triangles": {
+              "samples": 2,
+              "median": 25048,
+              "mean": 25048,
+              "min": 24688,
+              "max": 25408
+            },
+            "gameStatsPresent": true,
+            "finalGameStats": {
+              "fps": 163.9,
+              "frameMs": 326.25,
+              "drawCalls": 94,
+              "triangles": 25408,
+              "entities": 31,
+              "crystals": 0,
+              "score": 0,
+              "errors": []
+            },
+            "network": {
+              "requests": [
+                {
+                  "path": "examples/showdown-three.html",
+                  "status": 200,
+                  "bytes": null
+                },
+                {
+                  "path": "examples/vendor/three.module.js",
+                  "status": 200,
+                  "bytes": null
+                },
+                {
+                  "path": "examples/vendor/three.core.js",
+                  "status": 200,
+                  "bytes": null
+                }
+              ],
+              "totalBytes": 0
+            }
+          },
+          {
+            "run": 3,
+            "url": "http://127.0.0.1:37511/examples/showdown-three.html?bench=1&seed=1234&quality=medium&post=off",
+            "ready": true,
+            "loadToReadyMs": 3980,
+            "screenshot": null,
+            "errors": [],
+            "consoleErrors": [],
+            "pageErrors": [],
+            "gameStatsErrors": [],
+            "frames": 2,
+            "lowSample": true,
+            "sampleWarning": "Only 2 frames in the measured window — FPS/draw-call figures are unreliable; rerun on a quiet machine or with --seconds larger.",
+            "measuredMs": 4700,
+            "fpsAvg": 0.4,
+            "fpsMedian": 0.4,
+            "fps1PercentLow": 0.3,
+            "frameMsMedian": 2349.9,
+            "frameMsP95": 3166.6,
+            "gameStatsFps": {
+              "samples": 3,
+              "median": 7.3,
+              "mean": 7.5,
+              "min": 7.3,
+              "max": 7.9
+            },
+            "gameStatsFrameMs": {
+              "samples": 3,
+              "median": 1028.7,
+              "mean": 1014.1,
+              "min": 984.9,
+              "max": 1028.7
+            },
+            "drawCalls": {
+              "samples": 3,
+              "median": 93,
+              "mean": 92.7,
+              "min": 91,
+              "max": 94
+            },
+            "triangles": {
+              "samples": 3,
+              "median": 24688,
+              "mean": 24917.3,
+              "min": 24656,
+              "max": 25408
+            },
+            "gameStatsPresent": true,
+            "finalGameStats": {
+              "fps": 7.3,
+              "frameMs": 1028.73,
+              "drawCalls": 91,
+              "triangles": 24656,
+              "entities": 31,
+              "crystals": 0,
+              "score": 0,
+              "errors": []
+            },
+            "network": {
+              "requests": [
+                {
+                  "path": "examples/showdown-three.html",
+                  "status": 200,
+                  "bytes": null
+                },
+                {
+                  "path": "examples/vendor/three.module.js",
+                  "status": 200,
+                  "bytes": null
+                },
+                {
+                  "path": "examples/vendor/three.core.js",
+                  "status": 200,
+                  "bytes": null
+                }
+              ],
+              "totalBytes": 0
+            }
+          }
+        ],
+        "median": {
+          "runsAttempted": 3,
+          "runsCompleted": 3,
+          "loadToReadyMs": 3980,
+          "fpsAvg": 0.4,
+          "fpsMedian": 0.4,
+          "fps1PercentLow": 0.3,
+          "frameMsMedian": 2349.9,
+          "frames": 1,
+          "drawCallsMedian": 93.5,
+          "trianglesMedian": 25048,
+          "networkBytes": 0,
+          "errors": 0
+        }
+      },
+      "medianRows": [
+        {
+          "metric": "Fair (post off, quality medium): average FPS (rAF deltas)",
+          "basis": "median of 3 run(s)",
+          "four": 0.8,
+          "three": 0.4,
+          "winner": "four"
+        },
+        {
+          "metric": "Fair (post off, quality medium): median FPS",
+          "basis": "median of 3 run(s)",
+          "four": 0.6,
+          "three": 0.4,
+          "winner": "four"
+        },
+        {
+          "metric": "Fair (post off, quality medium): 1% low FPS",
+          "basis": "median of 3 run(s)",
+          "four": 0.6,
+          "three": 0.3,
+          "winner": "four"
+        },
+        {
+          "metric": "Fair (post off, quality medium): draw calls / frame (median, engine-reported; lower = fewer submitted)",
+          "basis": "median of 3 run(s)",
+          "four": 271.5,
+          "three": 93.5,
+          "winner": "three"
+        },
+        {
+          "metric": "Fair (post off, quality medium): triangles / frame (median, engine-reported; lower = fewer submitted)",
+          "basis": "median of 3 run(s)",
+          "four": 85200,
+          "three": 25048,
+          "winner": "three"
+        },
+        {
+          "metric": "Fair (post off, quality medium): load-to-ready (ms)",
+          "basis": "median of 3 run(s)",
+          "four": 897,
+          "three": 3980,
+          "winner": "four"
+        },
+        {
+          "metric": "Fair (post off, quality medium): console/page errors",
+          "basis": "median of 3 run(s)",
+          "four": 0,
+          "three": 0,
+          "winner": "tie"
+        }
+      ]
+    }
+  },
+  "rows": [
+    {
+      "metric": "Showcase (post on, quality high): average FPS (rAF deltas)",
+      "basis": "median of 3 run(s)",
+      "four": 1.9,
+      "three": 0.4,
+      "winner": "four"
+    },
+    {
+      "metric": "Showcase (post on, quality high): median FPS",
+      "basis": "median of 3 run(s)",
+      "four": 1.9,
+      "three": 0.4,
+      "winner": "four"
+    },
+    {
+      "metric": "Showcase (post on, quality high): 1% low FPS",
+      "basis": "median of 3 run(s)",
+      "four": 1.9,
+      "three": 0.4,
+      "winner": "four"
+    },
+    {
+      "metric": "Showcase (post on, quality high): draw calls / frame (median, engine-reported; lower = fewer submitted)",
+      "basis": "median of 3 run(s)",
+      "four": 457.5,
+      "three": 104,
+      "winner": "three"
+    },
+    {
+      "metric": "Showcase (post on, quality high): triangles / frame (median, engine-reported; lower = fewer submitted)",
+      "basis": "median of 3 run(s)",
+      "four": 85271,
+      "three": 24884,
+      "winner": "three"
+    },
+    {
+      "metric": "Showcase (post on, quality high): load-to-ready (ms)",
+      "basis": "median of 3 run(s)",
+      "four": 1129,
+      "three": 3848,
+      "winner": "four"
+    },
+    {
+      "metric": "Showcase (post on, quality high): console/page errors",
+      "basis": "median of 3 run(s)",
+      "four": 0,
+      "three": 0,
+      "winner": "tie"
+    },
+    {
+      "metric": "Fair (post off, quality medium): average FPS (rAF deltas)",
+      "basis": "median of 3 run(s)",
+      "four": 0.8,
+      "three": 0.4,
+      "winner": "four"
+    },
+    {
+      "metric": "Fair (post off, quality medium): median FPS",
+      "basis": "median of 3 run(s)",
+      "four": 0.6,
+      "three": 0.4,
+      "winner": "four"
+    },
+    {
+      "metric": "Fair (post off, quality medium): 1% low FPS",
+      "basis": "median of 3 run(s)",
+      "four": 0.6,
+      "three": 0.3,
+      "winner": "four"
+    },
+    {
+      "metric": "Fair (post off, quality medium): draw calls / frame (median, engine-reported; lower = fewer submitted)",
+      "basis": "median of 3 run(s)",
+      "four": 271.5,
+      "three": 93.5,
+      "winner": "three"
+    },
+    {
+      "metric": "Fair (post off, quality medium): triangles / frame (median, engine-reported; lower = fewer submitted)",
+      "basis": "median of 3 run(s)",
+      "four": 85200,
+      "three": 25048,
+      "winner": "three"
+    },
+    {
+      "metric": "Fair (post off, quality medium): load-to-ready (ms)",
+      "basis": "median of 3 run(s)",
+      "four": 897,
+      "three": 3980,
+      "winner": "four"
+    },
+    {
+      "metric": "Fair (post off, quality medium): console/page errors",
+      "basis": "median of 3 run(s)",
+      "four": 0,
+      "three": 0,
+      "winner": "tie"
+    },
+    {
+      "metric": "Engine payload actually loaded (bytes)",
+      "basis": "exact file bytes",
+      "four": 697878,
+      "three": 2133699,
+      "winner": "four"
+    },
+    {
+      "metric": "Engine payload actually loaded, gzip (bytes)",
+      "basis": "exact file bytes, gzip level 9",
+      "four": 176620,
+      "three": 420158,
+      "winner": "four"
+    },
+    {
+      "metric": "Minified engine payload (bytes)",
+      "basis": "exact file bytes; no minified Three.js vendored",
+      "four": 411765,
+      "three": null,
+      "winner": "skipped"
+    }
+  ],
+  "warnings": [
+    "showcase/four run 1: Only 0 frames in the measured window — FPS/draw-call figures are unreliable; rerun on a quiet machine or with --seconds larger.",
+    "showcase/four run 2: Only 1 frames in the measured window — FPS/draw-call figures are unreliable; rerun on a quiet machine or with --seconds larger.",
+    "showcase/four run 3: Only 1 frames in the measured window — FPS/draw-call figures are unreliable; rerun on a quiet machine or with --seconds larger.",
+    "showcase/four: only 2/3 run(s) completed — median is low-sample.",
+    "showcase/three run 1: Only 1 frames in the measured window — FPS/draw-call figures are unreliable; rerun on a quiet machine or with --seconds larger.",
+    "showcase/three run 2: Only 1 frames in the measured window — FPS/draw-call figures are unreliable; rerun on a quiet machine or with --seconds larger.",
+    "showcase/three run 3: Only 0 frames in the measured window — FPS/draw-call figures are unreliable; rerun on a quiet machine or with --seconds larger.",
+    "showcase/three: only 2/3 run(s) completed — median is low-sample.",
+    "fair/four run 1: Only 3 frames in the measured window — FPS/draw-call figures are unreliable; rerun on a quiet machine or with --seconds larger.",
+    "fair/four run 2: Only 3 frames in the measured window — FPS/draw-call figures are unreliable; rerun on a quiet machine or with --seconds larger.",
+    "fair/four run 3: Only 3 frames in the measured window — FPS/draw-call figures are unreliable; rerun on a quiet machine or with --seconds larger.",
+    "fair/three run 1: Only 1 frames in the measured window — FPS/draw-call figures are unreliable; rerun on a quiet machine or with --seconds larger.",
+    "fair/three run 2: Only 1 frames in the measured window — FPS/draw-call figures are unreliable; rerun on a quiet machine or with --seconds larger.",
+    "fair/three run 3: Only 2 frames in the measured window — FPS/draw-call figures are unreliable; rerun on a quiet machine or with --seconds larger."
+  ]
+}

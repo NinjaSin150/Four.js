@@ -29,11 +29,3 @@ desktop.ini
 .env
 .env.local
 npm-debug.log*
-# vendored three.js r187 (fetched + checksum-pinned by scripts/fetch-vendor.mjs)
-examples/siege/vendor/
-
-# npm auth must never be committed
-.npmrc
-
-# rust build artifacts (the built dist/four_core.wasm IS committed)
-crates/*/target/

@@ -1,6 +1,6 @@
 # Four.js
 
-**Unreal-style 3D for the open web. One import. Zero dependencies. 132 kB — co-op multiplayer included.**
+**Unreal-style 3D for the open web. One import. Zero dependencies. Co-op multiplayer, a Rust/Wasm speed core, automatic WebGPU->WebGL2 backends and drop-in Three.js migration.**
 
 Four.js is a WebGL2 game engine with Blender DNA: PBR materials, Lumen-style bounce lighting,
 Nanite-style auto-LOD, ACES filmic tone mapping, screen-space reflections, SSAO, volumetric fog,
@@ -8,12 +8,12 @@ HDR bloom, deterministic physics, pooled particles, procedural audio and **zero-
 multiplayer** — in a single ES module.
 
 ```bash
-npm install four.js
+npm install @ninjasin150/four.js
 ```
 
 ```html
 <script type="module">
-  import { create } from 'https://unpkg.com/four.js@1.1.0/dist/four.js';
+  import { create } from 'https://unpkg.com/@ninjasin150/four.js@1.3.0/dist/four.js';
 
   const app = create('#stage', { demo: 'neon', quality: 'high' });
   app.onFrame((dt) => {
@@ -24,7 +24,7 @@ npm install four.js
 
 ```html
 <!-- Classic script, no build step -->
-<script src="https://cdn.jsdelivr.net/npm/four.js@1.1.0/dist/four.global.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@ninjasin150/four.js@1.3.0/dist/four.global.js"></script>
 <script>
   const app = FOUR.create('#stage', { demo: 'arena' });
 </script>
@@ -35,6 +35,65 @@ npm install four.js
 `setQuality()`, `capture()` and `dispose()`.
 
 ---
+
+## One-line Three.js migration (new in v1.3.0)
+
+Already have a three.js site? Switch one import — the whole thing runs on four.js:
+
+```js
+// before
+import * as THREE from 'three';
+// after — WebGLRenderer, PerspectiveCamera, OrbitControls, Scene, geometry, lights:
+import { createThreeShim } from '@ninjasin150/four.js/three-compat';
+const THREE = createThreeShim();
+```
+
+Or convert a live three scene into native four.js entities (no `three` dependency,
+duck-typed — real three, GLTF trees and shim trees all work):
+
+```js
+import { importThreeScene, syncThreeScene } from '@ninjasin150/four.js';
+const { scene, map, report } = importThreeScene(threeScene);   // meshes, materials, lights, fog, cameras, instances
+syncThreeScene(threeScene, { scene, map, report });            // live: transforms, add/remove
+console.log(report); // { meshes, lights, cameras, instanced, skipped[], warnings[] }
+```
+
+Migrate files on disk: `node scripts/four-migrate.mjs ./app.js -o migrated/`.
+`GLTFLoader` ships with an embedded-buffer `.gltf` parser; pass your real loader via
+`createThreeShim({ GLTFLoader: RealGLTFLoader })` for `.glb`/external buffers.
+
+## WebGPU first, WebGL2 always (new in v1.3.0)
+
+```js
+const app = create('#stage');                     // backend: 'auto' (default)
+console.log(app.backend);                         // 'webgpu' or 'webgl2' — decided at runtime
+const app2 = create('#stage', { backend: 'webgl2' }); // never touches WebGPU
+```
+
+When `navigator.gpu` exists, four.js boots a real WGSL pipeline (PBR + sky + MSAA + ACES);
+any failure falls back to WebGL2 silently — the constructor never throws, the API never
+changes, and both backends consume the exact same scene graph.
+
+## Wasm speed core (new in v1.3.0)
+
+A 2.9 kB Rust core (`crates/four-wasm`, fat LTO) shares its linear memory with JS as
+Float32Array/Float64Array views and runs the hot paths: batched mat4 multiplies (~3x),
+batch transforms, and the physics integration loop (~2.5x in fast mode). Default mode is
+**bit-identical** to the pure-JS path (it imports `Math.exp`/`Math.hypot`), so replays and
+lockstep netcode stay deterministic whether or not wasm loads. If the binary is missing,
+everything silently runs in JS — zero API change.
+
+```js
+import { wasmStatus } from '@ninjasin150/four.js';
+console.log(wasmStatus()); // { enabled: true, abi: 1, version: '1.3', exact: true, memoryMB: 1.06 }
+```
+
+## Collision fixes (v1.3.0)
+
+- Sphere-vs-box contact normals followed the wrong convention — bodies sank ~0.2 m into
+  walls and jittered instead of resting. Fixed: spheres rest exactly on surfaces and sleep.
+- New opt-in `ccd: true` body flag sweeps fast bodies per tick — a 40 m/s sphere can no
+  longer tunnel through a 0.3 m wall. The SIEGE demo's boulder uses it.
 
 ## Why Four.js
 
@@ -106,7 +165,7 @@ netcode, four swappable transports, deterministic fixed-step simulation — and 
 two browser tabs with **no server at all**:
 
 ```js
-import { create, InputManager, NetSession, BroadcastChannelTransport, CoOpGame } from 'four.js';
+import { create, InputManager, NetSession, BroadcastChannelTransport, CoOpGame } from '@ninjasin150/four.js';
 
 const app = create('#stage', { fixedStep: 60 });          // fixed 60 Hz sim = deterministic netcode
 const net = new NetSession({ transport: new BroadcastChannelTransport('my-game') });
@@ -141,7 +200,7 @@ yourself.
 Ten lines from empty page to a physical, lit scene:
 
 ```js
-import { create } from 'four.js';
+import { create } from '@ninjasin150/four.js';
 
 const app = create('#stage', { quality: 'high' });
 
@@ -187,7 +246,7 @@ The engine ships with a headless `.blend` → `.glb` converter that drives Blend
 `bpy` core:
 
 ```bash
-blender --background --python node_modules/four.js/dist/converter/convert.py -- input.blend output.glb
+blender --background --python node_modules/@ninjasin150/four.js/dist/converter/convert.py -- input.blend output.glb
 ```
 
 Missing or corrupted assets fall back to a clean placeholder material with a warning — never a
@@ -204,6 +263,9 @@ crash. The converter is an optional external tool; the engine itself has no Blen
 | [Neon Drift — Four.js](examples/game-four.html) | Complete endless runner, 180 lines |
 | [Neon Drift — Three.js](examples/game-three.html) | Same game, 232 lines |
 | [Crystal Rush Co-Op](examples/game-coop.html) | Two-tab multiplayer, bots, chat — new in v1.1.0 |
+| [SIEGE — the fair fight](examples/siege/compare.html) | Deterministic catapult duel, both engines — new in v1.2.0 |
+| [Three-compat demo](examples/three-compat-demo.html) | Three.js code running on four.js — new in v1.3.0 |
+| [WebGPU fallback](examples/webgpu-fallback.html) | Live backend selection demo — new in v1.3.0 |
 | [Benchmark](examples/benchmark.html) | Measured comparison table |
 
 Run them locally:
@@ -225,7 +287,11 @@ src/            engine source (ES modules)
   scene.js      scene graph, GI probes, disposal
   shaders.js    GLSL ES 3.00 library
   renderer.js   WebGL2 forward+ pipeline, post stack, recovery
-  physics.js    rigid bodies, impulses, triggers, raycasts
+  webgpu.js     WebGPU backend (auto-selected, WebGL2 fallback)
+  wasm.js       Wasm speed core loader (shared-memory kernels)
+  three-import.js  Three.js scene importer (duck-typed, zero-dep)
+  three-shim.js    THREE-shaped drop-in shim namespace
+  physics.js    rigid bodies, impulses, triggers, raycasts, CCD
   particles.js  pooled GPU-instanced particles
   audio.js      procedural WebAudio SFX and music
   input.js      keyboard + gamepad + touch, netcode-ready snapshots
@@ -234,20 +300,22 @@ src/            engine source (ES modules)
   engine.js     loop, camera, presets, dynamic resolution, fixed timestep
   demos.js      the four showcase scenes
   converter/    Blender .blend → .glb pipeline
-dist/           four.js, four.min.js, four.global.js, four.d.ts
-examples/       live showcases, twin game, co-op game, benchmark
-tests/          unit + net + co-op + two-tab browser + 10-stage torture gauntlet
+crates/         four-wasm — Rust speed core (no_std, fat LTO)
+dist/           four.js, four.min.js, four.global.js, four.d.ts, three-compat.js, four_core.wasm
+examples/       live showcases, twin game, co-op game, SIEGE duel, benchmark
+tests/          unit + net + co-op + wasm + webgpu + three-migration + torture gauntlet
 mcp/            fourjs-mcp stdio server
-scripts/        build, screenshots, benchmark, video
+scripts/        build, wasm build, screenshots, benchmark, video pipeline, three.js migrator
 docs/           benchmark results
 ```
 
 ## Testing
 
 ```bash
+npm run test:node   # unit + graph + netcode + co-op + wasm + webgpu + three suites (headless)
 npm test            # 10-stage torture gauntlet, fails on any console error
-npm run test:node   # unit + netcode + co-op suites (headless, 96 checks)
 node tests/coop-browser.mjs  # two-tab multiplayer integration test (Playwright)
+npm run bench:wasm  # wasm bit-parity + speed benchmarks
 npm run bench       # regenerate docs/benchmark.json
 npm run shots       # regenerate example screenshots
 ```
@@ -265,7 +333,7 @@ definitions. `mcp/server.js` exposes `get_fourjs_docs`, `list_blender_presets`,
 ```json
 {
   "mcpServers": {
-    "fourjs": { "command": "node", "args": ["node_modules/four.js/mcp/server.js"] }
+    "fourjs": { "command": "node", "args": ["node_modules/@ninjasin150/four.js/mcp/server.js"] }
   }
 }
 ```
@@ -282,5 +350,7 @@ are available at https://www.blender.org/about/license/.
 
 ## Status
 
-v1.1.0 — co-op multiplayer, gamepad/touch input, fixed-timestep determinism. 96 headless checks,
-12 two-tab browser checks and the 10/10 torture gauntlet all green, zero console errors.
+v1.3.0 — Rust/Wasm speed core, WebGPU→WebGL2 auto backends, drop-in Three.js migration, swept-CCD
+collisions. 36 unit + 28 graph + 33 net + 33 co-op + 12 wasm + 22 webgpu + 52 three-migration
+headless checks, 12 two-tab browser checks and the 10/10 torture gauntlet all green, zero console
+errors. Published on npm as [`@ninjasin150/four.js`](https://www.npmjs.com/package/@ninjasin150/four.js).

@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Rendering
+- Optional WebGPU rendering keeps scene color in linear `rgba16float` HDR through
+  a lazy half-resolution bright-pass + separable blur bloom chain, then applies
+  ACES once in the final composite. `render()` accepts `bloom`, `bloomStrength`,
+  `bloomThreshold`, and `exposure`; `bloom: false` skips bloom targets and passes.
+- WebGPU now deforms rigged meshes on the GPU using up to 64 live bone matrices
+  and four influences per vertex, including GLB world-space skinning. Import the
+  optional renderer from `four.js/webgpu`; the standard `create()` engine remains WebGL2.
+
 ## 1.1.0 — Co-op Max (2026-12-10)
 
 The zero-server multiplayer release. Everything ships in the same single ES module.

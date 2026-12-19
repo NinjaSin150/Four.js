@@ -10,8 +10,6 @@ jobs:
         with:
           node-version: 20
           cache: npm
-      - run: npm install
+      - run: npm ci
       - run: npx playwright install --with-deps chromium
-      - run: npm run build
-      - run: npm run test:unit
-      - run: npm test
+      - run: npm run test:all

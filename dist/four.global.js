@@ -973,16 +973,29 @@ var Four = (() => {
       uv[i * 2] = num(uvs?.[i * 2], 0, -1e6, 1e6);
       uv[i * 2 + 1] = num(uvs?.[i * 2 + 1], 0, -1e6, 1e6);
     }
-    const cleanIdx = [];
     const srcIdx = indices || [];
-    for (let i = 0; i + 2 < Math.min(srcIdx.length || 0, MAX_VERTS * 3); i += 3) {
+    const indexLimit = Math.min(srcIdx.length || 0, MAX_VERTS * 3);
+    const validTriangle = (i) => {
       const a = srcIdx[i], b = srcIdx[i + 1], c = srcIdx[i + 2];
-      if (!Number.isInteger(a) || !Number.isInteger(b) || !Number.isInteger(c)) continue;
-      if (a < 0 || b < 0 || c < 0 || a >= vCount || b >= vCount || c >= vCount) continue;
-      if (a === b || b === c || a === c) continue;
-      cleanIdx.push(a, b, c);
+      if (!Number.isInteger(a) || !Number.isInteger(b) || !Number.isInteger(c)) return false;
+      if (a < 0 || b < 0 || c < 0 || a >= vCount || b >= vCount || c >= vCount) return false;
+      if (a === b || b === c || a === c) return false;
+      const ax = pos[a * 3], ay = pos[a * 3 + 1], az = pos[a * 3 + 2];
+      const abx = pos[b * 3] - ax, aby = pos[b * 3 + 1] - ay, abz = pos[b * 3 + 2] - az;
+      const acx = pos[c * 3] - ax, acy = pos[c * 3 + 1] - ay, acz = pos[c * 3 + 2] - az;
+      const nx = aby * acz - abz * acy, ny = abz * acx - abx * acz, nz = abx * acy - aby * acx;
+      return nx !== 0 || ny !== 0 || nz !== 0;
+    };
+    let cleanCount = 0;
+    for (let i = 0; i + 2 < indexLimit; i += 3) if (validTriangle(i)) cleanCount += 3;
+    const idx = vCount > 65535 ? new Uint32Array(cleanCount) : new Uint16Array(cleanCount);
+    let write = 0;
+    for (let i = 0; i + 2 < indexLimit; i += 3) {
+      if (!validTriangle(i)) continue;
+      idx[write++] = srcIdx[i];
+      idx[write++] = srcIdx[i + 1];
+      idx[write++] = srcIdx[i + 2];
     }
-    const idx = vCount > 65535 ? new Uint32Array(cleanIdx) : new Uint16Array(cleanIdx);
     const aabb = vCount ? [[x0, y0, z0], [x1, y1, z1]] : [[0, 0, 0], [0, 0, 0]];
     const out = { positions: pos, normals: nor, uvs: uv, indices: idx, aabb, lods: null };
     if (skin && hasSkin({ positions: pos, skinIndices: skin.skinIndices, skinWeights: skin.skinWeights })) {
@@ -4187,7 +4200,8 @@ var Four = (() => {
           }
           this._trackEntries = Object.entries(this.tracks);
           const d = num(o.duration, NaN);
-          this.duration = Math.min(86400, Number.isFinite(d) && d > 0 ? d : maxTime);
+          const requestedDuration = Number.isFinite(d) && d > 0 ? d : 0;
+          this.duration = Math.min(86400, Math.max(maxTime, requestedDuration));
           this.events = [];
           if (Array.isArray(o.events)) {
             for (const e of o.events.slice(0, MAX_EVENTS)) {
@@ -5421,6 +5435,19 @@ var Four = (() => {
         worldMatrix: identity16()
       };
     });
+    const usedTrackNames = /* @__PURE__ */ new Set();
+    const nextTrackSuffix = /* @__PURE__ */ new Map();
+    for (const node of nodes) {
+      let trackName = node.name;
+      if (usedTrackNames.has(trackName)) {
+        let suffix = nextTrackSuffix.get(node.name) || 1;
+        while (usedTrackNames.has(`${node.name}.${suffix}`)) suffix++;
+        trackName = `${node.name}.${suffix}`;
+        nextTrackSuffix.set(node.name, suffix + 1);
+      } else nextTrackSuffix.set(node.name, 1);
+      node.trackName = trackName;
+      usedTrackNames.add(trackName);
+    }
     for (const node of nodes) {
       node.children = node.children.filter((c) => {
         if (!nodes[c]) {
@@ -5488,27 +5515,48 @@ var Four = (() => {
           ibm = acc.data instanceof Float32Array ? acc.data : Float32Array.from(acc.data);
         }
         const jointSlot = new Map(joints.map((nodeIndex, slot) => [nodeIndex, slot]));
-        const seenNames = /* @__PURE__ */ new Map();
+        const usedBoneNames = /* @__PURE__ */ new Set();
         const bones = joints.map((nodeIndex, slot) => {
           const node = nodes[nodeIndex];
           if (!node) warn4(`skin ${skinIndex}: joint node ${nodeIndex} does not exist; bone ${slot} is a placeholder`);
-          let name = node?.name || `bone_${slot}`;
-          if (seenNames.has(name)) {
-            const n2 = seenNames.get(name) + 1;
-            seenNames.set(name, n2);
-            warn4(`skin ${skinIndex}: duplicate bone name "${name}" renamed to "${name}.${n2}"`);
-            name = `${name}.${n2}`;
-          } else seenNames.set(name, 0);
-          const parentSlot = node && jointSlot.has(node.parent) ? jointSlot.get(node.parent) : -1;
+          let name = node?.trackName || `bone_${slot}`;
+          if (usedBoneNames.has(name)) {
+            const baseName = name;
+            let suffix = 1;
+            while (usedBoneNames.has(`${baseName}.${suffix}`)) suffix++;
+            name = `${baseName}.${suffix}`;
+            warn4(`skin ${skinIndex}: duplicate joint node ${nodeIndex} renamed to "${name}"`);
+          }
+          usedBoneNames.add(name);
+          let ancestor = node?.parent ?? -1;
+          const seenAncestors = /* @__PURE__ */ new Set();
+          while (ancestor >= 0 && ancestor < nodes.length && !seenAncestors.has(ancestor) && !jointSlot.has(ancestor)) {
+            seenAncestors.add(ancestor);
+            ancestor = nodes[ancestor]?.parent ?? -1;
+          }
+          const parentSlot = ancestor >= 0 && jointSlot.has(ancestor) ? jointSlot.get(ancestor) : -1;
+          let jointTransform = node?.worldMatrix || identity16();
+          if (node && parentSlot >= 0) {
+            const parentNode = nodes[joints[parentSlot]];
+            const pm = parentNode?.worldMatrix;
+            const det = pm ? pm[0] * (pm[5] * pm[10] - pm[6] * pm[9]) - pm[4] * (pm[1] * pm[10] - pm[2] * pm[9]) + pm[8] * (pm[1] * pm[6] - pm[2] * pm[5]) : 0;
+            if (pm && Number.isFinite(det) && Math.abs(det) > 1e-12) {
+              jointTransform = m4.mul(M4(), m4.invert(M4(), pm), node.worldMatrix);
+            } else {
+              warn4(`skin ${skinIndex}: cannot invert parent transform for joint "${name}"; using its local transform`);
+              jointTransform = node.localMatrix;
+            }
+          }
+          const jointTRS = decomposeMatrix(jointTransform);
           return {
             name,
             parent: parentSlot,
             parentName: null,
             // filled below once names settle
             nodeIndex,
-            position: node ? [...node.position] : [0, 0, 0],
-            rotation: node ? [...node.rotation] : [0, 0, 0, 1],
-            scale: node ? [...node.scale] : [1, 1, 1],
+            position: jointTRS.position,
+            rotation: jointTRS.rotation,
+            scale: jointTRS.scale,
             inverseBindMatrix: ibm && slot * 16 + 16 <= ibm.length ? ibm.slice(slot * 16, slot * 16 + 16) : identity16()
           };
         });
@@ -5527,6 +5575,7 @@ var Four = (() => {
             throw firstError;
           }
         }
+        rig.gltfWorldSpace = true;
         if (Array.isArray(rig.warnings)) {
           for (const w of rig.warnings) warn4(`rig "${rigName}": ${w}`);
         }
@@ -5539,7 +5588,7 @@ var Four = (() => {
     });
     const jsonMeshes = Array.isArray(json.meshes) ? json.meshes.slice(0, MAX_MESHES) : [];
     const meshes = [];
-    function parsePrimitive(prim, label) {
+    function parsePrimitive(prim, label, jointCount = null) {
       const attrs = prim?.attributes || {};
       if (attrs.POSITION === void 0) throw new Error(`${label}: primitive has no POSITION attribute`);
       const pos = readFloats(attrs.POSITION, 3, `${label} POSITION`);
@@ -5644,8 +5693,18 @@ var Four = (() => {
               throw new Error(`skin attribute count mismatch (joints ${j.count}, weights ${w.count}, vertices ${vertexCount})`);
             }
             const skinIndices = new Uint16Array(vertexCount * 4);
-            for (let i = 0; i < skinIndices.length; i++) skinIndices[i] = clamp(Math.round(num(j.data[i])), 0, 65535);
             const skinWeights = new Float32Array(w.data);
+            let invalidJointRefs = 0;
+            for (let i = 0; i < skinIndices.length; i++) {
+              const joint = clamp(Math.round(num(j.data[i])), 0, 65535);
+              const invalid = Number.isInteger(jointCount) && jointCount > 0 && joint >= jointCount;
+              skinIndices[i] = invalid ? 0 : joint;
+              if (invalid && Number.isFinite(skinWeights[i]) && skinWeights[i] > 0) {
+                skinWeights[i] = 0;
+                invalidJointRefs++;
+              }
+            }
+            if (invalidJointRefs) warn4(`${label}: dropped ${invalidJointRefs} skin influence(s) outside the active joint palette`);
             for (let v = 0; v < vertexCount; v++) {
               const o = v * 4;
               let sum = 0;
@@ -5656,6 +5715,7 @@ var Four = (() => {
               if (sum > 1e-8) {
                 for (let k = 0; k < 4; k++) skinWeights[o + k] /= sum;
               } else {
+                skinIndices[o] = 0;
                 skinWeights[o] = 1;
                 skinWeights[o + 1] = skinWeights[o + 2] = skinWeights[o + 3] = 0;
               }
@@ -5730,7 +5790,8 @@ var Four = (() => {
         try {
           const geometry = parsePrimitive(
             { ...prim, _weights: node?.weights ?? meshDef.weights },
-            label
+            label,
+            rig?.bones?.length ?? null
           );
           meshes.push({
             name: label,
@@ -5844,10 +5905,11 @@ var Four = (() => {
           } else {
             for (let i = 0; i < out.length; i++) if (!Number.isFinite(out[i])) out[i] = path === "scale" ? 1 : 0;
           }
-          let track = Object.prototype.hasOwnProperty.call(tracks, node.name) ? tracks[node.name] : null;
+          const trackName = node.trackName || node.name;
+          let track = Object.prototype.hasOwnProperty.call(tracks, trackName) ? tracks[trackName] : null;
           if (!track) {
             track = { times, interpolations: {}, timesByField: {} };
-            setOwn2(tracks, node.name, track);
+            setOwn2(tracks, trackName, track);
           }
           if (track[field]) warn4(`animation "${name}": duplicate ${path} channel for "${node.name}"; keeping the last`);
           const sameTimes = times.length === track.times.length && times.every((t, i) => Math.abs(t - track.times[i]) < 1e-6);
@@ -5973,17 +6035,49 @@ var Four = (() => {
     result.animator = result.rig ? new Animator(result.rig, result.clips) : null;
     result.entities = [];
     if (!scene) return result;
+    const nodePivots = /* @__PURE__ */ new Map();
+    const ensureNodePivot = (nodeIndex) => {
+      const nodes = result.nodes || [];
+      if (!Number.isInteger(nodeIndex) || nodeIndex < 0 || nodeIndex >= nodes.length) return null;
+      const chain = [];
+      const seen = /* @__PURE__ */ new Set();
+      let index = nodeIndex;
+      while (index >= 0 && index < nodes.length && !nodePivots.has(index) && !seen.has(index)) {
+        seen.add(index);
+        chain.push(nodes[index]);
+        index = nodes[index].parent;
+      }
+      let parent = nodePivots.get(index) || null;
+      for (let i = chain.length - 1; i >= 0; i--) {
+        const node = chain[i];
+        parent = scene.add({
+          name: `${node.name} (glTF node)`,
+          position: node.position,
+          rotation: node.rotation,
+          scale: node.scale,
+          parent: parent?.id ?? null
+        });
+        nodePivots.set(node.index, parent);
+      }
+      return nodePivots.get(nodeIndex) || null;
+    };
     for (const mesh of (result.meshes || []).slice(0, MAX_MESHES)) {
       try {
+        const pivot = ensureNodePivot(mesh.nodeIndex);
+        const position = pivot ? [0, 0, 0] : mesh.position;
+        const rotation = pivot ? [0, 0, 0, 1] : mesh.rotation;
+        const scale = pivot ? [1, 1, 1] : mesh.scale;
         const props = {
           name: mesh.name,
-          position: mesh.position,
-          rotation: mesh.rotation,
-          scale: mesh.scale,
+          position,
+          rotation,
+          scale,
+          parent: pivot?.id ?? null,
           mesh: { geo: mesh.geometry, material: mesh.material }
         };
-        const e = engine?.spawn ? engine.spawn({ geo: mesh.geometry, material: mesh.material, position: mesh.position, rotation: mesh.rotation, scale: mesh.scale, name: mesh.name, lod: false }) : scene.add(props);
+        const e = engine?.spawn ? engine.spawn({ geo: mesh.geometry, material: mesh.material, position, rotation, scale, name: mesh.name, lod: false }) : scene.add(props);
         if (e && typeof e === "object") {
+          if (pivot && engine?.spawn) e.parent = pivot.id;
           if (mesh.rig) e.rig = mesh.rig;
           if (result.animator) e.animator = result.animator;
           result.entities.push(e);
@@ -9260,7 +9354,9 @@ var Four = (() => {
     rng2.int = (min = 0, max = 1) => {
       const a = Math.ceil(fin4(min)), b = Math.floor(fin4(max, 1));
       if (b < a) return a;
-      const r = a * (1 - rng2()) + b * rng2();
+      const t = rng2();
+      const span = b - a;
+      const r = Number.isSafeInteger(span) && span < Number.MAX_SAFE_INTEGER ? a + Math.floor(t * (span + 1)) : Math.floor(a * (1 - t) + b * t);
       return Number.isFinite(r) ? Math.min(b, Math.max(a, Math.floor(r))) : a;
     };
     rng2.pick = (arr) => Array.isArray(arr) && arr.length ? arr[Math.floor(rng2() * arr.length)] : void 0;
@@ -10954,6 +11050,8 @@ void main(){ frag = vColor; }`;
   init_geometry();
   init_materials();
   var MAX_LIGHTS = 8;
+  var IDENTITY_MAT4 = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+  var IDENTITY_MAT3 = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
   var SHADER_TIME_PERIOD = 400 * Math.PI;
   function shaderTime(t) {
     if (!Number.isFinite(t)) return 0;
@@ -12197,6 +12295,7 @@ void main(){
      *  AABB would falsely cull limbs swung outside it. */
     _cullAABB(scene, e) {
       const rig = e.rig || e.mesh?.rig || null;
+      if (rig?.gltfWorldSpace === true && hasSkin(e.mesh?.geo)) return null;
       const b = rig?.bounds;
       let lo, hi;
       if (b && b.min && b.max && [b.min[0], b.min[1], b.min[2], b.max[0], b.max[1], b.max[2]].every(Number.isFinite)) {
@@ -12429,12 +12528,13 @@ void main(){
       }
       let frontCW = false;
       for (const e of singles) {
-        const mirrored = isMirrored(e.world);
+        const worldSpaceSkin = hasSkin(e.mesh.geo) && this._rigOf(e)?.gltfWorldSpace === true;
+        const mirrored = worldSpaceSkin ? false : isMirrored(e.world);
         if (mirrored !== frontCW) {
           gl.frontFace(mirrored ? gl.CW : gl.CCW);
           frontCW = mirrored;
         }
-        this._um4(this.pDepth, "uModel", e.world);
+        this._um4(this.pDepth, "uModel", worldSpaceSkin ? IDENTITY_MAT4 : e.world);
         this._setSkin(this.pDepth, e, e.mesh.geo);
         const entry = this._geo(e.mesh.geo);
         if (!entry) continue;
@@ -12695,6 +12795,7 @@ void main(){
         const mesh = e.mesh, mat = mesh.material || {};
         let g = this._lodGeo(e, mesh.geo, camPos, state);
         if (mat.flat) g = this._flatGeo(g);
+        const worldSpaceSkin = hasSkin(g) && this._rigOf(e)?.gltfWorldSpace === true;
         const entry = this._geo(g);
         if (!entry) return;
         const wantCullOff = isDoubleSided(mat);
@@ -12703,7 +12804,7 @@ void main(){
           else gl.enable(gl.CULL_FACE);
           cullOff = wantCullOff;
         }
-        const mirrored = isMirrored(e.world);
+        const mirrored = worldSpaceSkin ? false : isMirrored(e.world);
         if (mirrored !== frontCW) {
           gl.frontFace(mirrored ? gl.CW : gl.CCW);
           frontCW = mirrored;
@@ -12730,9 +12831,10 @@ void main(){
         const prog = useFast ? progFast : progFull;
         if (!this._meshIsFallback) {
           useProg(prog, useFast ? "fast" : "full");
-          this._um4(prog, "uModel", e.world);
+          this._um4(prog, "uModel", worldSpaceSkin ? IDENTITY_MAT4 : e.world);
           if (!useFast) this._setSkin(prog, e, g);
-          normalMatrix(e.world, nmScratch);
+          if (worldSpaceSkin) nmScratch.set(IDENTITY_MAT3);
+          else normalMatrix(e.world, nmScratch);
           this._um3(prog, "uNormalMat", nmScratch);
           this._u3(prog, "uMatColor", matColor);
           this._u1(prog, "uMetallic", num(mat.metallic, 0, 0, 1));
@@ -12770,7 +12872,7 @@ void main(){
           this.stats.tris += entry.count / 3;
         } else {
           useProg(prog, "fallback");
-          this._um4(prog, "uModel", e.world);
+          this._um4(prog, "uModel", worldSpaceSkin ? IDENTITY_MAT4 : e.world);
           this._setSkin(prog, e, g);
           this._u3(prog, "uMatColor", matColor);
           this._uploadProcedural(prog, mat);
@@ -14005,11 +14107,17 @@ void main(){
     });
   }
   var posVec = (v) => vec3(v, [0, 0, 0], -1e6, 1e6);
+  function updateLocalMatrix(entity, parentWorld) {
+    if (parentWorld) entity._localMatrixOverride = null;
+    if (!parentWorld && entity._localMatrixOverride) entity.local.set(entity._localMatrixOverride);
+    else m4.fromTRS(entity.local, entity.position, entity.rotation, entity.scale);
+  }
   var Entity = class {
     constructor(propsIn = {}) {
       const props = propsIn && typeof propsIn === "object" ? propsIn : {};
       this.id = NEXT_ID++;
       this.name = typeof props.name === "string" && props.name ? props.name.slice(0, 200) : "Entity";
+      this._localMatrixOverride = null;
       this.parent = props.parent ?? null;
       this.position = posVec(props.position);
       this.rotation = quatNorm(props.rotation, [0, 0, 0, 1]);
@@ -14033,7 +14141,17 @@ void main(){
         };
       }
     }
+    get parent() {
+      return this._parent;
+    }
+    set parent(v) {
+      if (v === this._parent) return;
+      this._parent = v;
+      this._localMatrixOverride = null;
+      this._dirty = true;
+    }
     set position(v) {
+      this._localMatrixOverride = null;
       this._position = posVec(v);
       this._dirty = true;
     }
@@ -14041,6 +14159,7 @@ void main(){
       return this._position;
     }
     set rotation(v) {
+      this._localMatrixOverride = null;
       this._rotation = quatNorm(v, [0, 0, 0, 1]);
       this._dirty = true;
     }
@@ -14048,6 +14167,7 @@ void main(){
       return this._rotation;
     }
     set scale(v) {
+      this._localMatrixOverride = null;
       this._scale = scaleVec(v);
       this._dirty = true;
     }
@@ -14246,8 +14366,14 @@ void main(){
       const id = idOrEntity && typeof idOrEntity === "object" ? idOrEntity.id : idOrEntity;
       const e = this.entities.get(id);
       if (!e) return false;
+      this.evaluate();
       for (const c of this.entities.values()) {
-        if (c.parent === id) c.parent = null;
+        if (c.parent === id) {
+          const world = new Float32Array(c.world);
+          c.parent = null;
+          c._localMatrixOverride = world;
+          c._dirty = true;
+        }
       }
       if (e.collection) this.collections.get(e.collection)?._members.delete(id);
       this.constraints = this.constraints.filter((c) => c.entityId !== id);
@@ -14492,7 +14618,7 @@ void main(){
           visited.add(e.id);
           const dirty = frame.parentDirty || e._dirty;
           if (dirty) {
-            m4.fromTRS(e.local, e.position, e.rotation, e.scale);
+            updateLocalMatrix(e, frame.parentWorld);
             if (frame.parentWorld) m4.mul(e.world, frame.parentWorld, e.local);
             else e.world.set(e.local);
             e._dirty = false;
@@ -14527,7 +14653,7 @@ void main(){
         }
         if (path.has(e.id)) continue;
         path.add(e.id);
-        m4.fromTRS(e.local, e.position, e.rotation, e.scale);
+        updateLocalMatrix(e, frame.parentWorld);
         if (frame.parentWorld) m4.mul(e.world, frame.parentWorld, e.local);
         else e.world.set(e.local);
         e._dirty = false;
@@ -14594,6 +14720,7 @@ void main(){
   var len3 = (v) => Math.hypot(v[0], v[1], v[2]);
   var finite = (v, d) => Number.isFinite(v) ? v : d;
   var MAX_COORD = 1e7;
+  var MAX_SUBSTEPS = 128;
   var clampMag = (v) => v < -MAX_COORD ? -MAX_COORD : v > MAX_COORD ? MAX_COORD : v;
   var vec32 = (v, d = [0, 0, 0]) => {
     const src = v && typeof v === "object" && !Array.isArray(v) && !ArrayBuffer.isView(v) && ("x" in v || "y" in v || "z" in v) ? [v.x, v.y, v.z] : v;
@@ -14931,7 +15058,7 @@ void main(){
           const minExtent = Math.min(_ext[0], _ext[1], _ext[2]);
           const disp = (len3(b.vel) + gMag * dt) * dt;
           if (minExtent > 0 && disp > 2 * minExtent) {
-            sub2 = Math.max(sub2, Math.min(32, Math.ceil(disp / (2 * minExtent))));
+            sub2 = Math.max(sub2, Math.min(MAX_SUBSTEPS, Math.ceil(disp / (2 * minExtent))));
           }
         }
       }

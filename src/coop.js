@@ -61,9 +61,9 @@ export class PlayerRig {
   }
 
   /** axes: [x, y] (x right, y screen-down = +z world), dt in seconds. */
-  move(axes, dt) {
+  move(axes, dt, boosting = false) {
     const [ax, ay] = axes;
-    const speed = (this.game.speed || 8) * (this.game.boosting ? 1.6 : 1);
+    const speed = (this.game.speed || 8) * (boosting ? 1.6 : 1);
     const l = Math.hypot(ax, ay);
     if (l > 0.01) {
       const nx = ax / l, ny = ay / l;
@@ -309,11 +309,12 @@ export class CoOpGame {
     // --- gather inputs per player ---
     for (const rig of this.players) {
       let axes = null;
+      let boosting = false;
       if (rig.kind === 'local') {
         if (rig.input) {
           const [ax, ay] = rig.input.axis();
           axes = [ax, ay];          // screen space: y already +down; move() maps -y to -z
-          if (rig.input.down && rig.input.down('boost')) this.boosting = true;
+          boosting = !!(rig.input.down && rig.input.down('boost'));
         } else axes = [0, 0];
       } else if (rig.kind === 'bot') {
         axes = this._botBrain(rig, dt);
@@ -323,15 +324,16 @@ export class CoOpGame {
           if (inp) {
             const x = (inp.x | 0) / 127, y = (inp.y | 0) / 127;
             axes = [x, y];
-            if ((inp.b | 0) & 32) this.boosting = true;
+            boosting = !!((inp.b | 0) & 32);
           } else axes = [0, 0];
         }
       }
+      if (boosting) this.boosting = true;
       // clients push their local input to the host every tick (rate-limited by the session)
       if (this.net && !this.net.isHost && rig.kind === 'local' && rig.input) {
         this.net.sendInput(rig.input.snapshot(this.tickCount));
       }
-      if (axes && (rig.kind !== 'remote' || this.net?.isHost) && rig._respawnT <= 0) rig.move(axes, dt);
+      if (axes && (rig.kind !== 'remote' || this.net?.isHost) && rig._respawnT <= 0) rig.move(axes, dt, boosting);
       if (this._respawnCheck(rig, dt)) continue;
     }
 

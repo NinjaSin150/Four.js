@@ -12,6 +12,7 @@ const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
 const len3 = (v) => Math.hypot(v[0], v[1], v[2]);
 const finite = (v, d) => (Number.isFinite(v) ? v : d);
 const MAX_COORD = 1e7;
+const MAX_SUBSTEPS = 128;
 const clampMag = (v) => (v < -MAX_COORD ? -MAX_COORD : v > MAX_COORD ? MAX_COORD : v);
 const vec3 = (v, d = [0, 0, 0]) => {
   const src = v && typeof v === 'object' && !Array.isArray(v) && !ArrayBuffer.isView(v)
@@ -362,7 +363,7 @@ export class PhysicsWorld {
         const minExtent = Math.min(_ext[0], _ext[1], _ext[2]);
         const disp = (len3(b.vel) + gMag * dt) * dt;
         if (minExtent > 0 && disp > 2 * minExtent) {
-          sub = Math.max(sub, Math.min(32, Math.ceil(disp / (2 * minExtent))));
+          sub = Math.max(sub, Math.min(MAX_SUBSTEPS, Math.ceil(disp / (2 * minExtent))));
         }
       }
     }

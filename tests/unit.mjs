@@ -4,10 +4,11 @@
 // use ranges and finiteness, never exact values, so solver/clip tuning can move.
 import { execFileSync } from 'node:child_process';
 import * as FOUR from '../dist/four.js';
-import { shaderTime, SHADER_TIME_PERIOD } from '../src/renderer.js';
+import { Renderer, shaderTime, SHADER_TIME_PERIOD } from '../src/renderer.js';
+import { createGeometry } from '../src/geometry.js';
 import {
   createScene, material, math, geo, PhysicsWorld, Body, quat,
-  Rig, Animator, AnimationClip, createFightClips, parseGLB, exportGLB,
+  Rig, Animator, AnimationClip, createFightClips, parseGLB, loadGLB, exportGLB,
   CombatSystem, attachFighterBoxes, Physics, CharacterController, createFighter, create,
 } from '../dist/four.js';
 
@@ -38,6 +39,19 @@ const lods = geo.buildLods(knot, 4);
 check('buildLods creates levels', lods.length >= 2, `${lods.length} levels`);
 const picked = geo.pickLod(knot, 1, 100);
 check('pickLod selects a distant LOD', !!picked);
+const sanitized = createGeometry(
+  [0, 0, 0, 1, 0, 0, 2, 0, 0, 0, 1, 0], [], [], [0, 1, 2, 0, 1, 3]);
+check('geometry drops zero-area triangles', sanitized.indices.length === 3);
+const interleaved = createGeometry(
+  [0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 2, 0, 1, 2, 0], [], [],
+  [0, 1, 2, 0, 0, 1, 0, 3, 4]);
+check('geometry filtering preserves valid triangle order',
+  Array.from(interleaved.indices).join(',') === '0,1,2,0,3,4');
+const durationClip = new AnimationClip({ duration: 0.5, loop: false, tracks: {
+  Bone: { times: [0, 1], positions: [[0, 0, 0], [1, 0, 0]] },
+} });
+check('animation duration covers latest key', durationClip.duration === 1
+  && Math.abs(durationClip.sample(0.75).Bone.position[0] - 0.75) < 1e-6);
 
 // scene
 const scene = createScene();
@@ -50,6 +64,24 @@ scene.remove(e);
 check('scene remove disposes', scene.entities.size === 0);
 const probes = scene.buildGI();
 check('GI probes array', Array.isArray(probes));
+const detachScene = createScene();
+const parent = detachScene.add({ position: [3, 0, 0], rotation: quat.fromEulerDeg([0, 35, 0]) });
+const child = detachScene.add({ parent: parent.id, position: [0, 0, -2] });
+detachScene.evaluate();
+const beforeDetach = [...child.world];
+detachScene.remove(parent);
+detachScene.evaluate();
+check('scene parent removal preserves child world transform', child.parent === null
+  && beforeDetach.every((v, i) => Math.abs(v - child.world[i]) < 1e-5));
+const shearScene = createScene();
+const shearParent = shearScene.add({ scale: [2, 1, 0.5] });
+const shearChild = shearScene.add({ parent: shearParent.id, position: [1, 0, 0], rotation: quat.fromEulerDeg([0, 0, 45]) });
+shearScene.evaluate();
+const beforeShearDetach = [...shearChild.world];
+shearScene.remove(shearParent);
+shearScene.evaluate();
+check('scene parent removal preserves sheared child world matrix', shearChild.parent === null
+  && beforeShearDetach.every((v, i) => Math.abs(v - shearChild.world[i]) < 1e-5));
 
 // physics
 const world = new PhysicsWorld({ gravity: [0, -9.81, 0] });
@@ -679,6 +711,108 @@ function ccSettle(cc, world, maxSteps = 300) {
     if ((r.threw && !clearThrow) || (!r.threw && !empty)) graceful = false;
   }
   check('malformed GLB graceful (clear error or empty result)', graceful, `warnings=${warnCount}`);
+
+  const skinJson = {
+    asset: { version: '2.0' },
+    buffers: [{ byteLength: 152 }],
+    bufferViews: [
+      { buffer: 0, byteOffset: 0, byteLength: 36 },
+      { buffer: 0, byteOffset: 36, byteLength: 12 },
+      { buffer: 0, byteOffset: 48, byteLength: 48 },
+      { buffer: 0, byteOffset: 96, byteLength: 8 },
+      { buffer: 0, byteOffset: 104, byteLength: 24 },
+      { buffer: 0, byteOffset: 128, byteLength: 24 },
+    ],
+    accessors: [
+      { bufferView: 0, componentType: 5126, count: 3, type: 'VEC3' },
+      { bufferView: 1, componentType: 5121, count: 3, type: 'VEC4' },
+      { bufferView: 2, componentType: 5126, count: 3, type: 'VEC4' },
+      { bufferView: 3, componentType: 5126, count: 2, type: 'SCALAR' },
+      { bufferView: 4, componentType: 5126, count: 2, type: 'VEC3' },
+      { bufferView: 5, componentType: 5126, count: 2, type: 'VEC3' },
+    ],
+    meshes: [{ primitives: [{ attributes: { POSITION: 0, JOINTS_0: 1, WEIGHTS_0: 2 } }] }],
+    nodes: [
+      { name: 'Armature', translation: [10, 0, 0], children: [1, 4] },
+      { name: 'Joint', translation: [0, 1, 0], children: [2] },
+      { name: 'Helper', translation: [0, 2, 0], children: [3] },
+      { name: 'Joint', translation: [0, 3, 0] },
+      { name: 'SkinnedMesh', mesh: 0, skin: 0 },
+    ],
+    skins: [{ joints: [1, 3] }],
+    animations: [{
+      name: 'duplicate-joints',
+      samplers: [{ input: 3, output: 4 }, { input: 3, output: 5 }],
+      channels: [
+        { sampler: 0, target: { node: 1, path: 'translation' } },
+        { sampler: 1, target: { node: 3, path: 'translation' } },
+      ],
+    }],
+  };
+  const skinBin = new Uint8Array(152);
+  new Float32Array(skinBin.buffer, 0, 9).set([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+  new Uint8Array(skinBin.buffer, 36, 12).set([0, 5, 1, 0, 5, 5, 5, 5, 1, 0, 0, 0]);
+  new Float32Array(skinBin.buffer, 48, 12).set([0.25, 0.25, 0.5, 0, 0.25, 0.25, 0.25, 0.25, 1, 0, 0, 0]);
+  new Float32Array(skinBin.buffer, 96, 2).set([0, 1]);
+  new Float32Array(skinBin.buffer, 104, 6).set([0, 0, 0, 2, 0, 0]);
+  new Float32Array(skinBin.buffer, 128, 6).set([0, 0, 0, 0, 3, 0]);
+  const jsonBytes = new TextEncoder().encode(JSON.stringify(skinJson));
+  const jsonLength = (jsonBytes.length + 3) & ~3;
+  const binLength = (skinBin.length + 3) & ~3;
+  const skinGlb = new Uint8Array(12 + 8 + jsonLength + 8 + binLength);
+  const skinView = new DataView(skinGlb.buffer);
+  skinView.setUint32(0, 0x46546c67, true);
+  skinView.setUint32(4, 2, true);
+  skinView.setUint32(8, skinGlb.length, true);
+  skinView.setUint32(12, jsonLength, true);
+  skinView.setUint32(16, 0x4e4f534a, true);
+  skinGlb.fill(0x20, 20, 20 + jsonLength);
+  skinGlb.set(jsonBytes, 20);
+  const binOffset = 20 + jsonLength;
+  skinView.setUint32(binOffset, binLength, true);
+  skinView.setUint32(binOffset + 4, 0x004e4942, true);
+  skinGlb.set(skinBin, binOffset + 8);
+  let skinRigOk = false, skinWeightsOk = false, skinAttachOk = false, duplicateTracksOk = false, skinDetail = '';
+  try {
+    const skinned = await parseGLB(skinGlb);
+    const bones = skinned.rigs?.[0]?.bones || [];
+    const rootBone = bones.find((bone) => bone.name === 'Joint');
+    const handBone = bones.find((bone) => bone.name === 'Joint.1');
+    const mesh = skinned.meshes?.[0];
+    const rootPosition = rootBone?.bindPosition || rootBone?.position || [];
+    const handPosition = handBone?.bindPosition || handBone?.position || [];
+    skinRigOk = skinned.rigs?.[0]?.gltfWorldSpace === true
+      && rootBone?.parentIndex === -1 && handBone?.parentIndex === 0
+      && Math.abs(rootPosition[0] - 10) < 1e-3 && Math.abs(rootPosition[1] - 1) < 1e-3
+      && Math.abs(handPosition[1] - 5) < 1e-3;
+    const joints = mesh?.geometry?.skinIndices;
+    const weights = mesh?.geometry?.skinWeights;
+    skinWeightsOk = !!joints && !!weights && Array.from(joints).every((index) => index < 2)
+      && [0, 1, 2].every((v) => Math.abs(weights[v * 4] + weights[v * 4 + 1] + weights[v * 4 + 2] + weights[v * 4 + 3] - 1) < 1e-5)
+      && skinned.warnings.some((warning) => warning.includes('outside the active joint palette'));
+    const attachedScene = createScene();
+    const attached = await loadGLB(skinGlb, { scene: attachedScene });
+    const animatedPose = attached.clips?.['duplicate-joints']?.sample(0.5) || {};
+    duplicateTracksOk = Math.abs(animatedPose.Joint?.position?.[0] - 1) < 1e-5
+      && Math.abs(animatedPose['Joint.1']?.position?.[1] - 1.5) < 1e-5;
+    attachedScene.evaluate();
+    const attachedMesh = attached.entities?.[0];
+    skinAttachOk = !!attachedMesh && attachedMesh.parent !== null
+      && Math.abs(attachedMesh.world[12] - 10) < 1e-3
+      && Math.abs(attachedMesh.world[13]) < 1e-3
+      && attachedMesh.rig?.gltfWorldSpace === true;
+    skinDetail = `root=${rootPosition.slice(0, 3).join(',')} handLocal=${handPosition.slice(0, 3).join(',')}`;
+  } catch (e) { skinDetail = `threw: ${e.message}`; }
+  check('glTF skin includes non-joint ancestor transforms', skinRigOk, skinDetail);
+  check('glTF skin drops JOINTS_0 outside active palette', skinWeightsOk);
+  check('glTF load preserves node ancestor transforms', skinAttachOk);
+  check('glTF duplicate-name joints keep independent animation channels', duplicateTracksOk);
+  const cullRenderer = Object.create(Renderer.prototype);
+  const cullResult = cullRenderer._cullAABB(null, {
+    rig: { gltfWorldSpace: true, bounds: { min: [0, 0, 0], max: [0, 0, 0] } },
+    mesh: { geo: { positions: new Float32Array(3), skinIndices: new Uint16Array(4), skinWeights: new Float32Array(4) } },
+  });
+  check('glTF world-space skin avoids placeholder-bound culling', cullResult === null);
 }
 
 // --- render-mode option parsing (only if a helper is exported) ---
@@ -904,6 +1038,25 @@ function ccSettle(cc, world, maxSteps = 300) {
       detail = `seq42=${a.map((v) => v.toFixed(3)).join(',')}`;
     } catch (e) { detail = 'threw: ' + e.message; }
     check('procedural seeded RNG determinism', ok, detail);
+  }
+  if (typeof seededRandomFn === 'function') {
+    let ok = false, detail = '';
+    try {
+      const rng = seededRandomFn('uniform-int-regression');
+      const expected = seededRandomFn('uniform-int-regression');
+      const counts = [0, 0, 0, 0, 0];
+      for (let i = 0; i < 10000; i++) {
+        const n = rng.int(-2, 2);
+        if (n < -2 || n > 2) throw new Error(`out of range: ${n}`);
+        counts[n + 2]++;
+      }
+      for (let i = 0; i < 10000; i++) expected();
+      const next = rng();
+      const expectedNext = expected();
+      ok = counts.every((n) => n > 1800 && n < 2200) && next === expectedNext;
+      detail = `counts=${counts.join('/')} oneSample=${next === expectedNext}`;
+    } catch (e) { detail = 'threw: ' + e.message; }
+    check('procedural seeded integer sampling', ok, detail);
   }
 
   // --- principled material aliases + procedural field ---
@@ -1814,6 +1967,12 @@ function ccSettle(cc, world, maxSteps = 300) {
   const fast = w5.add({ shape: 'sphere', radius: 0.5, pos: [0, 3, 0], vel: [0, -100, 0], dynamic: true, restitution: 0.5 });
   w5.step(1 / 20);
   check('physics fast body no tunneling', fast.pos[1] > 0, `y=${fast.pos[1].toFixed(3)}`);
+  const wFast = new PhysicsWorld({ gravity: [0, 0, 0] });
+  wFast.add({ shape: 'box', half: [10, 0.01, 10], pos: [0, 0, 0], dynamic: false });
+  const faster = wFast.add({ shape: 'sphere', radius: 0.5, pos: [0, 10, 0], vel: [0, -1000, 0], dynamic: true, restitution: 0 });
+  wFast.step(1 / 20);
+  check('physics fast body above bounded substep threshold stays supported', faster.pos[1] > 0.25,
+    `y=${faster.pos[1].toFixed(3)}`);
   const skin = FOUR.normalizeSkinWeights([0, 1, 0, 0], [1e308, 1e308, 0, 0], 2);
   const wsum = skin.weights.reduce((a, b) => a + b, 0);
   check('skin weights huge values normalize', Math.abs(wsum - 1) < 1e-9, `sum=${wsum}`);

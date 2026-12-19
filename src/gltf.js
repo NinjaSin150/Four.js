@@ -460,6 +460,21 @@ export function parseGLB(arrayBuffer) {
       worldMatrix: identity16(),
     };
   });
+  // Animation tracks and rig bones are name-keyed; keep a stable unique key
+  // for duplicate node names while leaving the original display name intact.
+  const usedTrackNames = new Set();
+  const nextTrackSuffix = new Map();
+  for (const node of nodes) {
+    let trackName = node.name;
+    if (usedTrackNames.has(trackName)) {
+      let suffix = nextTrackSuffix.get(node.name) || 1;
+      while (usedTrackNames.has(`${node.name}.${suffix}`)) suffix++;
+      trackName = `${node.name}.${suffix}`;
+      nextTrackSuffix.set(node.name, suffix + 1);
+    } else nextTrackSuffix.set(node.name, 1);
+    node.trackName = trackName;
+    usedTrackNames.add(trackName);
+  }
   for (const node of nodes) {
     node.children = node.children.filter((c) => {
       if (!nodes[c]) { warn(`node "${node.name}": child ${c} does not exist; dropped`); return false; }
@@ -525,26 +540,49 @@ export function parseGLB(arrayBuffer) {
         ibm = acc.data instanceof Float32Array ? acc.data : Float32Array.from(acc.data);
       }
       const jointSlot = new Map(joints.map((nodeIndex, slot) => [nodeIndex, slot]));
-      const seenNames = new Map();
+      const usedBoneNames = new Set();
       const bones = joints.map((nodeIndex, slot) => {
         const node = nodes[nodeIndex];
         if (!node) warn(`skin ${skinIndex}: joint node ${nodeIndex} does not exist; bone ${slot} is a placeholder`);
-        let name = node?.name || `bone_${slot}`;
-        if (seenNames.has(name)) {
-          const n = seenNames.get(name) + 1;
-          seenNames.set(name, n);
-          warn(`skin ${skinIndex}: duplicate bone name "${name}" renamed to "${name}.${n}"`);
-          name = `${name}.${n}`;
-        } else seenNames.set(name, 0);
-        const parentSlot = node && jointSlot.has(node.parent) ? jointSlot.get(node.parent) : -1;
+        let name = node?.trackName || `bone_${slot}`;
+        if (usedBoneNames.has(name)) {
+          const baseName = name;
+          let suffix = 1;
+          while (usedBoneNames.has(`${baseName}.${suffix}`)) suffix++;
+          name = `${baseName}.${suffix}`;
+          warn(`skin ${skinIndex}: duplicate joint node ${nodeIndex} renamed to "${name}"`);
+        }
+        usedBoneNames.add(name);
+        let ancestor = node?.parent ?? -1;
+        const seenAncestors = new Set();
+        while (ancestor >= 0 && ancestor < nodes.length && !seenAncestors.has(ancestor) && !jointSlot.has(ancestor)) {
+          seenAncestors.add(ancestor);
+          ancestor = nodes[ancestor]?.parent ?? -1;
+        }
+        const parentSlot = ancestor >= 0 && jointSlot.has(ancestor) ? jointSlot.get(ancestor) : -1;
+        let jointTransform = node?.worldMatrix || identity16();
+        if (node && parentSlot >= 0) {
+          const parentNode = nodes[joints[parentSlot]];
+          const pm = parentNode?.worldMatrix;
+          const det = pm ? pm[0] * (pm[5] * pm[10] - pm[6] * pm[9])
+            - pm[4] * (pm[1] * pm[10] - pm[2] * pm[9])
+            + pm[8] * (pm[1] * pm[6] - pm[2] * pm[5]) : 0;
+          if (pm && Number.isFinite(det) && Math.abs(det) > 1e-12) {
+            jointTransform = m4.mul(M4(), m4.invert(M4(), pm), node.worldMatrix);
+          } else {
+            warn(`skin ${skinIndex}: cannot invert parent transform for joint "${name}"; using its local transform`);
+            jointTransform = node.localMatrix;
+          }
+        }
+        const jointTRS = decomposeMatrix(jointTransform);
         return {
           name,
           parent: parentSlot,
           parentName: null, // filled below once names settle
           nodeIndex,
-          position: node ? [...node.position] : [0, 0, 0],
-          rotation: node ? [...node.rotation] : [0, 0, 0, 1],
-          scale: node ? [...node.scale] : [1, 1, 1],
+          position: jointTRS.position,
+          rotation: jointTRS.rotation,
+          scale: jointTRS.scale,
           inverseBindMatrix: ibm && slot * 16 + 16 <= ibm.length
             ? ibm.slice(slot * 16, slot * 16 + 16)
             : identity16(),
@@ -566,6 +604,8 @@ export function parseGLB(arrayBuffer) {
           throw firstError;
         }
       }
+      // glTF joint matrices already transform skinned vertices into world space.
+      rig.gltfWorldSpace = true;
       if (Array.isArray(rig.warnings)) {
         for (const w of rig.warnings) warn(`rig "${rigName}": ${w}`);
       }
@@ -581,7 +621,7 @@ export function parseGLB(arrayBuffer) {
   const jsonMeshes = Array.isArray(json.meshes) ? json.meshes.slice(0, MAX_MESHES) : [];
   const meshes = [];
 
-  function parsePrimitive(prim, label) {
+  function parsePrimitive(prim, label, jointCount = null) {
     const attrs = prim?.attributes || {};
     if (attrs.POSITION === undefined) throw new Error(`${label}: primitive has no POSITION attribute`);
     const pos = readFloats(attrs.POSITION, 3, `${label} POSITION`);
@@ -685,8 +725,18 @@ export function parseGLB(arrayBuffer) {
             throw new Error(`skin attribute count mismatch (joints ${j.count}, weights ${w.count}, vertices ${vertexCount})`);
           }
           const skinIndices = new Uint16Array(vertexCount * 4);
-          for (let i = 0; i < skinIndices.length; i++) skinIndices[i] = clamp(Math.round(num(j.data[i])), 0, 65535);
           const skinWeights = new Float32Array(w.data);
+          let invalidJointRefs = 0;
+          for (let i = 0; i < skinIndices.length; i++) {
+            const joint = clamp(Math.round(num(j.data[i])), 0, 65535);
+            const invalid = Number.isInteger(jointCount) && jointCount > 0 && joint >= jointCount;
+            skinIndices[i] = invalid ? 0 : joint;
+            if (invalid && Number.isFinite(skinWeights[i]) && skinWeights[i] > 0) {
+              skinWeights[i] = 0;
+              invalidJointRefs++;
+            }
+          }
+          if (invalidJointRefs) warn(`${label}: dropped ${invalidJointRefs} skin influence(s) outside the active joint palette`);
           for (let v = 0; v < vertexCount; v++) {
             const o = v * 4;
             let sum = 0;
@@ -697,6 +747,7 @@ export function parseGLB(arrayBuffer) {
             if (sum > 1e-8) {
               for (let k = 0; k < 4; k++) skinWeights[o + k] /= sum;
             } else {
+              skinIndices[o] = 0;
               skinWeights[o] = 1; skinWeights[o + 1] = skinWeights[o + 2] = skinWeights[o + 3] = 0;
             }
           }
@@ -767,7 +818,7 @@ export function parseGLB(arrayBuffer) {
       const label = prims.length > 1 ? `${baseName} primitive ${primIndex}` : baseName;
       try {
         const geometry = parsePrimitive(
-          { ...prim, _weights: node?.weights ?? meshDef.weights }, label);
+          { ...prim, _weights: node?.weights ?? meshDef.weights }, label, rig?.bones?.length ?? null);
         meshes.push({
           name: label,
           geometry,
@@ -887,10 +938,11 @@ export function parseGLB(arrayBuffer) {
         } else {
           for (let i = 0; i < out.length; i++) if (!Number.isFinite(out[i])) out[i] = path === 'scale' ? 1 : 0;
         }
-        let track = Object.prototype.hasOwnProperty.call(tracks, node.name) ? tracks[node.name] : null;
+        const trackName = node.trackName || node.name;
+        let track = Object.prototype.hasOwnProperty.call(tracks, trackName) ? tracks[trackName] : null;
         if (!track) {
           track = { times, interpolations: {}, timesByField: {} };
-          setOwn(tracks, node.name, track);
+          setOwn(tracks, trackName, track);
         }
         if (track[field]) warn(`animation "${name}": duplicate ${path} channel for "${node.name}"; keeping the last`);
         // Channels for one bone usually share a time base. If they don't,
@@ -1026,16 +1078,47 @@ function attachGLB(result, opts) {
   result.animator = result.rig ? new Animator(result.rig, result.clips) : null;
   result.entities = [];
   if (!scene) return result;
+  const nodePivots = new Map();
+  const ensureNodePivot = (nodeIndex) => {
+    const nodes = result.nodes || [];
+    if (!Number.isInteger(nodeIndex) || nodeIndex < 0 || nodeIndex >= nodes.length) return null;
+    const chain = [];
+    const seen = new Set();
+    let index = nodeIndex;
+    while (index >= 0 && index < nodes.length && !nodePivots.has(index) && !seen.has(index)) {
+      seen.add(index);
+      chain.push(nodes[index]);
+      index = nodes[index].parent;
+    }
+    let parent = nodePivots.get(index) || null;
+    for (let i = chain.length - 1; i >= 0; i--) {
+      const node = chain[i];
+      parent = scene.add({
+        name: `${node.name} (glTF node)`,
+        position: node.position,
+        rotation: node.rotation,
+        scale: node.scale,
+        parent: parent?.id ?? null,
+      });
+      nodePivots.set(node.index, parent);
+    }
+    return nodePivots.get(nodeIndex) || null;
+  };
   for (const mesh of (result.meshes || []).slice(0, MAX_MESHES)) {
     try {
+    const pivot = ensureNodePivot(mesh.nodeIndex);
+    const position = pivot ? [0, 0, 0] : mesh.position;
+    const rotation = pivot ? [0, 0, 0, 1] : mesh.rotation;
+    const scale = pivot ? [1, 1, 1] : mesh.scale;
     const props = {
-      name: mesh.name, position: mesh.position, rotation: mesh.rotation, scale: mesh.scale,
+      name: mesh.name, position, rotation, scale, parent: pivot?.id ?? null,
       mesh: { geo: mesh.geometry, material: mesh.material },
     };
     const e = engine?.spawn
-      ? engine.spawn({ geo: mesh.geometry, material: mesh.material, position: mesh.position, rotation: mesh.rotation, scale: mesh.scale, name: mesh.name, lod: false })
+      ? engine.spawn({ geo: mesh.geometry, material: mesh.material, position, rotation, scale, name: mesh.name, lod: false })
       : scene.add(props);
     if (e && typeof e === 'object') {
+      if (pivot && engine?.spawn) e.parent = pivot.id;
       if (mesh.rig) e.rig = mesh.rig;
       if (result.animator) e.animator = result.animator;
       result.entities.push(e);

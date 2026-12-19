@@ -56,9 +56,11 @@ function makeDevice(trace) {
     createBindGroupLayout: (desc) => { trace?.layouts?.push(desc); return { __bgl: true, desc }; },
     createPipelineLayout: () => ({ __pl: true }),
     createRenderPipeline: (desc) => { trace?.pipelines?.push(desc); return { __pipeline: true, desc }; },
-    createTexture: ({ size }) => {
+    createTexture: (desc) => {
+      const { size } = desc;
       const texture = {
-        width: size[0], height: size[1], createView: () => ({ __view: true }),
+        width: size[0], height: size[1], desc,
+        createView: () => ({ __view: true, texture }),
         destroy() { this.destroyed = true; trace?.textureDestroys?.push(this); }, __texture: true,
       };
       trace?.textures?.push(texture);
@@ -66,11 +68,14 @@ function makeDevice(trace) {
     },
     createBindGroup: (desc) => { trace?.bindGroups?.push(desc); return { __bg: true }; },
     createCommandEncoder: () => ({
-      beginRenderPass: () => {
+      beginRenderPass: (desc) => {
+        const record = { desc, pipeline: null };
+        trace?.renderPasses?.push(record);
         const pass = {
-          setPipeline(pipeline) { trace?.pipelineUses?.push(pipeline); }, setBindGroup() { },
+          setPipeline(pipeline) { record.pipeline = pipeline; trace?.pipelineUses?.push(pipeline); }, setBindGroup() { },
           setVertexBuffer(slot, buffer) { trace?.vertexBuffers?.push({ slot, buffer }); }, setIndexBuffer() { },
-          draw(n) { trace?.draws?.push(n); }, drawIndexed(n) { trace?.drawsIndexed?.push(n); }, end() { trace?.passes?.push(1); },
+          draw(n) { trace?.draws?.push({ count: n, pipeline: record.pipeline }); },
+          drawIndexed(n) { trace?.drawsIndexed?.push(n); }, end() { trace?.passes?.push(record); },
         };
         return pass;
       },
@@ -131,11 +136,11 @@ const cam = {
 const F = (await import('../dist/four.js')).math;
 F.m4.lookAt(cam.view, cam.pos, cam.target, [0, 1, 0]);
 F.m4.perspective(cam.proj, (cam.fov * Math.PI) / 180, 640 / 360, 0.1, 800);
-const state = { shadows: true, bloom: true, exposure: 1, culling: true, sky: true, time: 0 };
+const state = { shadows: true, bloom: true, bloomStrength: 0.95, bloomThreshold: 0.7, exposure: 1, culling: true, sky: true, time: 0 };
 
 // ---------- success path: WebGPU consumes the same scene graph ----------
 {
-  const trace = { draws: [], drawsIndexed: [], pipelines: [], pipelineUses: [], bindGroups: [], layouts: [], vertexBuffers: [], codes: [], submits: [], writes: [], passes: [], destroyed: [], textures: [], textureDestroys: [], copies: [] };
+  const trace = { draws: [], drawsIndexed: [], pipelines: [], pipelineUses: [], bindGroups: [], layouts: [], vertexBuffers: [], codes: [], submits: [], writes: [], passes: [], renderPasses: [], destroyed: [], textures: [], textureDestroys: [], copies: [] };
   const env = makeEnv(true, null, trace);
   const canvas = makeCanvas();
   const gpu = await WebGPURenderer.create(canvas, {}, env);
@@ -143,7 +148,20 @@ const state = { shadows: true, bloom: true, exposure: 1, culling: true, sky: tru
   check('adapter name surfaced', gpu.adapterName === 'MockGPU 9000', gpu.adapterName);
   gpu.render(makeScene(), cam, state);
   const firstSky = trace.writes.find((w) => w.buf === gpu._skyUniform)?.data?.slice?.(0, 16);
-  check('draws one indexed call per visible mesh (3)', trace.drawsIndexed.length === 3, `${trace.drawsIndexed.length} indexed + ${trace.draws.length} sky`);
+  check('draws one indexed call per visible mesh (3)', trace.drawsIndexed.length === 3, `${trace.drawsIndexed.length} indexed + ${trace.draws.length} fullscreen`);
+  check('HDR scene resolves to a sampleable rgba16float texture', trace.renderPasses[0]?.desc?.colorAttachments?.[0]?.resolveTarget?.texture?.desc?.format === 'rgba16float' &&
+    trace.renderPasses[0]?.desc?.colorAttachments?.[0]?.view?.texture?.desc?.sampleCount === 4);
+  const postStages = trace.draws.map((draw) => draw.pipeline?.desc?.fragment?.entryPoint);
+  check('HDR bloom runs bright extraction, horizontal/vertical blur, and composite',
+    ['fs_bright', 'fs_blur', 'fs_blur', 'fs_composite'].every((stage) => postStages.includes(stage)) && postStages.filter((stage) => stage === 'fs_blur').length === 2,
+    JSON.stringify(postStages));
+  check('bloom buffers are half resolution and final output targets the canvas format',
+    gpu._bloomW === 320 && gpu._bloomH === 180 && gpu._postComposite.desc.fragment.targets[0].format === gpu.format);
+  const postWrites = trace.writes.filter((write) => write.buf === gpu._postUniform);
+  check('bloom threshold and strength are uploaded from render state', Math.abs(postWrites[0]?.data?.[2] - 0.7) < 1e-6 && Math.abs(postWrites[3]?.data?.[3] - 0.95) < 1e-6);
+  check('tone mapping is deferred to the final composite shader',
+    trace.codes.some((code) => code.includes('fn fs_composite') && code.includes('aces(hdr.r)')) &&
+    trace.codes.filter((code) => code.includes('fn vs_mesh')).every((code) => !code.includes('col = vec3<f32>(aces(col.r)')));
   check('sky pass + mesh pass submitted', trace.passes?.length >= 1 || trace.submits.length >= 1);
   const movedCam = { ...cam, pos: [4, 6, 14], target: [0, 1, 0], view: new Float32Array(16), proj: new Float32Array(cam.proj) };
   F.m4.lookAt(movedCam.view, movedCam.pos, movedCam.target, [0, 1, 0]);
@@ -173,7 +191,7 @@ const state = { shadows: true, bloom: true, exposure: 1, culling: true, sky: tru
     JSON.stringify([...fourthLight]));
   check('transparent pipeline preserves depth test without depth writes', trace.pipelines.some((p) =>
     p.fragment?.targets?.[0]?.blend && p.depthStencil?.depthCompare === 'less' && p.depthStencil?.depthWriteEnabled === false));
-  check('stats mirror the WebGL2 stats contract', gpu.stats.drawCalls === 3 && gpu.stats.tris > 0 && typeof gpu.stats.culled === 'number', JSON.stringify(gpu.stats));
+  check('draw statistics include the mesh and four post-process passes', gpu.stats.drawCalls === 7 && gpu.stats.tris > 0 && typeof gpu.stats.culled === 'number', JSON.stringify(gpu.stats));
   check('WGSL mesh + sky shaders compiled', trace.codes.length >= 2);
   const meshPipeline = trace.pipelines.find((p) => p.vertex?.entryPoint === 'vs_mesh');
   const skinLayout = trace.layouts.find((layout) => layout.entries?.some((entry) => entry.binding === 3));
@@ -192,7 +210,26 @@ const state = { shadows: true, bloom: true, exposure: 1, culling: true, sky: tru
   check('WebGPU texture cache refreshes changed image versions', !!firstTextureView && !!secondTextureView &&
     firstTextureView !== secondTextureView && firstGpuTexture !== secondGpuTexture && firstGpuTexture.destroyed === true);
   gpu.dispose();
-  check('dispose destroys device and cached image textures', trace.destroyed.length === 1 && secondGpuTexture.destroyed === true);
+  check('dispose destroys device, cached image, HDR, and bloom textures', trace.destroyed.length === 1 && secondGpuTexture.destroyed === true &&
+    gpu._sceneTex.destroyed === true && gpu._bloomA.destroyed === true && gpu._bloomB.destroyed === true);
+}
+
+// ---------- lazy bloom targets, no-bloom output, and resize lifecycle ----------
+{
+  const trace = { draws: [], drawsIndexed: [], pipelines: [], pipelineUses: [], bindGroups: [], layouts: [], vertexBuffers: [], codes: [], writes: [], renderPasses: [], passes: [], submits: [], textures: [], textureDestroys: [], destroyed: [] };
+  const canvas = makeCanvas();
+  const gpu = await WebGPURenderer.create(canvas, {}, makeEnv(true, null, trace));
+  gpu.render(makeScene(), cam, { sky: false, bloom: false });
+  check('bloom disabled starts without allocating bloom textures or running bloom passes', !gpu._bloomA && !gpu._bloomB &&
+    trace.draws.map((draw) => draw.pipeline?.desc?.fragment?.entryPoint).join(',') === 'fs_composite');
+  gpu.render(makeScene(), cam, { sky: false, bloom: true, bloomThreshold: 0.8, bloomStrength: 1 });
+  check('enabling bloom lazily allocates its half-resolution targets', !!gpu._bloomA && !!gpu._bloomB && gpu._bloomW === 320 && gpu._bloomH === 180);
+  const oldScene = gpu._sceneTex, oldA = gpu._bloomA, oldB = gpu._bloomB;
+  canvas.width = 800; canvas.height = 450;
+  gpu.render(makeScene(), cam, { sky: false, bloom: true });
+  check('resize rebuilds and releases scene and half-resolution bloom textures', oldScene.destroyed && oldA.destroyed && oldB.destroyed &&
+    gpu._bloomW === 400 && gpu._bloomH === 225);
+  gpu.dispose();
 }
 
 // ---------- animated vertex deformation and posed-geometry culling ----------
@@ -221,13 +258,13 @@ const state = { shadows: true, bloom: true, exposure: 1, culling: true, sky: tru
   check('vertex shader enables skinning and binds packed joint/weight attributes', skinUniform?.[75] === 1 &&
     trace.vertexBuffers.some((entry) => entry.slot === 1 && entry.buffer === gpu._geoCache.get(skinnedGeo)?.sbuf) &&
     trace.codes.some((code) => code.includes('skinMatrix(inJoints, inWeights)')));
-  check('animated geometry is not rejected by stale bind-pose frustum bounds', gpu.stats.drawCalls === 1 && gpu.stats.culled === 0,
+  check('animated geometry is not rejected by stale bind-pose frustum bounds', gpu.stats.drawCalls === 2 && gpu.stats.culled === 0,
     JSON.stringify(gpu.stats));
   const worldScene = createScene();
   const worldRig = { skinMatrices: new Float32Array(matrices), gltfWorldSpace: true };
   worldScene.add({ name: 'World-space GLB skin', position: [4, 0, 0], mesh: { geo: skinnedGeo, material: material() }, rig: worldRig });
   gpu.render(worldScene, identityCam, { sky: false, culling: true });
-  const worldGroup = trace.bindGroups.at(-1);
+  const worldGroup = trace.bindGroups.filter((group) => group.entries?.some((entry) => entry.binding === 3 && entry.resource?.buffer)).at(-1);
   const worldUniformBuffer = worldGroup?.entries?.find((entry) => entry.binding === 0)?.resource?.buffer;
   const worldUniform = trace.writes.filter((write) => write.buf === worldUniformBuffer && write.off === 0).at(-1)?.data;
   check('GLB world-space skin bypasses the entity model transform', worldUniform?.slice(16, 32).every((v, i) => v === [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1][i]) &&
@@ -245,7 +282,7 @@ const state = { shadows: true, bloom: true, exposure: 1, culling: true, sky: tru
     mesh: { geo: geo.cube(), material: material() } });
   const identityCam = { pos: [0, 0, 0], view: F.m4.identity(new Float32Array(16)), proj: F.m4.identity(new Float32Array(16)) };
   gpu.render(scene, identityCam, { sky: false, culling: true });
-  check('WebGPU culling retains visible geometry under shear', gpu.stats.drawCalls === 1 && gpu.stats.culled === 0,
+  check('WebGPU culling retains visible geometry under shear', gpu.stats.drawCalls === 2 && gpu.stats.culled === 0,
     JSON.stringify(gpu.stats));
   gpu.dispose();
 }

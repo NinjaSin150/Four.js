@@ -5,10 +5,10 @@
 // Renderer: render(scene, camera, state) walks the same entities, uses the
 // same camera view/proj matrices and the same geometry/material objects.
 //
-// v1 WebGPU pipeline: MSAA 4x forward PBR (GGX spec + Lambert + hemispheric
-// ambient + 4 point lights), sky-dome pass from invVP rays, ACES tonemap,
-// exponential fog, frustum culling. Post effects (SSAO/SSR/GI probes) stay on
-// the WebGL2 backend for now — state flags are honored gracefully.
+// WebGPU pipeline: MSAA 4x forward PBR (GGX spec + Lambert + hemispheric
+// ambient + 4 point lights), linear-HDR scene resolve, bloom and ACES output,
+// sky-dome pass, exponential fog and frustum culling. SSAO/SSR/GI remain on
+// the WebGL2 backend.
 
 import { m4, M4, num, frustumPlanes } from './math.js';
 import { hasSkin, MAX_SKIN_BONES } from './geometry.js';
@@ -17,6 +17,9 @@ const MAX_POINT_LIGHTS = 4;
 const MESH_UNIFORM_BYTES = 448; // 2 matrices + 8 vec4s + 8 point-light vec4s
 const UNIFORM_STRIDE = 512; // per-draw slot, 256-byte aligned
 const SKY_STRIDE = 128;
+const POST_UNIFORM_STRIDE = 256;
+const POST_UNIFORM_BYTES = 32;
+const HDR_FORMAT = 'rgba16float';
 const DRAW_SLOTS = 128;
 const BONE_FLOATS = MAX_SKIN_BONES * 16;
 const BONE_BYTES = BONE_FLOATS * Float32Array.BYTES_PER_ELEMENT;
@@ -101,11 +104,6 @@ fn vs_mesh(@location(0) inPos : vec3<f32>, @location(1) inNormal : vec3<f32>, @l
   return out;
 }
 
-fn aces(x : f32) -> f32 {
-  let a = 2.51; let b = 0.03; let c = 2.43; let d = 0.59; let e = 0.14;
-  return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
-}
-
 @fragment
 fn fs_mesh(in : VOut) -> @location(0) vec4<f32> {
   var albedo = U.color.rgb;
@@ -146,7 +144,6 @@ fn fs_mesh(in : VOut) -> @location(0) vec4<f32> {
   let skyCol = mix(vec3(0.72, 0.78, 0.82), vec3(0.18, 0.28, 0.42), clamp(in.world.y / 40.0 + 0.4, 0.0, 1.0));
   col = mix(col, skyCol, fogAmt);
   col *= U.fog.y;
-  col = vec3(aces(col.r), aces(col.g), aces(col.b));
   return vec4(col, U.params.z);
 }
 `;
@@ -176,11 +173,6 @@ fn vs_sky(@builtin(vertex_index) vi : u32) -> VOut {
   return out;
 }
 
-fn aces(x : f32) -> f32 {
-  let a = 2.51; let b = 0.03; let c = 2.43; let d = 0.59; let e = 0.14;
-  return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
-}
-
 @fragment
 fn fs_sky(in : VOut) -> @location(0) vec4<f32> {
   let nearP = S.invVP * vec4<f32>(in.uv, 0.999, 1.0);
@@ -192,8 +184,68 @@ fn fs_sky(in : VOut) -> @location(0) vec4<f32> {
   let amt = pow(max(dot(dir, sunDir), 0.0), 240.0);
   col += S.sun.rgb * amt * S.sun.w;
   col *= S.params.w;
-  col = vec3(aces(col.r), aces(col.g), aces(col.b));
   return vec4(col, 1.0);
+}
+`;
+
+// All post stages share one small uniform block and a fullscreen triangle.
+// The bright pass extracts radiance above a soft threshold, two separable
+// five-tap passes blur it at half resolution, and the final pass composites
+// bloom before applying ACES exactly once to the HDR scene.
+const WGSL_POST = /* wgsl */ `
+struct PostUniforms {
+  direction : vec2<f32>,
+  threshold : f32,
+  strength  : f32,
+  texel     : vec2<f32>,
+  _pad      : vec2<f32>,
+};
+@group(0) @binding(0) var<uniform> P : PostUniforms;
+@group(0) @binding(1) var samp : sampler;
+@group(0) @binding(2) var sourceTex : texture_2d<f32>;
+@group(0) @binding(3) var bloomTex : texture_2d<f32>;
+struct VOut {
+  @builtin(position) pos : vec4<f32>,
+  @location(0) uv : vec2<f32>,
+};
+@vertex
+fn vs_fullscreen(@builtin(vertex_index) vi : u32) -> VOut {
+  var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+  let xy = p[vi];
+  var out : VOut;
+  out.pos = vec4<f32>(xy, 0.0, 1.0);
+  out.uv = xy * 0.5 + vec2<f32>(0.5, 0.5);
+  return out;
+}
+fn aces(x : f32) -> f32 {
+  let a = 2.51; let b = 0.03; let c = 2.43; let d = 0.59; let e = 0.14;
+  return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
+@fragment
+fn fs_bright(in : VOut) -> @location(0) vec4<f32> {
+  let color = textureSample(sourceTex, samp, in.uv).rgb;
+  let luminance = max(dot(color, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0);
+  let knee = max(P.threshold * 0.5, 0.0001);
+  let soft = clamp((luminance - P.threshold + knee) / (2.0 * knee), 0.0, 1.0);
+  let contribution = max(luminance - P.threshold, 0.0) + soft * soft * knee;
+  return vec4<f32>(color * (contribution / max(luminance, 0.0001)), 1.0);
+}
+@fragment
+fn fs_blur(in : VOut) -> @location(0) vec4<f32> {
+  let offset = P.direction * P.texel;
+  var color = textureSample(sourceTex, samp, in.uv).rgb * 0.40;
+  color += textureSample(sourceTex, samp, in.uv + offset).rgb * 0.24;
+  color += textureSample(sourceTex, samp, in.uv - offset).rgb * 0.24;
+  color += textureSample(sourceTex, samp, in.uv + offset * 2.0).rgb * 0.06;
+  color += textureSample(sourceTex, samp, in.uv - offset * 2.0).rgb * 0.06;
+  return vec4<f32>(color, 1.0);
+}
+@fragment
+fn fs_composite(in : VOut) -> @location(0) vec4<f32> {
+  let scene = textureSample(sourceTex, samp, in.uv).rgb;
+  let bloom = textureSample(bloomTex, samp, in.uv).rgb * P.strength;
+  let hdr = scene + bloom;
+  return vec4<f32>(aces(hdr.r), aces(hdr.g), aces(hdr.b), 1.0);
 }
 `;
 
@@ -239,6 +291,7 @@ export class WebGPURenderer {
     this.device = device;
     this.context = context;
     this.format = format;
+    this._sceneFormat = HDR_FORMAT;
     this.gl = null; // parity with the WebGL2 interface (Engine checks .gl truthiness)
     this.stats = { drawCalls: 0, tris: 0, instances: 0, particles: 0, lods: 0, culled: 0 };
     this._invVP = M4();
@@ -247,13 +300,20 @@ export class WebGPURenderer {
     this._geoCache = new Map();
     this._texCache = new Map();
     this._msaaTex = null;
+    this._sceneTex = null;
     this._depthTex = null;
+    this._bloomA = null;
+    this._bloomB = null;
+    this._bloomW = 0; this._bloomH = 0;
     this._w = 0; this._h = 0;
     this._uniform = device.createBuffer({ size: UNIFORM_STRIDE * 128, usage: GBUF.UNIFORM | GBUF.COPY_DST });
     this._skyUniform = device.createBuffer({ size: SKY_STRIDE, usage: GBUF.UNIFORM | GBUF.COPY_DST });
+    this._postUniform = device.createBuffer({ size: POST_UNIFORM_STRIDE * 4, usage: GBUF.UNIFORM | GBUF.COPY_DST });
+    this._postScratch = new Float32Array(POST_UNIFORM_BYTES / Float32Array.BYTES_PER_ELEMENT);
     this._boneBuffer = device.createBuffer({ size: BONE_BYTES * DRAW_SLOTS, usage: GBUF.STORAGE | GBUF.COPY_DST });
     this._boneScratch = new Float32Array(BONE_FLOATS);
     this._sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'repeat', addressModeV: 'repeat' });
+    this._postSampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
     this._bgl = device.createBindGroupLayout({
       entries: [
         { binding: 0, visibility: GSTAGE.VERTEX | GSTAGE.FRAGMENT, buffer: { type: 'uniform', minBindingSize: MESH_UNIFORM_BYTES } },
@@ -262,8 +322,10 @@ export class WebGPURenderer {
         { binding: 3, visibility: GSTAGE.VERTEX, buffer: { type: 'read-only-storage', minBindingSize: BONE_BYTES } },
       ],
     });
+    this._meshLayout = device.createPipelineLayout({ bindGroupLayouts: [this._bgl] });
     const meshModule = device.createShaderModule({ code: WGSL_MESH, label: 'four-mesh' });
     const skyModule = device.createShaderModule({ code: WGSL_SKY, label: 'four-sky' });
+    const postModule = device.createShaderModule({ code: WGSL_POST, label: 'four-hdr-bloom' });
     this._pipeline = this._makePipeline(meshModule, false);
     this._pipelineBlend = this._makePipeline(meshModule, true);
     this._pipelineSkin = this._makePipeline(meshModule, false, true);
@@ -276,10 +338,19 @@ export class WebGPURenderer {
     this._skyPipeline = device.createRenderPipeline({
       layout: device.createPipelineLayout({ bindGroupLayouts: [this._skyBgl] }),
       vertex: { module: skyModule, entryPoint: 'vs_sky' },
-      fragment: { module: skyModule, entryPoint: 'fs_sky', targets: [{ format }] },
+      fragment: { module: skyModule, entryPoint: 'fs_sky', targets: [{ format: this._sceneFormat }] },
       primitive: { topology: 'triangle-list' },
     });
-    this._meshLayout = device.createPipelineLayout({ bindGroupLayouts: [this._bgl] });
+    this._postBgl = device.createBindGroupLayout({ entries: [
+      { binding: 0, visibility: GSTAGE.FRAGMENT, buffer: { type: 'uniform', minBindingSize: POST_UNIFORM_BYTES } },
+      { binding: 1, visibility: GSTAGE.FRAGMENT, sampler: { type: 'filtering' } },
+      { binding: 2, visibility: GSTAGE.FRAGMENT, texture: { sampleType: 'float' } },
+      { binding: 3, visibility: GSTAGE.FRAGMENT, texture: { sampleType: 'float' } },
+    ] });
+    this._postLayout = device.createPipelineLayout({ bindGroupLayouts: [this._postBgl] });
+    this._postBright = this._makePostPipeline(postModule, 'fs_bright');
+    this._postBlur = this._makePostPipeline(postModule, 'fs_blur');
+    this._postComposite = this._makePostPipeline(postModule, 'fs_composite', format);
     device.lost?.then?.((info) => {
       this._lost = true;
       if (this.onContextLost) this.onContextLost(info?.reason || 'device lost');
@@ -292,7 +363,7 @@ export class WebGPURenderer {
 
   _makePipeline(module, blend, skinned = false) {
     const targets = [{
-      format: this.format,
+      format: this._sceneFormat,
       blend: blend ? {
         color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha' },
         alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' },
@@ -315,12 +386,60 @@ export class WebGPURenderer {
   }
 
   _ensureTargets(w, h) {
-    if (this._w === w && this._h === h && this._msaaTex && this._depthTex) return;
+    if (this._w === w && this._h === h && this._msaaTex && this._sceneTex && this._depthTex) return;
     this._w = w; this._h = h;
     this._msaaTex?.destroy?.();
+    this._sceneTex?.destroy?.();
     this._depthTex?.destroy?.();
-    this._msaaTex = this.device.createTexture({ size: [w, h], sampleCount: 4, format: this.format, usage: GTEX.RENDER_ATTACHMENT });
+    this._msaaTex = this.device.createTexture({ size: [w, h], sampleCount: 4, format: this._sceneFormat, usage: GTEX.RENDER_ATTACHMENT });
+    this._sceneTex = this.device.createTexture({ size: [w, h], format: this._sceneFormat, usage: GTEX.RENDER_ATTACHMENT | GTEX.TEXTURE_BINDING });
     this._depthTex = this.device.createTexture({ size: [w, h], sampleCount: 4, format: 'depth24plus', usage: GTEX.RENDER_ATTACHMENT });
+  }
+
+  _makePostPipeline(module, entryPoint, format = this._sceneFormat) {
+    return this.device.createRenderPipeline({
+      layout: this._postLayout,
+      vertex: { module, entryPoint: 'vs_fullscreen' },
+      fragment: { module, entryPoint, targets: [{ format }] },
+      primitive: { topology: 'triangle-list' },
+    });
+  }
+
+  _ensureBloomTargets(w, h) {
+    const bw = Math.max(1, Math.ceil(w / 2)), bh = Math.max(1, Math.ceil(h / 2));
+    if (this._bloomA && this._bloomB && this._bloomW === bw && this._bloomH === bh) return;
+    this._bloomA?.destroy?.(); this._bloomB?.destroy?.();
+    this._bloomW = bw; this._bloomH = bh;
+    const desc = { size: [bw, bh], format: this._sceneFormat, usage: GTEX.RENDER_ATTACHMENT | GTEX.TEXTURE_BINDING };
+    this._bloomA = this.device.createTexture(desc);
+    this._bloomB = this.device.createTexture(desc);
+  }
+
+  _postDraw(encoder, pipeline, sourceView, bloomView, targetView, slot, params, width, height) {
+    const values = this._postScratch;
+    values.fill(0);
+    values[0] = params.direction?.[0] || 0;
+    values[1] = params.direction?.[1] || 0;
+    values[2] = params.threshold || 0;
+    values[3] = params.strength || 0;
+    values[4] = 1 / Math.max(1, width);
+    values[5] = 1 / Math.max(1, height);
+    const offset = slot * POST_UNIFORM_STRIDE;
+    this.device.queue.writeBuffer(this._postUniform, offset, values);
+    const bindGroup = this.device.createBindGroup({ layout: this._postBgl, entries: [
+      { binding: 0, resource: { buffer: this._postUniform, offset, size: POST_UNIFORM_BYTES } },
+      { binding: 1, resource: this._postSampler },
+      { binding: 2, resource: sourceView },
+      { binding: 3, resource: bloomView },
+    ] });
+    const pass = encoder.beginRenderPass({ colorAttachments: [{
+      view: targetView, clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store',
+    }] });
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, bindGroup);
+    pass.draw(3);
+    pass.end();
+    this.stats.drawCalls++;
   }
 
   _geoBuffers(geo) {
@@ -400,6 +519,8 @@ export class WebGPURenderer {
     const w = Math.max(2, canvas.width | 0), h = Math.max(2, canvas.height | 0);
     if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
     this._ensureTargets(w, h);
+    const bloomEnabled = state.bloom === true;
+    if (bloomEnabled) this._ensureBloomTargets(w, h);
     const viewProj = M4();
     m4.mul(viewProj, cam.proj, cam.view);
     m4.invert(this._invVP, viewProj);
@@ -439,11 +560,12 @@ export class WebGPURenderer {
     const skyf = new Float32Array(SKY_STRIDE / 4);
 
     const encoder = this.device.createCommandEncoder();
-    const view = this.context.getCurrentTexture().createView();
+    const sceneView = this._sceneTex.createView();
+    const canvasView = this.context.getCurrentTexture().createView();
     const pass = encoder.beginRenderPass({
       colorAttachments: [{
         view: this._msaaTex.createView(),
-        resolveTarget: view,
+        resolveTarget: sceneView,
         clearValue: { r: scene.background?.[0] ?? 0.06, g: scene.background?.[1] ?? 0.07, b: scene.background?.[2] ?? 0.09, a: 1 },
         loadOp: 'clear',
         storeOp: 'store',
@@ -565,6 +687,22 @@ export class WebGPURenderer {
       if (slot >= 120) break; // uniform ring capacity
     }
     pass.end();
+
+    // Keep HDR radiance through the bloom extraction and blur, then apply
+    // tone mapping once in the final output pass. Bloom targets are lazy:
+    // disabling bloom skips their allocation and all three bloom draws.
+    const bloomView = bloomEnabled ? this._bloomA.createView() : sceneView;
+    if (bloomEnabled) {
+      const bloomBView = this._bloomB.createView();
+      this._postDraw(encoder, this._postBright, sceneView, sceneView, bloomView, 0,
+        { threshold: num(state.bloomThreshold, 0.75, 0, 16) }, w, h);
+      this._postDraw(encoder, this._postBlur, bloomView, bloomView, bloomBView, 1,
+        { direction: [1, 0] }, this._bloomW, this._bloomH);
+      this._postDraw(encoder, this._postBlur, bloomBView, bloomBView, bloomView, 2,
+        { direction: [0, 1] }, this._bloomW, this._bloomH);
+    }
+    this._postDraw(encoder, this._postComposite, sceneView, bloomView, canvasView, 3,
+      { strength: bloomEnabled ? num(state.bloomStrength, 1, 0, 8) : 0 }, w, h);
     this.device.queue.submit([encoder.finish()]);
   }
 
@@ -583,10 +721,14 @@ export class WebGPURenderer {
     for (const [, e] of this._texCache) e.texture.destroy?.();
     this._texCache.clear();
     this._msaaTex?.destroy?.();
+    this._sceneTex?.destroy?.();
     this._depthTex?.destroy?.();
+    this._bloomA?.destroy?.();
+    this._bloomB?.destroy?.();
     this._fallbackTex?.destroy?.();
     this._uniform?.destroy?.();
     this._skyUniform?.destroy?.();
+    this._postUniform?.destroy?.();
     this._boneBuffer?.destroy?.();
     this._zeroSkinBuffer?.destroy?.();
     try { this.device.destroy?.(); } catch { /* already lost */ }

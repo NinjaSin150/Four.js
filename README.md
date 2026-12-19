@@ -482,6 +482,16 @@ choose a WebGL2 fallback when needed. The renderer can share Four.js scene,
 camera, geometry, and material data, but it is not automatically wired into
 `create()`.
 
+For a real-GPU check outside mock-based CI, use [`tests/webgpu-colab.ipynb`](tests/webgpu-colab.ipynb).
+It launches headless Chrome on a Colab T4 GPU and runs the opt-in browser
+smoke test in `scripts/webgpu-hardware-test.mjs`, covering WebGPU setup,
+skinned rendering, HDR bloom, and validation errors. In the verified T4 run,
+Playwright's screenshot of Chrome's WebGPU canvas was blank even though the
+Turing adapter rendered changing output. The harness therefore copies the
+renderer’s final composite texture to a mapped buffer, compares pixels before
+and after joint movement, and saves a PNG preview from that readback; the canvas
+screenshot itself is not used as the pass/fail signal.
+
 ## Render modes: headed, headless, hybrid (v2)
 
 For humans *and* AI agents driving the engine:

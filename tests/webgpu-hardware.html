@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Four.js WebGPU hardware smoke test</title>
+  <style>
+    html, body { margin: 0; background: #111827; color: #e5e7eb; font: 14px/1.5 system-ui, sans-serif; }
+    main { max-width: 900px; margin: 20px auto; padding: 0 16px; }
+    canvas { display: block; width: 100%; height: auto; background: #05070b; }
+    pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+    .label { margin: 16px 0 6px; color: #aab6c8; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Four.js WebGPU hardware smoke test</h1>
+    <p class="label">WebGPU render target (some headless Chrome captures appear blank):</p>
+    <canvas id="stage" width="640" height="360"></canvas>
+    <p class="label">CPU preview copied from the final GPU composite:</p>
+    <canvas id="preview" width="640" height="360"></canvas>
+    <pre id="result">RUNNING</pre>
+  </main>
+  <script type="module">
+    import { WebGPURenderer } from '../dist/four.webgpu.js';
+    import { createScene, geo, material, math } from '../dist/four.js';
+
+    const output = document.querySelector('#result');
+    const canvas = document.querySelector('#stage');
+    const preview = document.querySelector('#preview');
+    const report = (value) => {
+      window.__fourjsWebgpuResult = value;
+      output.textContent = JSON.stringify(value, null, 2);
+    };
+
+    try {
+      if (!navigator.gpu) throw new Error('navigator.gpu is unavailable; Chrome did not expose WebGPU.');
+      const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+      if (!adapter) throw new Error('No WebGPU adapter was returned by Chrome.');
+      const info = adapter.info || {};
+      const adapterInfo = {
+        vendor: info.vendor || '',
+        architecture: info.architecture || '',
+        device: info.device || '',
+        description: info.description || '',
+      };
+
+      const renderer = await WebGPURenderer.create(canvas, {});
+      const device = renderer.device;
+      const uncapturedErrors = [];
+      device.addEventListener('uncapturederror', (event) => {
+        uncapturedErrors.push(event.error?.message || String(event.error));
+      });
+
+      // Headless Chrome can return a blank screenshot for a WebGPU canvas even
+      // when rendering succeeds. Route the renderer's final composite to a
+      // copyable texture so the test verifies actual GPU output instead.
+      const finalTexture = device.createTexture({
+        size: [canvas.width, canvas.height],
+        format: renderer.format,
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+      });
+      renderer.context = { getCurrentTexture: () => finalTexture };
+
+      const scene = createScene();
+      const skinnedGeometry = geo.cube();
+      const vertexCount = skinnedGeometry.positions.length / 3;
+      skinnedGeometry.skinIndices = new Uint16Array(vertexCount * 4);
+      skinnedGeometry.skinWeights = new Float32Array(vertexCount * 4);
+      for (let i = 0; i < vertexCount; i++) skinnedGeometry.skinWeights[i * 4] = 1;
+
+      // Supply a complete 64-joint pose, then move joint 0 between captures.
+      const skinMatrices = new Float32Array(64 * 16);
+      for (let joint = 0; joint < 64; joint++) {
+        const offset = joint * 16;
+        skinMatrices[offset] = 1;
+        skinMatrices[offset + 5] = 1;
+        skinMatrices[offset + 10] = 1;
+        skinMatrices[offset + 15] = 1;
+      }
+      const surface = material({
+        baseColor: [0.12, 0.55, 0.92],
+        emission: [1, 0.34, 0.08],
+        emissionStrength: 4,
+        roughness: 0.35,
+      });
+      scene.add({
+        name: 'GPU-skinned emissive cube',
+        mesh: { geo: skinnedGeometry, material: surface },
+        rig: { skinMatrices },
+      });
+      scene.add({
+        name: 'Smoke-test key light',
+        light: { type: 'sun', color: [1, 0.97, 0.9], intensity: 2.4, direction: [0.4, 0.8, 0.3] },
+      });
+
+      const camera = {
+        fov: 50,
+        pos: [0, 0, 6],
+        target: [0, 0, 0],
+        view: new Float32Array(16),
+        proj: new Float32Array(16),
+      };
+      math.m4.lookAt(camera.view, camera.pos, camera.target, [0, 1, 0]);
+      math.m4.perspective(camera.proj, camera.fov * Math.PI / 180, canvas.width / canvas.height, 0.1, 100);
+
+      const state = { sky: false, bloom: true, bloomStrength: 1, bloomThreshold: 0.75, exposure: 1, culling: false, time: 0 };
+      const drawAt = async (x) => {
+        skinMatrices[12] = x;
+        device.pushErrorScope('validation');
+        renderer.render(scene, camera, state);
+        await device.queue.onSubmittedWorkDone();
+        await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        const validationError = await device.popErrorScope();
+        if (validationError) throw new Error(`WebGPU validation error: ${validationError.message}`);
+        if (uncapturedErrors.length) throw new Error(`Uncaptured WebGPU error: ${uncapturedErrors.join('; ')}`);
+        return { ...renderer.stats };
+      };
+
+      const captureFinalComposite = async () => {
+        const width = canvas.width;
+        const height = canvas.height;
+        const bytesPerRow = Math.ceil(width * 4 / 256) * 256;
+        const buffer = device.createBuffer({
+          size: bytesPerRow * height,
+          usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+        });
+        device.pushErrorScope('validation');
+        const encoder = device.createCommandEncoder();
+        encoder.copyTextureToBuffer(
+          { texture: finalTexture },
+          { buffer, bytesPerRow },
+          { width, height },
+        );
+        device.queue.submit([encoder.finish()]);
+        await buffer.mapAsync(GPUMapMode.READ);
+        const mapped = new Uint8Array(buffer.getMappedRange());
+        const pixels = new Uint8Array(width * height * 4);
+        const rowBytes = width * 4;
+        for (let y = 0; y < height; y++) {
+          pixels.set(mapped.subarray(y * bytesPerRow, y * bytesPerRow + rowBytes), y * rowBytes);
+        }
+        buffer.unmap();
+        buffer.destroy();
+        const validationError = await device.popErrorScope();
+        if (validationError) throw new Error(`WebGPU readback validation error: ${validationError.message}`);
+
+        const rgba = new Uint8ClampedArray(pixels.length);
+        const bgra = renderer.format.startsWith('bgra');
+        for (let i = 0; i < pixels.length; i += 4) {
+          rgba[i] = pixels[i + (bgra ? 2 : 0)];
+          rgba[i + 1] = pixels[i + 1];
+          rgba[i + 2] = pixels[i + (bgra ? 0 : 2)];
+          rgba[i + 3] = pixels[i + 3];
+        }
+        const context = preview.getContext('2d');
+        context.putImageData(new ImageData(rgba, width, height), 0, 0);
+        let binary = '';
+        for (let i = 0; i < pixels.length; i += 32768) {
+          binary += String.fromCharCode(...pixels.subarray(i, i + 32768));
+        }
+        return { pixels: btoa(binary), width, height, format: renderer.format };
+      };
+
+      const initialStats = await drawAt(0);
+      if (initialStats.drawCalls < 5 || initialStats.tris < 1) {
+        throw new Error(`Expected one skinned mesh plus four HDR/bloom composite passes; got ${JSON.stringify(initialStats)}`);
+      }
+
+      report({
+        status: 'ready',
+        adapter: renderer.adapterName,
+        adapterInfo,
+        backend: renderer.backend,
+        bloom: true,
+        skinning: true,
+        stats: initialStats,
+      });
+      window.__fourjsSetSkinPose = async (x) => {
+        const stats = await drawAt(x);
+        return { ...stats, offset: x };
+      };
+      window.__fourjsCaptureFinalComposite = captureFinalComposite;
+      window.__fourjsDispose = () => {
+        finalTexture.destroy();
+        renderer.dispose();
+      };
+    } catch (error) {
+      report({ status: 'failed', error: error?.stack || String(error) });
+    }
+  </script>
+</body>
+</html>

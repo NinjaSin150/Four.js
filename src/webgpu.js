@@ -13,8 +13,20 @@
 import { m4, M4, num, frustumPlanes } from './math.js';
 
 const MAX_POINT_LIGHTS = 4;
-const UNIFORM_STRIDE = 512; // per-draw uniform slot (struct ~320 B, 256-aligned)
+const MESH_UNIFORM_BYTES = 448; // 2 matrices + 8 vec4s + 8 point-light vec4s
+const UNIFORM_STRIDE = 512; // per-draw slot, 256-byte aligned
 const SKY_STRIDE = 128;
+
+function normalMatrix(model) {
+  const inverse = M4();
+  m4.invert(inverse, model);
+  const out = M4();
+  for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) out[c * 4 + r] = inverse[r * 4 + c];
+  out[3] = out[7] = out[11] = 0;
+  out[12] = out[13] = out[14] = 0;
+  out[15] = 1;
+  return out;
+}
 
 // WebGPU enum constants: use the real globals when present (browser), fall
 // back to the spec-stable numeric values so Node/tests work without a DOM.
@@ -29,6 +41,7 @@ const WGSL_MESH = /* wgsl */ `
 struct Uniforms {
   viewProj  : mat4x4<f32>,
   model     : mat4x4<f32>,
+  normal    : mat4x4<f32>,
   color     : vec4<f32>,   // rgb, a unused
   params    : vec4<f32>,   // metallic, roughness, opacity, texEnabled
   emissive  : vec4<f32>,   // rgb * intensity, w unused
@@ -37,7 +50,7 @@ struct Uniforms {
   ambient   : vec4<f32>,   // rgb, w unused
   fog       : vec4<f32>,   // density, exposure, fogMix, unused
   eye       : vec4<f32>,
-  points    : array<vec4<f32>, 12>, // 4 x (xyz pos, w range) + 4 x (rgb, w intensity) interleaved
+  points    : array<vec4<f32>, 8>, // 4 x (xyz pos, w range) + 4 x (rgb, w intensity)
 };
 @group(0) @binding(0) var<uniform> U : Uniforms;
 @group(0) @binding(1) var samp : sampler;
@@ -56,7 +69,7 @@ fn vs_mesh(@location(0) inPos : vec3<f32>, @location(1) inNormal : vec3<f32>, @l
   let wp = U.model * vec4<f32>(inPos, 1.0);
   out.pos = U.viewProj * wp;
   out.world = wp.xyz;
-  out.normal = normalize((U.model * vec4<f32>(inNormal, 0.0)).xyz);
+  out.normal = normalize((U.normal * vec4<f32>(inNormal, 0.0)).xyz);
   out.uv = inUV;
   return out;
 }
@@ -214,7 +227,7 @@ export class WebGPURenderer {
     this._sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'repeat', addressModeV: 'repeat' });
     this._bgl = device.createBindGroupLayout({
       entries: [
-        { binding: 0, visibility: GSTAGE.VERTEX | GSTAGE.FRAGMENT, buffer: { type: 'uniform' } },
+        { binding: 0, visibility: GSTAGE.VERTEX | GSTAGE.FRAGMENT, buffer: { type: 'uniform', minBindingSize: MESH_UNIFORM_BYTES } },
         { binding: 1, visibility: GSTAGE.FRAGMENT, sampler: { type: 'filtering' } },
         { binding: 2, visibility: GSTAGE.FRAGMENT, texture: { sampleType: 'float' } },
       ],
@@ -261,7 +274,7 @@ export class WebGPURenderer {
       },
       fragment: { module, entryPoint: 'fs_mesh', targets },
       primitive: { topology: 'triangle-list', cullMode: 'back' },
-      depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
+      depthStencil: { format: 'depth24plus', depthWriteEnabled: !blend, depthCompare: 'less' },
       multisample: { count: 4 },
     });
   }
@@ -298,17 +311,25 @@ export class WebGPURenderer {
   _texture(tex) {
     if (!tex) return null;
     let entry = this._texCache.get(tex);
-    if (entry) return entry;
-    if (!tex.image || !tex.ready) return null;
+    if (!tex.image || !tex.ready) {
+      if (entry) { entry.texture.destroy?.(); this._texCache.delete(tex); }
+      return null;
+    }
     const img = tex.image;
     const w = img.videoWidth || img.width || 64, h = img.videoHeight || img.height || 64;
+    const version = tex.version ?? 0;
+    if (entry && entry.version === version && entry.source === img
+      && entry.width === w && entry.height === h) return entry.view;
+    if (entry) { entry.texture.destroy?.(); this._texCache.delete(tex); }
+    let gtex = null;
     try {
-      const gtex = this.device.createTexture({ size: [w, h], format: 'rgba8unorm', usage: GTEX.TEXTURE_BINDING | GTEX.COPY_DST | GTEX.RENDER_ATTACHMENT });
+      gtex = this.device.createTexture({ size: [w, h], format: 'rgba8unorm', usage: GTEX.TEXTURE_BINDING | GTEX.COPY_DST | GTEX.RENDER_ATTACHMENT });
       this.device.queue.copyExternalImageToTexture({ source: img }, { texture: gtex }, [w, h]);
-      entry = gtex.createView();
+      entry = { texture: gtex, view: gtex.createView(), version, source: img, width: w, height: h };
       this._texCache.set(tex, entry);
-      return entry;
+      return entry.view;
     } catch {
+      gtex?.destroy?.();
       return null;
     }
   }
@@ -330,6 +351,7 @@ export class WebGPURenderer {
     this._ensureTargets(w, h);
     const viewProj = M4();
     m4.mul(viewProj, cam.proj, cam.view);
+    m4.invert(this._invVP, viewProj);
     const planes = state.culling !== false ? frustumPlanes(viewProj) : null;
 
     scene.evaluate?.();
@@ -396,29 +418,40 @@ export class WebGPURenderer {
       pass.draw(3);
     }
 
-    pass.setPipeline(this._pipeline);
+    const eye = cam.pos || [0, 2, 10];
+    const isTransparent = (e) => {
+      const mat = e.mesh?.material || {};
+      return num(mat.opacity, 1, 0, 1) < 0.999 || !!mat.transparent;
+    };
+    const distanceSq = (e) => {
+      const dx = e.world[12] - eye[0], dy = e.world[13] - eye[1], dz = e.world[14] - eye[2];
+      return dx * dx + dy * dy + dz * dz;
+    };
+    const drawables = [...scene.entities.values()].filter((e) => e.visible && e.mesh?.geo);
+    drawables.sort((a, b) => {
+      const ta = isTransparent(a), tb = isTransparent(b);
+      if (ta !== tb) return ta ? 1 : -1;
+      return ta ? distanceSq(b) - distanceSq(a) : 0;
+    });
     let slot = 0;
-    for (const e of scene.entities.values()) {
-      if (!e.visible || !e.mesh?.geo) continue;
+    for (const e of drawables) {
       const geo = e.mesh.geo;
       const mat = e.mesh.material || {};
       const buffers = this._geoBuffers(geo);
-      // frustum cull by bounding sphere: local half-diagonal scaled by the
-      // largest world-matrix column length (rotation+scale invariant enough)
+      // Transform the local AABB conservatively; column-length sphere scaling
+      // can under-bound a sheared world transform and reject visible geometry.
       if (planes) {
         const [lo, hi] = geo.aabb;
         const cx = (lo[0] + hi[0]) / 2, cy = (lo[1] + hi[1]) / 2, cz = (lo[2] + hi[2]) / 2;
         const c = m4.transformPoint(e.world, [cx, cy, cz]);
-        const hd = Math.hypot(hi[0] - cx, hi[1] - cy, hi[2] - cz);
-        const s = Math.max(
-          Math.hypot(e.world[0], e.world[1], e.world[2]),
-          Math.hypot(e.world[4], e.world[5], e.world[6]),
-          Math.hypot(e.world[8], e.world[9], e.world[10]),
-        );
-        const radius = Math.max(hd * s, 0.001);
+        const hx = (hi[0] - lo[0]) * 0.5, hy = (hi[1] - lo[1]) * 0.5, hz = (hi[2] - lo[2]) * 0.5;
+        const ex = Math.abs(e.world[0]) * hx + Math.abs(e.world[4]) * hy + Math.abs(e.world[8]) * hz;
+        const ey = Math.abs(e.world[1]) * hx + Math.abs(e.world[5]) * hy + Math.abs(e.world[9]) * hz;
+        const ez = Math.abs(e.world[2]) * hx + Math.abs(e.world[6]) * hy + Math.abs(e.world[10]) * hz;
         let outside = false;
         for (const pl of planes) {
           const dist = pl[0] * c[0] + pl[1] * c[1] + pl[2] * c[2] + pl[3];
+          const radius = Math.abs(pl[0]) * ex + Math.abs(pl[1]) * ey + Math.abs(pl[2]) * ez;
           if (dist < -radius) { outside = true; break; }
         }
         if (outside) { stats.culled++; continue; }
@@ -426,34 +459,34 @@ export class WebGPURenderer {
       // uniforms for this draw
       uf.set(viewProj, 0);
       uf.set(e.world, 16);
+      uf.set(normalMatrix(e.world), 32);
       const rgb = mat.color || [0.8, 0.8, 0.82];
-      uf.set([rgb[0], rgb[1], rgb[2], 1], 32);
-      uf.set([num(mat.metallic, 0, 0, 1), num(mat.roughness, 0.55, 0, 1), num(mat.opacity, 1, 0, 1), mat.tex && mat.texEnabled && this._texture(mat.tex) ? 1 : 0], 36);
+      uf.set([rgb[0], rgb[1], rgb[2], 1], 48);
+      uf.set([num(mat.metallic, 0, 0, 1), num(mat.roughness, 0.55, 0, 1), num(mat.opacity, 1, 0, 1), mat.tex && mat.texEnabled && this._texture(mat.tex) ? 1 : 0], 52);
       const em = mat.emissive || [0, 0, 0];
       const ei = num(mat.emissiveIntensity, 1, 0, 64);
-      uf.set([em[0] * ei, em[1] * ei, em[2] * ei, 0], 40);
-      uf.set([sunDir[0], sunDir[1], sunDir[2], sun.intensity], 44);
-      uf.set([...sun.color, 1], 48);
-      uf.set([Math.min(2, ambient[0]), Math.min(2, ambient[1]), Math.min(2, ambient[2]), 1], 52);
-      uf.set([num(fog.density, 0.006, 0, 1), exposure, 1, 0], 56);
-      const eye = cam.pos || [0, 2, 10];
-      uf.set([eye[0], eye[1], eye[2], 1], 60);
+      uf.set([em[0] * ei, em[1] * ei, em[2] * ei, 0], 56);
+      uf.set([sunDir[0], sunDir[1], sunDir[2], sun.intensity], 60);
+      uf.set([...sun.color, 1], 64);
+      uf.set([Math.min(2, ambient[0]), Math.min(2, ambient[1]), Math.min(2, ambient[2]), 1], 68);
+      uf.set([num(fog.density, 0.006, 0, 1), exposure, 1, 0], 72);
+      uf.set([eye[0], eye[1], eye[2], 1], 76);
       points.forEach((p, i) => {
-        uf.set([p.pos[0], p.pos[1], p.pos[2], p.range], 64 + i * 8);
-        uf.set([p.color[0], p.color[1], p.color[2], p.intensity], 68 + i * 8);
+        uf.set([p.pos[0], p.pos[1], p.pos[2], p.range], 80 + i * 8);
+        uf.set([p.color[0], p.color[1], p.color[2], p.intensity], 84 + i * 8);
       });
       const base = slot % 128;
-      this.device.queue.writeBuffer(this._uniform, base * UNIFORM_STRIDE, uf, 0, 80);
+      this.device.queue.writeBuffer(this._uniform, base * UNIFORM_STRIDE, uf);
       const bgEntries = [
-        { binding: 0, resource: { buffer: this._uniform, offset: base * UNIFORM_STRIDE, size: 320 } },
+        { binding: 0, resource: { buffer: this._uniform, offset: base * UNIFORM_STRIDE, size: MESH_UNIFORM_BYTES } },
         { binding: 1, resource: this._sampler },
         { binding: 2, resource: (mat.tex && mat.texEnabled ? this._texture(mat.tex) : null) || this._fallbackView() },
       ];
       pass.setBindGroup(0, this.device.createBindGroup({ layout: this._bgl, entries: bgEntries }));
       pass.setVertexBuffer(0, buffers.vbuf);
       pass.setIndexBuffer(buffers.ibuf, buffers.indexFormat);
-      const transparent = num(mat.opacity, 1, 0, 1) < 0.999 || mat.transparent;
-      if (transparent) pass.setPipeline(this._pipelineBlend);
+      const transparent = isTransparent(e);
+      pass.setPipeline(transparent ? this._pipelineBlend : this._pipeline);
       pass.drawIndexed(buffers.count);
       stats.drawCalls++;
       stats.tris += buffers.count / 3;
@@ -476,8 +509,11 @@ export class WebGPURenderer {
   dispose() {
     for (const [, e] of this._geoCache) { e.vbuf.destroy?.(); e.ibuf.destroy?.(); }
     this._geoCache.clear();
+    for (const [, e] of this._texCache) e.texture.destroy?.();
+    this._texCache.clear();
     this._msaaTex?.destroy?.();
     this._depthTex?.destroy?.();
+    this._fallbackTex?.destroy?.();
     this._uniform?.destroy?.();
     this._skyUniform?.destroy?.();
     try { this.device.destroy?.(); } catch { /* already lost */ }

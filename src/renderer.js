@@ -34,6 +34,8 @@ import { buildLods, pickLod, decimate, hasSkin, withFlatNormals, MAX_SKIN_BONES 
 import { Material } from './materials.js';
 
 const MAX_LIGHTS = 8;
+const IDENTITY_MAT4 = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+const IDENTITY_MAT3 = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
 // Shader time wraps at 400*pi seconds (~21 min): every animated shader
 // coefficient (waves 1.15/1.5/2.2/2.85, emissive 2.4, stars 2.0, nebula
 // 0.005) completes an integer number of cycles in that span, so the wrap
@@ -1249,6 +1251,7 @@ export class Renderer {
    *  AABB would falsely cull limbs swung outside it. */
   _cullAABB(scene, e) {
     const rig = e.rig || e.mesh?.rig || null;
+    if (rig?.gltfWorldSpace === true && hasSkin(e.mesh?.geo)) return null;
     const b = rig?.bounds;
     let lo, hi;
     if (b && b.min && b.max
@@ -1464,9 +1467,10 @@ export class Renderer {
     }
     let frontCW = false;
     for (const e of singles) {
-      const mirrored = isMirrored(e.world);
+      const worldSpaceSkin = hasSkin(e.mesh.geo) && this._rigOf(e)?.gltfWorldSpace === true;
+      const mirrored = worldSpaceSkin ? false : isMirrored(e.world);
       if (mirrored !== frontCW) { gl.frontFace(mirrored ? gl.CW : gl.CCW); frontCW = mirrored; }
-      this._um4(this.pDepth, 'uModel', e.world);
+      this._um4(this.pDepth, 'uModel', worldSpaceSkin ? IDENTITY_MAT4 : e.world);
       this._setSkin(this.pDepth, e, e.mesh.geo);
       const entry = this._geo(e.mesh.geo);
       if (!entry) continue;
@@ -1757,6 +1761,7 @@ export class Renderer {
       const mesh = e.mesh, mat = mesh.material || {};
       let g = this._lodGeo(e, mesh.geo, camPos, state);
       if (mat.flat) g = this._flatGeo(g); // face normals, not smooth
+      const worldSpaceSkin = hasSkin(g) && this._rigOf(e)?.gltfWorldSpace === true;
       const entry = this._geo(g);
       if (!entry) return;
       // Culling: double-sided materials disable it; mirrored entities
@@ -1766,7 +1771,7 @@ export class Renderer {
         if (wantCullOff) gl.disable(gl.CULL_FACE); else gl.enable(gl.CULL_FACE);
         cullOff = wantCullOff;
       }
-      const mirrored = isMirrored(e.world);
+      const mirrored = worldSpaceSkin ? false : isMirrored(e.world);
       if (mirrored !== frontCW) { gl.frontFace(mirrored ? gl.CW : gl.CCW); frontCW = mirrored; }
       // userData.tint multiplies base colour (same as the batched path,
       // so a singleton batch routed here does not lose its tint).
@@ -1792,9 +1797,10 @@ export class Renderer {
       const prog = useFast ? progFast : progFull;
       if (!this._meshIsFallback) {
         useProg(prog, useFast ? 'fast' : 'full');
-        this._um4(prog, 'uModel', e.world);
+        this._um4(prog, 'uModel', worldSpaceSkin ? IDENTITY_MAT4 : e.world);
         if (!useFast) this._setSkin(prog, e, g);
-        normalMatrix(e.world, nmScratch);
+        if (worldSpaceSkin) nmScratch.set(IDENTITY_MAT3);
+        else normalMatrix(e.world, nmScratch);
         this._um3(prog, 'uNormalMat', nmScratch);
         this._u3(prog, 'uMatColor', matColor);
         this._u1(prog, 'uMetallic', num(mat.metallic, 0, 0, 1));
@@ -1828,7 +1834,7 @@ export class Renderer {
         this.stats.tris += entry.count / 3;
       } else {
         useProg(prog, 'fallback');
-        this._um4(prog, 'uModel', e.world);
+        this._um4(prog, 'uModel', worldSpaceSkin ? IDENTITY_MAT4 : e.world);
         this._setSkin(prog, e, g);
         this._u3(prog, 'uMatColor', matColor);
         this._uploadProcedural(prog, mat);

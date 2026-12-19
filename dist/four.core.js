@@ -2026,16 +2026,29 @@ function geo(positions, normals, uvs, indices, skin = null) {
     uv[i * 2] = num(uvs?.[i * 2], 0, -1e6, 1e6);
     uv[i * 2 + 1] = num(uvs?.[i * 2 + 1], 0, -1e6, 1e6);
   }
-  const cleanIdx = [];
   const srcIdx = indices || [];
-  for (let i = 0; i + 2 < Math.min(srcIdx.length || 0, MAX_VERTS * 3); i += 3) {
+  const indexLimit = Math.min(srcIdx.length || 0, MAX_VERTS * 3);
+  const validTriangle = (i) => {
     const a = srcIdx[i], b = srcIdx[i + 1], c = srcIdx[i + 2];
-    if (!Number.isInteger(a) || !Number.isInteger(b) || !Number.isInteger(c)) continue;
-    if (a < 0 || b < 0 || c < 0 || a >= vCount || b >= vCount || c >= vCount) continue;
-    if (a === b || b === c || a === c) continue;
-    cleanIdx.push(a, b, c);
+    if (!Number.isInteger(a) || !Number.isInteger(b) || !Number.isInteger(c)) return false;
+    if (a < 0 || b < 0 || c < 0 || a >= vCount || b >= vCount || c >= vCount) return false;
+    if (a === b || b === c || a === c) return false;
+    const ax = pos[a * 3], ay = pos[a * 3 + 1], az = pos[a * 3 + 2];
+    const abx = pos[b * 3] - ax, aby = pos[b * 3 + 1] - ay, abz = pos[b * 3 + 2] - az;
+    const acx = pos[c * 3] - ax, acy = pos[c * 3 + 1] - ay, acz = pos[c * 3 + 2] - az;
+    const nx = aby * acz - abz * acy, ny = abz * acx - abx * acz, nz = abx * acy - aby * acx;
+    return nx !== 0 || ny !== 0 || nz !== 0;
+  };
+  let cleanCount = 0;
+  for (let i = 0; i + 2 < indexLimit; i += 3) if (validTriangle(i)) cleanCount += 3;
+  const idx = vCount > 65535 ? new Uint32Array(cleanCount) : new Uint16Array(cleanCount);
+  let write = 0;
+  for (let i = 0; i + 2 < indexLimit; i += 3) {
+    if (!validTriangle(i)) continue;
+    idx[write++] = srcIdx[i];
+    idx[write++] = srcIdx[i + 1];
+    idx[write++] = srcIdx[i + 2];
   }
-  const idx = vCount > 65535 ? new Uint32Array(cleanIdx) : new Uint16Array(cleanIdx);
   const aabb = vCount ? [[x0, y0, z0], [x1, y1, z1]] : [[0, 0, 0], [0, 0, 0]];
   const out = { positions: pos, normals: nor, uvs: uv, indices: idx, aabb, lods: null };
   if (skin && hasSkin({ positions: pos, skinIndices: skin.skinIndices, skinWeights: skin.skinWeights })) {
@@ -3564,6 +3577,8 @@ var MAT = {
 
 // src/renderer.js
 var MAX_LIGHTS = 8;
+var IDENTITY_MAT4 = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+var IDENTITY_MAT3 = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
 var SHADER_TIME_PERIOD = 400 * Math.PI;
 function shaderTime(t) {
   if (!Number.isFinite(t)) return 0;
@@ -4807,6 +4822,7 @@ var Renderer = class {
    *  AABB would falsely cull limbs swung outside it. */
   _cullAABB(scene, e) {
     const rig = e.rig || e.mesh?.rig || null;
+    if (rig?.gltfWorldSpace === true && hasSkin(e.mesh?.geo)) return null;
     const b = rig?.bounds;
     let lo, hi;
     if (b && b.min && b.max && [b.min[0], b.min[1], b.min[2], b.max[0], b.max[1], b.max[2]].every(Number.isFinite)) {
@@ -5039,12 +5055,13 @@ var Renderer = class {
     }
     let frontCW = false;
     for (const e of singles) {
-      const mirrored = isMirrored(e.world);
+      const worldSpaceSkin = hasSkin(e.mesh.geo) && this._rigOf(e)?.gltfWorldSpace === true;
+      const mirrored = worldSpaceSkin ? false : isMirrored(e.world);
       if (mirrored !== frontCW) {
         gl.frontFace(mirrored ? gl.CW : gl.CCW);
         frontCW = mirrored;
       }
-      this._um4(this.pDepth, "uModel", e.world);
+      this._um4(this.pDepth, "uModel", worldSpaceSkin ? IDENTITY_MAT4 : e.world);
       this._setSkin(this.pDepth, e, e.mesh.geo);
       const entry = this._geo(e.mesh.geo);
       if (!entry) continue;
@@ -5305,6 +5322,7 @@ var Renderer = class {
       const mesh = e.mesh, mat = mesh.material || {};
       let g = this._lodGeo(e, mesh.geo, camPos, state);
       if (mat.flat) g = this._flatGeo(g);
+      const worldSpaceSkin = hasSkin(g) && this._rigOf(e)?.gltfWorldSpace === true;
       const entry = this._geo(g);
       if (!entry) return;
       const wantCullOff = isDoubleSided(mat);
@@ -5313,7 +5331,7 @@ var Renderer = class {
         else gl.enable(gl.CULL_FACE);
         cullOff = wantCullOff;
       }
-      const mirrored = isMirrored(e.world);
+      const mirrored = worldSpaceSkin ? false : isMirrored(e.world);
       if (mirrored !== frontCW) {
         gl.frontFace(mirrored ? gl.CW : gl.CCW);
         frontCW = mirrored;
@@ -5340,9 +5358,10 @@ var Renderer = class {
       const prog = useFast ? progFast : progFull;
       if (!this._meshIsFallback) {
         useProg(prog, useFast ? "fast" : "full");
-        this._um4(prog, "uModel", e.world);
+        this._um4(prog, "uModel", worldSpaceSkin ? IDENTITY_MAT4 : e.world);
         if (!useFast) this._setSkin(prog, e, g);
-        normalMatrix(e.world, nmScratch);
+        if (worldSpaceSkin) nmScratch.set(IDENTITY_MAT3);
+        else normalMatrix(e.world, nmScratch);
         this._um3(prog, "uNormalMat", nmScratch);
         this._u3(prog, "uMatColor", matColor);
         this._u1(prog, "uMetallic", num(mat.metallic, 0, 0, 1));
@@ -5380,7 +5399,7 @@ var Renderer = class {
         this.stats.tris += entry.count / 3;
       } else {
         useProg(prog, "fallback");
-        this._um4(prog, "uModel", e.world);
+        this._um4(prog, "uModel", worldSpaceSkin ? IDENTITY_MAT4 : e.world);
         this._setSkin(prog, e, g);
         this._u3(prog, "uMatColor", matColor);
         this._uploadProcedural(prog, mat);
@@ -6610,11 +6629,17 @@ function scaleVec(v) {
   });
 }
 var posVec = (v) => vec3(v, [0, 0, 0], -1e6, 1e6);
+function updateLocalMatrix(entity, parentWorld) {
+  if (parentWorld) entity._localMatrixOverride = null;
+  if (!parentWorld && entity._localMatrixOverride) entity.local.set(entity._localMatrixOverride);
+  else m4.fromTRS(entity.local, entity.position, entity.rotation, entity.scale);
+}
 var Entity = class {
   constructor(propsIn = {}) {
     const props = propsIn && typeof propsIn === "object" ? propsIn : {};
     this.id = NEXT_ID++;
     this.name = typeof props.name === "string" && props.name ? props.name.slice(0, 200) : "Entity";
+    this._localMatrixOverride = null;
     this.parent = props.parent ?? null;
     this.position = posVec(props.position);
     this.rotation = quatNorm(props.rotation, [0, 0, 0, 1]);
@@ -6638,7 +6663,17 @@ var Entity = class {
       };
     }
   }
+  get parent() {
+    return this._parent;
+  }
+  set parent(v) {
+    if (v === this._parent) return;
+    this._parent = v;
+    this._localMatrixOverride = null;
+    this._dirty = true;
+  }
   set position(v) {
+    this._localMatrixOverride = null;
     this._position = posVec(v);
     this._dirty = true;
   }
@@ -6646,6 +6681,7 @@ var Entity = class {
     return this._position;
   }
   set rotation(v) {
+    this._localMatrixOverride = null;
     this._rotation = quatNorm(v, [0, 0, 0, 1]);
     this._dirty = true;
   }
@@ -6653,6 +6689,7 @@ var Entity = class {
     return this._rotation;
   }
   set scale(v) {
+    this._localMatrixOverride = null;
     this._scale = scaleVec(v);
     this._dirty = true;
   }
@@ -6851,8 +6888,14 @@ var Scene = class {
     const id = idOrEntity && typeof idOrEntity === "object" ? idOrEntity.id : idOrEntity;
     const e = this.entities.get(id);
     if (!e) return false;
+    this.evaluate();
     for (const c of this.entities.values()) {
-      if (c.parent === id) c.parent = null;
+      if (c.parent === id) {
+        const world = new Float32Array(c.world);
+        c.parent = null;
+        c._localMatrixOverride = world;
+        c._dirty = true;
+      }
     }
     if (e.collection) this.collections.get(e.collection)?._members.delete(id);
     this.constraints = this.constraints.filter((c) => c.entityId !== id);
@@ -7097,7 +7140,7 @@ var Scene = class {
         visited.add(e.id);
         const dirty = frame.parentDirty || e._dirty;
         if (dirty) {
-          m4.fromTRS(e.local, e.position, e.rotation, e.scale);
+          updateLocalMatrix(e, frame.parentWorld);
           if (frame.parentWorld) m4.mul(e.world, frame.parentWorld, e.local);
           else e.world.set(e.local);
           e._dirty = false;
@@ -7132,7 +7175,7 @@ var Scene = class {
       }
       if (path.has(e.id)) continue;
       path.add(e.id);
-      m4.fromTRS(e.local, e.position, e.rotation, e.scale);
+      updateLocalMatrix(e, frame.parentWorld);
       if (frame.parentWorld) m4.mul(e.world, frame.parentWorld, e.local);
       else e.world.set(e.local);
       e._dirty = false;
@@ -7199,6 +7242,7 @@ var clamp2 = (v, a, b) => v < a ? a : v > b ? b : v;
 var len3 = (v) => Math.hypot(v[0], v[1], v[2]);
 var finite = (v, d) => Number.isFinite(v) ? v : d;
 var MAX_COORD = 1e7;
+var MAX_SUBSTEPS = 128;
 var clampMag = (v) => v < -MAX_COORD ? -MAX_COORD : v > MAX_COORD ? MAX_COORD : v;
 var vec32 = (v, d = [0, 0, 0]) => {
   const src = v && typeof v === "object" && !Array.isArray(v) && !ArrayBuffer.isView(v) && ("x" in v || "y" in v || "z" in v) ? [v.x, v.y, v.z] : v;
@@ -7536,7 +7580,7 @@ var PhysicsWorld = class {
         const minExtent = Math.min(_ext[0], _ext[1], _ext[2]);
         const disp = (len3(b.vel) + gMag * dt) * dt;
         if (minExtent > 0 && disp > 2 * minExtent) {
-          sub = Math.max(sub, Math.min(32, Math.ceil(disp / (2 * minExtent))));
+          sub = Math.max(sub, Math.min(MAX_SUBSTEPS, Math.ceil(disp / (2 * minExtent))));
         }
       }
     }
@@ -11289,7 +11333,9 @@ function createRNG(seed = 1) {
   rng.int = (min = 0, max = 1) => {
     const a = Math.ceil(fin4(min)), b = Math.floor(fin4(max, 1));
     if (b < a) return a;
-    const r = a * (1 - rng()) + b * rng();
+    const t = rng();
+    const span = b - a;
+    const r = Number.isSafeInteger(span) && span < Number.MAX_SAFE_INTEGER ? a + Math.floor(t * (span + 1)) : Math.floor(a * (1 - t) + b * t);
     return Number.isFinite(r) ? Math.min(b, Math.max(a, Math.floor(r))) : a;
   };
   rng.pick = (arr) => Array.isArray(arr) && arr.length ? arr[Math.floor(rng() * arr.length)] : void 0;

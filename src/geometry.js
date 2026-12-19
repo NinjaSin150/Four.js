@@ -52,16 +52,27 @@ function geo(positions, normals, uvs, indices, skin = null) {
     nor[o] = nx; nor[o + 1] = ny; nor[o + 2] = nz;
     uv[i * 2] = num(uvs?.[i * 2], 0, -1e6, 1e6); uv[i * 2 + 1] = num(uvs?.[i * 2 + 1], 0, -1e6, 1e6);
   }
-  const cleanIdx = [];
   const srcIdx = indices || [];
-  for (let i = 0; i + 2 < Math.min(srcIdx.length || 0, MAX_VERTS * 3); i += 3) {
+  const indexLimit = Math.min(srcIdx.length || 0, MAX_VERTS * 3);
+  const validTriangle = (i) => {
     const a = srcIdx[i], b = srcIdx[i + 1], c = srcIdx[i + 2];
-    if (!Number.isInteger(a) || !Number.isInteger(b) || !Number.isInteger(c)) continue;
-    if (a < 0 || b < 0 || c < 0 || a >= vCount || b >= vCount || c >= vCount) continue;
-    if (a === b || b === c || a === c) continue;
-    cleanIdx.push(a, b, c);
+    if (!Number.isInteger(a) || !Number.isInteger(b) || !Number.isInteger(c)) return false;
+    if (a < 0 || b < 0 || c < 0 || a >= vCount || b >= vCount || c >= vCount) return false;
+    if (a === b || b === c || a === c) return false;
+    const ax = pos[a * 3], ay = pos[a * 3 + 1], az = pos[a * 3 + 2];
+    const abx = pos[b * 3] - ax, aby = pos[b * 3 + 1] - ay, abz = pos[b * 3 + 2] - az;
+    const acx = pos[c * 3] - ax, acy = pos[c * 3 + 1] - ay, acz = pos[c * 3 + 2] - az;
+    const nx = aby * acz - abz * acy, ny = abz * acx - abx * acz, nz = abx * acy - aby * acx;
+    return nx !== 0 || ny !== 0 || nz !== 0;
+  };
+  let cleanCount = 0;
+  for (let i = 0; i + 2 < indexLimit; i += 3) if (validTriangle(i)) cleanCount += 3;
+  const idx = vCount > 65535 ? new Uint32Array(cleanCount) : new Uint16Array(cleanCount);
+  let write = 0;
+  for (let i = 0; i + 2 < indexLimit; i += 3) {
+    if (!validTriangle(i)) continue;
+    idx[write++] = srcIdx[i]; idx[write++] = srcIdx[i + 1]; idx[write++] = srcIdx[i + 2];
   }
-  const idx = vCount > 65535 ? new Uint32Array(cleanIdx) : new Uint16Array(cleanIdx);
   const aabb = vCount ? [[x0, y0, z0], [x1, y1, z1]] : [[0, 0, 0], [0, 0, 0]];
   const out = { positions: pos, normals: nor, uvs: uv, indices: idx, aabb, lods: null };
   if (skin && hasSkin({ positions: pos, skinIndices: skin.skinIndices, skinWeights: skin.skinWeights })) {

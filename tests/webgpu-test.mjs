@@ -3,7 +3,9 @@
 // CI), verifying: automatic selection, silent fallback on every failure mode,
 // and that the WebGPU backend consumes the exact same scene graph the WebGL2
 // Renderer consumes.
-import { resolveBackend, WebGPURenderer, Renderer, createScene, material, MAT, geo } from '../dist/four.js';
+import { resolveBackend, WebGPURenderer } from '../src/webgpu.js';
+import { Renderer } from '../src/renderer.js';
+import { createScene, material, MAT, geo } from '../dist/four.js';
 
 let pass = 0, fail = 0;
 function check(name, ok, detail = '') {
@@ -51,13 +53,20 @@ function makeDevice(trace) {
     createSampler: () => ({ __sampler: true }),
     createBindGroupLayout: () => ({ __bgl: true }),
     createPipelineLayout: () => ({ __pl: true }),
-    createRenderPipeline: (desc) => { trace?.pipelines?.push(desc); return { __pipeline: true }; },
-    createTexture: ({ size }) => ({ width: size[0], height: size[1], createView: () => ({ __view: true }), destroy() { }, __texture: true }),
-    createBindGroup: () => ({ __bg: true }),
+    createRenderPipeline: (desc) => { trace?.pipelines?.push(desc); return { __pipeline: true, desc }; },
+    createTexture: ({ size }) => {
+      const texture = {
+        width: size[0], height: size[1], createView: () => ({ __view: true }),
+        destroy() { this.destroyed = true; trace?.textureDestroys?.push(this); }, __texture: true,
+      };
+      trace?.textures?.push(texture);
+      return texture;
+    },
+    createBindGroup: (desc) => { trace?.bindGroups?.push(desc); return { __bg: true }; },
     createCommandEncoder: () => ({
       beginRenderPass: () => {
         const pass = {
-          setPipeline() { }, setBindGroup() { }, setVertexBuffer() { }, setIndexBuffer() { },
+          setPipeline(pipeline) { trace?.pipelineUses?.push(pipeline); }, setBindGroup() { }, setVertexBuffer() { }, setIndexBuffer() { },
           draw(n) { trace?.draws?.push(n); }, drawIndexed(n) { trace?.drawsIndexed?.push(n); }, end() { trace?.passes?.push(1); },
         };
         return pass;
@@ -66,8 +75,8 @@ function makeDevice(trace) {
     }),
     queue: {
       submit(cmds) { trace?.submits?.push(cmds); },
-      writeBuffer(buf, off, data) { trace?.writes?.push({ buf, off, data }); },
-      copyExternalImageToTexture() { },
+      writeBuffer(buf, off, data, dataOffset, size) { trace?.writes?.push({ buf, off, data: data?.slice?.() || data, dataOffset, size }); },
+      copyExternalImageToTexture(source, destination, size) { trace?.copies?.push({ source, destination, size }); },
       writeTexture() { },
     },
     destroy() { trace?.destroyed?.push(1); },
@@ -95,7 +104,7 @@ function makeCanvas() {
 
 function makeScene() {
   const scene = createScene();
-  scene.addPrimitive('Cube', { position: [0, 1, 0] });
+  scene.addPrimitive('Cube', { position: [0, 1, 0], scale: [2, 1, 0.5] });
   scene.addPrimitive('Sphere', { position: [3, 1, 2] });
   scene.addPrimitive('Torus', { position: [-3, 1, 1] });
   scene.add({
@@ -106,6 +115,9 @@ function makeScene() {
     name: 'Lamp', light: { type: 'point', color: [1, 0.6, 0.2], intensity: 30, range: 16 },
     position: [0, 4, 0],
   });
+  scene.add({ name: 'Lamp 2', light: { type: 'point', color: [0.2, 0.8, 0.4], intensity: 20, range: 18 }, position: [1, 2, 3] });
+  scene.add({ name: 'Lamp 3', light: { type: 'point', color: [0.3, 0.4, 1], intensity: 25, range: 22 }, position: [2, 3, 4] });
+  scene.add({ name: 'Lamp 4', light: { type: 'point', color: [0.4, 0.7, 0.9], intensity: 42, range: 31 }, position: [3, 4, 5] });
   return scene;
 }
 
@@ -120,21 +132,73 @@ const state = { shadows: true, bloom: true, exposure: 1, culling: true, sky: tru
 
 // ---------- success path: WebGPU consumes the same scene graph ----------
 {
-  const trace = { draws: [], drawsIndexed: [], pipelines: [], codes: [], submits: [], writes: [], passes: [], destroyed: [] };
+  const trace = { draws: [], drawsIndexed: [], pipelines: [], pipelineUses: [], bindGroups: [], codes: [], submits: [], writes: [], passes: [], destroyed: [], textures: [], textureDestroys: [], copies: [] };
   const env = makeEnv(true, null, trace);
   const canvas = makeCanvas();
   const gpu = await WebGPURenderer.create(canvas, {}, env);
   check('WebGPURenderer.create succeeds with a working mock device', !!gpu && gpu.backend === 'webgpu');
   check('adapter name surfaced', gpu.adapterName === 'MockGPU 9000', gpu.adapterName);
   gpu.render(makeScene(), cam, state);
+  const firstSky = trace.writes.find((w) => w.buf === gpu._skyUniform)?.data?.slice?.(0, 16);
   check('draws one indexed call per visible mesh (3)', trace.drawsIndexed.length === 3, `${trace.drawsIndexed.length} indexed + ${trace.draws.length} sky`);
   check('sky pass + mesh pass submitted', trace.passes?.length >= 1 || trace.submits.length >= 1);
+  const movedCam = { ...cam, pos: [4, 6, 14], target: [0, 1, 0], view: new Float32Array(16), proj: new Float32Array(cam.proj) };
+  F.m4.lookAt(movedCam.view, movedCam.pos, movedCam.target, [0, 1, 0]);
+  gpu.render(makeScene(), movedCam, state);
+  const skyWrites = trace.writes.filter((w) => w.buf === gpu._skyUniform);
+  const movedSky = skyWrites.at(-1)?.data?.slice?.(0, 16);
+  const expectedVP = F.m4.mul(new Float32Array(16), movedCam.proj, movedCam.view);
+  const expectedInvVP = F.m4.invert(new Float32Array(16), expectedVP);
+  check('sky inverse view-projection follows camera changes', !!firstSky && !!movedSky &&
+    firstSky.some((v, i) => Math.abs(v - movedSky[i]) > 1e-4) &&
+    movedSky.every((v, i) => Math.abs(v - expectedInvVP[i]) < 1e-4));
   check('uniform blocks written per draw (>= 4: sky + 3 meshes)', trace.writes.length >= 4, `${trace.writes.length} writes`);
+  const meshGroup = trace.bindGroups.find((g) => g.entries?.some((e) => e.binding === 0 && e.resource?.buffer?.size > 128));
+  check('mesh uniform binding matches full WGSL struct size', meshGroup?.entries?.find((e) => e.binding === 0)?.resource?.size === 448,
+    `size=${meshGroup?.entries?.find((e) => e.binding === 0)?.resource?.size}`);
+  const meshUniformBuffer = meshGroup?.entries?.find((e) => e.binding === 0)?.resource?.buffer;
+  const meshWrite = trace.writes.find((w) => w.buf === meshUniformBuffer && w.off === 0);
+  check('full aligned uniform slot is uploaded', meshWrite?.data?.length === 128 && meshWrite?.size === undefined,
+    `floats=${meshWrite?.data?.length} sizeArg=${meshWrite?.size}`);
+  check('inverse-transpose normal handles non-uniform scale', !!meshWrite?.data &&
+    Math.abs(meshWrite.data[32] - 0.5) < 1e-5 && Math.abs(meshWrite.data[37] - 1) < 1e-5 &&
+    Math.abs(meshWrite.data[42] - 2) < 1e-5 && trace.codes.some((code) => code.includes('U.normal * vec4<f32>(inNormal')));
+  const fourthLight = meshWrite?.data?.slice(104, 112) || [];
+  check('all four point lights fit in uploaded uniforms', fourthLight.length === 8 &&
+    Math.abs(fourthLight[0] - 3) < 1e-5 && Math.abs(fourthLight[2] - 5) < 1e-5 &&
+    Math.abs(fourthLight[4] - 0.4) < 1e-5 && Math.abs(fourthLight[7] - 42) < 1e-5,
+    JSON.stringify([...fourthLight]));
+  check('transparent pipeline preserves depth test without depth writes', trace.pipelines.some((p) =>
+    p.fragment?.targets?.[0]?.blend && p.depthStencil?.depthCompare === 'less' && p.depthStencil?.depthWriteEnabled === false));
   check('stats mirror the WebGL2 stats contract', gpu.stats.drawCalls === 3 && gpu.stats.tris > 0 && typeof gpu.stats.culled === 'number', JSON.stringify(gpu.stats));
   check('WGSL mesh + sky shaders compiled', trace.codes.length >= 2);
   gpu.releaseGeo({ __unknown: true });
+  const imageTexture = { ready: true, version: 1, image: { width: 2, height: 2 } };
+  const firstTextureView = gpu._texture(imageTexture);
+  const firstGpuTexture = trace.textures.at(-1);
+  imageTexture.version++;
+  imageTexture.image = { width: 4, height: 2 };
+  const secondTextureView = gpu._texture(imageTexture);
+  const secondGpuTexture = trace.textures.at(-1);
+  check('WebGPU texture cache refreshes changed image versions', !!firstTextureView && !!secondTextureView &&
+    firstTextureView !== secondTextureView && firstGpuTexture !== secondGpuTexture && firstGpuTexture.destroyed === true);
   gpu.dispose();
-  check('dispose destroys device without throwing', trace.destroyed.length === 1);
+  check('dispose destroys device and cached image textures', trace.destroyed.length === 1 && secondGpuTexture.destroyed === true);
+}
+
+// ---------- conservative culling under parent-scale/child-rotation shear ----------
+{
+  const trace = { drawsIndexed: [], textures: [], textureDestroys: [], destroyed: [] };
+  const gpu = await WebGPURenderer.create(makeCanvas(), {}, makeEnv(true, null, trace));
+  const scene = createScene();
+  const parent = scene.add({ scale: [10, 1, 1] });
+  scene.add({ parent: parent.id, position: [0.75, 0, 0], rotation: F.quat.fromEulerDeg([0, 45, 0]),
+    mesh: { geo: geo.cube(), material: material() } });
+  const identityCam = { pos: [0, 0, 0], view: F.m4.identity(new Float32Array(16)), proj: F.m4.identity(new Float32Array(16)) };
+  gpu.render(scene, identityCam, { sky: false, culling: true });
+  check('WebGPU culling retains visible geometry under shear', gpu.stats.drawCalls === 1 && gpu.stats.culled === 0,
+    JSON.stringify(gpu.stats));
+  gpu.dispose();
 }
 
 // ---------- same scene graph through the WebGL2 interface (Node = noGL) ----------

@@ -40,11 +40,18 @@ function scaleVec(v) {
 // (1e308) otherwise overflows the Float32 world matrix to Infinity.
 const posVec = (v) => vec3(v, [0, 0, 0], -1e6, 1e6);
 
+function updateLocalMatrix(entity, parentWorld) {
+  if (parentWorld) entity._localMatrixOverride = null;
+  if (!parentWorld && entity._localMatrixOverride) entity.local.set(entity._localMatrixOverride);
+  else m4.fromTRS(entity.local, entity.position, entity.rotation, entity.scale);
+}
+
 export class Entity {
   constructor(propsIn = {}) {
     const props = propsIn && typeof propsIn === 'object' ? propsIn : {};
     this.id = NEXT_ID++;
     this.name = typeof props.name === 'string' && props.name ? props.name.slice(0, 200) : 'Entity';
+    this._localMatrixOverride = null;
     this.parent = props.parent ?? null;
     this.position = posVec(props.position);
     this.rotation = quatNorm(props.rotation, [0, 0, 0, 1]);
@@ -68,11 +75,18 @@ export class Entity {
       };
     }
   }
-  set position(v) { this._position = posVec(v); this._dirty = true; }
+  get parent() { return this._parent; }
+  set parent(v) {
+    if (v === this._parent) return;
+    this._parent = v;
+    this._localMatrixOverride = null;
+    this._dirty = true;
+  }
+  set position(v) { this._localMatrixOverride = null; this._position = posVec(v); this._dirty = true; }
   get position() { return this._position; }
-  set rotation(v) { this._rotation = quatNorm(v, [0, 0, 0, 1]); this._dirty = true; }
+  set rotation(v) { this._localMatrixOverride = null; this._rotation = quatNorm(v, [0, 0, 0, 1]); this._dirty = true; }
   get rotation() { return this._rotation; }
-  set scale(v) { this._scale = scaleVec(v); this._dirty = true; }
+  set scale(v) { this._localMatrixOverride = null; this._scale = scaleVec(v); this._dirty = true; }
   get scale() { return this._scale; }
   /** Documented convenience: queue/delegate a constraint spec. */
   addConstraint(spec) {
@@ -255,9 +269,15 @@ export class Scene {
     const id = idOrEntity && typeof idOrEntity === 'object' ? idOrEntity.id : idOrEntity;
     const e = this.entities.get(id);
     if (!e) return false;
-    // detach children to root, preserving them
+    // Capture evaluated world transforms before detaching children to root.
+    this.evaluate();
     for (const c of this.entities.values()) {
-      if (c.parent === id) c.parent = null;
+      if (c.parent === id) {
+        const world = new Float32Array(c.world);
+        c.parent = null;
+        c._localMatrixOverride = world;
+        c._dirty = true;
+      }
     }
     if (e.collection) this.collections.get(e.collection)?._members.delete(id);
     // Constraints/tracks/drivers owned by the entity go with it.
@@ -508,7 +528,7 @@ export class Scene {
         visited.add(e.id);
         const dirty = frame.parentDirty || e._dirty;
         if (dirty) {
-          m4.fromTRS(e.local, e.position, e.rotation, e.scale);
+          updateLocalMatrix(e, frame.parentWorld);
           if (frame.parentWorld) m4.mul(e.world, frame.parentWorld, e.local);
           else e.world.set(e.local);
           e._dirty = false;
@@ -545,7 +565,7 @@ export class Scene {
       if (frame.exit) { path.delete(e.id); continue; }
       if (path.has(e.id)) continue; // parent cycle guard
       path.add(e.id);
-      m4.fromTRS(e.local, e.position, e.rotation, e.scale);
+      updateLocalMatrix(e, frame.parentWorld);
       if (frame.parentWorld) m4.mul(e.world, frame.parentWorld, e.local);
       else e.world.set(e.local);
       e._dirty = false;

@@ -123,7 +123,8 @@ export class AnimationClip {
     }
     this._trackEntries = Object.entries(this.tracks); // cached for sample()
     const d = num(o.duration, NaN);
-    this.duration = Math.min(86400, Number.isFinite(d) && d > 0 ? d : maxTime);
+    const requestedDuration = Number.isFinite(d) && d > 0 ? d : 0;
+    this.duration = Math.min(86400, Math.max(maxTime, requestedDuration));
     // Timed events: [{ time, name, data? }] (t/type aliases accepted).
     // Malformed entries are dropped; looping clips wrap times into range.
     this.events = [];

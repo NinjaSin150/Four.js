@@ -449,6 +449,26 @@ const app = create('#stage', { editor: true });   // F1 / ~ toggles it
 // or: const editor = new SceneEditor(app); editor.toggle();
 ```
 
+## WebGPU rendering and skeletal skinning (v2)
+
+The standard `create()` engine continues to use its WebGL2 renderer. To use the
+optional WebGPU renderer directly, import it from the dedicated package entry;
+its vertex shader deforms rigged meshes using the rig's live bone matrices (up to
+64 bones and four joint influences per vertex), including GLB world-space skins.
+
+```js
+import { WebGPURenderer } from 'four.js/webgpu';
+
+const renderer = await WebGPURenderer.create(canvas);
+renderer.render(scene, camera, { sky: true });
+```
+
+`WebGPURenderer.create()` throws if WebGPU or a usable adapter/device is
+unavailable. Use `resolveBackend()` from the same entry to check support and
+choose a WebGL2 fallback when needed. The renderer can share Four.js scene,
+camera, geometry, and material data, but it is not automatically wired into
+`create()`.
+
 ## Render modes: headed, headless, hybrid (v2)
 
 For humans *and* AI agents driving the engine:

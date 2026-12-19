@@ -40,6 +40,18 @@ for (let i = 0; i < results.length; i++) {
   console.log(`${files[i]}  ${(text.length / 1024).toFixed(1)} kB  (gzip ${(gzipSync(text).length / 1024).toFixed(1)} kB)`);
 }
 
+const webgpuResult = await build({
+  ...common,
+  entryPoints: ['src/webgpu-entry.js'],
+  format: 'esm',
+  minify: false,
+  write: false,
+  outfile: `${outdir}/four.webgpu.js`,
+});
+const webgpuText = webgpuResult.outputFiles[0].text;
+writeFileSync(`${outdir}/four.webgpu.js`, webgpuText);
+console.log(`four.webgpu.js  ${(webgpuText.length / 1024).toFixed(1)} kB  (gzip ${(gzipSync(webgpuText).length / 1024).toFixed(1)} kB)`);
+
 
 // ---------------------------------------------------------------- core entry
 // dist/four.core.js is the lean `four.js/core` subpath: the same entry and
@@ -1013,6 +1025,39 @@ export default create;
 
 writeFileSync(`${outdir}/four.d.ts`, DTS);
 console.log(`four.d.ts  ${(DTS.length / 1024).toFixed(1)} kB`);
+
+const WEBGPU_DTS = `import type { CameraState, RenderState, RendererStats, Scene } from './four.js';
+
+export interface WebGPUEnvironment {
+  gpu?: {
+    requestAdapter?: (...args: any[]) => Promise<unknown>;
+    getPreferredCanvasFormat?: () => string;
+  };
+}
+
+export declare function resolveBackend(
+  opts?: { backend?: 'auto' | 'webgpu' | 'webgl2' },
+  env?: WebGPUEnvironment | null,
+): 'webgpu' | 'webgl2' | 'none';
+
+export declare class WebGPURenderer {
+  private constructor();
+  static isSupported(env?: WebGPUEnvironment | null): boolean;
+  static create(
+    canvas: HTMLCanvasElement,
+    opts?: Record<string, unknown>,
+    env?: WebGPUEnvironment | null,
+  ): Promise<WebGPURenderer>;
+  readonly canvas: HTMLCanvasElement;
+  readonly backend: 'webgpu';
+  readonly stats: RendererStats;
+  readonly adapterName: string;
+  render(scene: Scene, camera: CameraState, state?: RenderState): void;
+  dispose(): void;
+}
+`;
+writeFileSync(`${outdir}/four.webgpu.d.ts`, WEBGPU_DTS);
+console.log(`four.webgpu.d.ts  ${(WEBGPU_DTS.length / 1024).toFixed(1)} kB`);
 
 // Core declarations: re-export only what four.core.js actually ships, so
 // importing an excluded name (SceneEditor, Rig, loadGLB, ...) from

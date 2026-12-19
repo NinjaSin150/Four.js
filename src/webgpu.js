@@ -1,6 +1,6 @@
-// Four.js — WebGPU renderer (v1.3.0).
-// Auto-selected when `navigator.gpu` can provide an adapter+device; any failure
-// falls back to the WebGL2 backend without throwing (see Engine._bootBackend).
+// Four.js — optional WebGPU renderer.
+// Create it explicitly with WebGPURenderer.create(); callers can use
+// resolveBackend() and handle WebGL2 fallback when WebGPU is unavailable.
 // Consumes the exact same scene graph API and transform data as the WebGL2
 // Renderer: render(scene, camera, state) walks the same entities, uses the
 // same camera view/proj matrices and the same geometry/material objects.
@@ -11,11 +11,16 @@
 // the WebGL2 backend for now — state flags are honored gracefully.
 
 import { m4, M4, num, frustumPlanes } from './math.js';
+import { hasSkin, MAX_SKIN_BONES } from './geometry.js';
 
 const MAX_POINT_LIGHTS = 4;
 const MESH_UNIFORM_BYTES = 448; // 2 matrices + 8 vec4s + 8 point-light vec4s
 const UNIFORM_STRIDE = 512; // per-draw slot, 256-byte aligned
 const SKY_STRIDE = 128;
+const DRAW_SLOTS = 128;
+const BONE_FLOATS = MAX_SKIN_BONES * 16;
+const BONE_BYTES = BONE_FLOATS * Float32Array.BYTES_PER_ELEMENT;
+const IDENTITY_MAT4 = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
 
 function normalMatrix(model) {
   const inverse = M4();
@@ -48,13 +53,14 @@ struct Uniforms {
   sun       : vec4<f32>,   // xyz dir (towards light), w intensity
   sunColor  : vec4<f32>,   // rgb, w unused
   ambient   : vec4<f32>,   // rgb, w unused
-  fog       : vec4<f32>,   // density, exposure, fogMix, unused
+  fog       : vec4<f32>,   // density, exposure, fogMix, skinEnabled
   eye       : vec4<f32>,
   points    : array<vec4<f32>, 8>, // 4 x (xyz pos, w range) + 4 x (rgb, w intensity)
 };
 @group(0) @binding(0) var<uniform> U : Uniforms;
 @group(0) @binding(1) var samp : sampler;
 @group(0) @binding(2) var tex : texture_2d<f32>;
+@group(0) @binding(3) var<storage, read> bones : array<mat4x4<f32>>;
 
 struct VOut {
   @builtin(position) pos : vec4<f32>,
@@ -63,13 +69,34 @@ struct VOut {
   @location(2) uv : vec2<f32>,
 };
 
+fn skinMatrix(joints : vec4<u32>, weights : vec4<f32>) -> mat4x4<f32> {
+  var w = max(weights, vec4<f32>(0.0));
+  let sum = dot(w, vec4<f32>(1.0));
+  if (sum < 0.000001) {
+    return mat4x4<f32>(vec4<f32>(1.0, 0.0, 0.0, 0.0), vec4<f32>(0.0, 1.0, 0.0, 0.0),
+      vec4<f32>(0.0, 0.0, 1.0, 0.0), vec4<f32>(0.0, 0.0, 0.0, 1.0));
+  }
+  w /= sum;
+  let idx = min(joints, vec4<u32>(63u));
+  return bones[idx.x] * w.x + bones[idx.y] * w.y + bones[idx.z] * w.z + bones[idx.w] * w.w;
+}
+
 @vertex
-fn vs_mesh(@location(0) inPos : vec3<f32>, @location(1) inNormal : vec3<f32>, @location(2) inUV : vec2<f32>) -> VOut {
+fn vs_mesh(@location(0) inPos : vec3<f32>, @location(1) inNormal : vec3<f32>, @location(2) inUV : vec2<f32>,
+  @location(3) inJoints : vec4<u32>, @location(4) inWeights : vec4<f32>) -> VOut {
   var out : VOut;
-  let wp = U.model * vec4<f32>(inPos, 1.0);
+  var localPos = inPos;
+  var localNormal = inNormal;
+  if (U.fog.w > 0.5) {
+    let skin = skinMatrix(inJoints, inWeights);
+    localPos = (skin * vec4<f32>(inPos, 1.0)).xyz;
+    let skinnedNormal = (skin * vec4<f32>(inNormal, 0.0)).xyz;
+    if (length(skinnedNormal) > 0.000001) { localNormal = normalize(skinnedNormal); }
+  }
+  let wp = U.model * vec4<f32>(localPos, 1.0);
   out.pos = U.viewProj * wp;
   out.world = wp.xyz;
-  out.normal = normalize((U.normal * vec4<f32>(inNormal, 0.0)).xyz);
+  out.normal = normalize((U.normal * vec4<f32>(localNormal, 0.0)).xyz);
   out.uv = inUV;
   return out;
 }
@@ -224,18 +251,25 @@ export class WebGPURenderer {
     this._w = 0; this._h = 0;
     this._uniform = device.createBuffer({ size: UNIFORM_STRIDE * 128, usage: GBUF.UNIFORM | GBUF.COPY_DST });
     this._skyUniform = device.createBuffer({ size: SKY_STRIDE, usage: GBUF.UNIFORM | GBUF.COPY_DST });
+    this._boneBuffer = device.createBuffer({ size: BONE_BYTES * DRAW_SLOTS, usage: GBUF.STORAGE | GBUF.COPY_DST });
+    this._boneScratch = new Float32Array(BONE_FLOATS);
     this._sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'repeat', addressModeV: 'repeat' });
     this._bgl = device.createBindGroupLayout({
       entries: [
         { binding: 0, visibility: GSTAGE.VERTEX | GSTAGE.FRAGMENT, buffer: { type: 'uniform', minBindingSize: MESH_UNIFORM_BYTES } },
         { binding: 1, visibility: GSTAGE.FRAGMENT, sampler: { type: 'filtering' } },
         { binding: 2, visibility: GSTAGE.FRAGMENT, texture: { sampleType: 'float' } },
+        { binding: 3, visibility: GSTAGE.VERTEX, buffer: { type: 'read-only-storage', minBindingSize: BONE_BYTES } },
       ],
     });
     const meshModule = device.createShaderModule({ code: WGSL_MESH, label: 'four-mesh' });
     const skyModule = device.createShaderModule({ code: WGSL_SKY, label: 'four-sky' });
     this._pipeline = this._makePipeline(meshModule, false);
     this._pipelineBlend = this._makePipeline(meshModule, true);
+    this._pipelineSkin = this._makePipeline(meshModule, false, true);
+    this._pipelineBlendSkin = this._makePipeline(meshModule, true, true);
+    this._zeroSkinBuffer = device.createBuffer({ size: 32, usage: GBUF.VERTEX | GBUF.COPY_DST });
+    device.queue.writeBuffer(this._zeroSkinBuffer, 0, new Uint32Array(8));
     this._skyBgl = device.createBindGroupLayout({
       entries: [{ binding: 0, visibility: GSTAGE.VERTEX | GSTAGE.FRAGMENT, buffer: { type: 'uniform' } }],
     });
@@ -256,7 +290,7 @@ export class WebGPURenderer {
     })();
   }
 
-  _makePipeline(module, blend) {
+  _makePipeline(module, blend, skinned = false) {
     const targets = [{
       format: this.format,
       blend: blend ? {
@@ -270,6 +304,7 @@ export class WebGPURenderer {
         module, entryPoint: 'vs_mesh',
         buffers: [
           { arrayStride: 32, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }, { shaderLocation: 1, offset: 12, format: 'float32x3' }, { shaderLocation: 2, offset: 24, format: 'float32x2' }] },
+          { arrayStride: skinned ? 32 : 0, attributes: [{ shaderLocation: 3, offset: 0, format: 'uint32x4' }, { shaderLocation: 4, offset: 16, format: 'float32x4' }] },
         ],
       },
       fragment: { module, entryPoint: 'fs_mesh', targets },
@@ -294,16 +329,32 @@ export class WebGPURenderer {
     const pos = geo.positions, nor = geo.normals, uv = geo.uvs, idx = geo.indices;
     const vcount = pos.length / 3;
     const inter = new Float32Array(vcount * 8);
+    const skinned = hasSkin(geo);
+    const skinBytes = skinned ? new ArrayBuffer(vcount * 8 * Float32Array.BYTES_PER_ELEMENT) : null;
+    const skinJoints = skinned ? new Uint32Array(skinBytes) : null;
+    const skinWeights = skinned ? new Float32Array(skinBytes) : null;
     for (let i = 0; i < vcount; i++) {
       inter[i * 8] = pos[i * 3]; inter[i * 8 + 1] = pos[i * 3 + 1]; inter[i * 8 + 2] = pos[i * 3 + 2];
       inter[i * 8 + 3] = nor ? nor[i * 3] : 0; inter[i * 8 + 4] = nor ? nor[i * 3 + 1] : 1; inter[i * 8 + 5] = nor ? nor[i * 3 + 2] : 0;
       inter[i * 8 + 6] = uv ? uv[i * 2] : 0; inter[i * 8 + 7] = uv ? uv[i * 2 + 1] : 0;
+      if (skinned) for (let k = 0; k < 4; k++) {
+        const offset = i * 4 + k;
+        const joint = Number(geo.skinIndices[offset]);
+        const weight = Number(geo.skinWeights[offset]);
+        skinJoints[i * 8 + k] = Number.isFinite(joint) ? Math.min(MAX_SKIN_BONES - 1, Math.max(0, Math.round(joint))) : 0;
+        skinWeights[i * 8 + 4 + k] = Number.isFinite(weight) && weight > 0 ? weight : 0;
+      }
     }
     const vbuf = this.device.createBuffer({ size: inter.byteLength, usage: GBUF.VERTEX | GBUF.COPY_DST });
     this.device.queue.writeBuffer(vbuf, 0, inter);
+    let sbuf = null;
+    if (skinned) {
+      sbuf = this.device.createBuffer({ size: skinBytes.byteLength, usage: GBUF.VERTEX | GBUF.COPY_DST });
+      this.device.queue.writeBuffer(sbuf, 0, skinBytes);
+    }
     const ibuf = this.device.createBuffer({ size: idx.byteLength, usage: GBUF.INDEX | GBUF.COPY_DST });
     this.device.queue.writeBuffer(ibuf, 0, idx);
-    entry = { vbuf, ibuf, count: idx.length, indexFormat: idx instanceof Uint32Array ? 'uint32' : 'uint16' };
+    entry = { vbuf, sbuf, ibuf, count: idx.length, indexFormat: idx instanceof Uint32Array ? 'uint32' : 'uint16' };
     this._geoCache.set(geo, entry);
     return entry;
   }
@@ -336,7 +387,7 @@ export class WebGPURenderer {
 
   releaseGeo(geo) {
     const e = this._geoCache.get(geo);
-    if (e) { e.vbuf.destroy?.(); e.ibuf.destroy?.(); this._geoCache.delete(geo); }
+    if (e) { e.vbuf.destroy?.(); e.sbuf?.destroy?.(); e.ibuf.destroy?.(); this._geoCache.delete(geo); }
   }
 
   /**
@@ -438,9 +489,15 @@ export class WebGPURenderer {
       const geo = e.mesh.geo;
       const mat = e.mesh.material || {};
       const buffers = this._geoBuffers(geo);
+      const rig = e.rig || e.mesh?.rig || null;
+      const skinMatrices = hasSkin(geo) && rig?.skinMatrices?.length >= 16 ? rig.skinMatrices : null;
+      const worldSpaceSkin = !!skinMatrices && rig.gltfWorldSpace === true;
       // Transform the local AABB conservatively; column-length sphere scaling
       // can under-bound a sheared world transform and reject visible geometry.
-      if (planes) {
+      // Static geometry bounds do not enclose animated vertices. Match the
+      // WebGL backend: leave valid skinned rigs uncullled until posed bounds
+      // can represent the actual deformed mesh.
+      if (planes && !skinMatrices) {
         const [lo, hi] = geo.aabb;
         const cx = (lo[0] + hi[0]) / 2, cy = (lo[1] + hi[1]) / 2, cz = (lo[2] + hi[2]) / 2;
         const c = m4.transformPoint(e.world, [cx, cy, cz]);
@@ -458,8 +515,8 @@ export class WebGPURenderer {
       }
       // uniforms for this draw
       uf.set(viewProj, 0);
-      uf.set(e.world, 16);
-      uf.set(normalMatrix(e.world), 32);
+      uf.set(worldSpaceSkin ? IDENTITY_MAT4 : e.world, 16);
+      uf.set(worldSpaceSkin ? IDENTITY_MAT4 : normalMatrix(e.world), 32);
       const rgb = mat.color || [0.8, 0.8, 0.82];
       uf.set([rgb[0], rgb[1], rgb[2], 1], 48);
       uf.set([num(mat.metallic, 0, 0, 1), num(mat.roughness, 0.55, 0, 1), num(mat.opacity, 1, 0, 1), mat.tex && mat.texEnabled && this._texture(mat.tex) ? 1 : 0], 52);
@@ -469,7 +526,7 @@ export class WebGPURenderer {
       uf.set([sunDir[0], sunDir[1], sunDir[2], sun.intensity], 60);
       uf.set([...sun.color, 1], 64);
       uf.set([Math.min(2, ambient[0]), Math.min(2, ambient[1]), Math.min(2, ambient[2]), 1], 68);
-      uf.set([num(fog.density, 0.006, 0, 1), exposure, 1, 0], 72);
+      uf.set([num(fog.density, 0.006, 0, 1), exposure, 1, skinMatrices ? 1 : 0], 72);
       uf.set([eye[0], eye[1], eye[2], 1], 76);
       points.forEach((p, i) => {
         uf.set([p.pos[0], p.pos[1], p.pos[2], p.range], 80 + i * 8);
@@ -477,16 +534,30 @@ export class WebGPURenderer {
       });
       const base = slot % 128;
       this.device.queue.writeBuffer(this._uniform, base * UNIFORM_STRIDE, uf);
+      // Give every draw a 256-byte-aligned storage slice so queued writes for
+      // later meshes cannot overwrite matrices used by earlier draws.
+      this._boneScratch.fill(0);
+      for (let i = 0; i < MAX_SKIN_BONES; i++) this._boneScratch[i * 16] = this._boneScratch[i * 16 + 5]
+        = this._boneScratch[i * 16 + 10] = this._boneScratch[i * 16 + 15] = 1;
+      if (skinMatrices) {
+        const n = Math.min(skinMatrices.length - (skinMatrices.length % 16), BONE_FLOATS);
+        this._boneScratch.set(skinMatrices.subarray ? skinMatrices.subarray(0, n) : skinMatrices.slice(0, n));
+      }
+      this.device.queue.writeBuffer(this._boneBuffer, base * BONE_BYTES, this._boneScratch);
       const bgEntries = [
         { binding: 0, resource: { buffer: this._uniform, offset: base * UNIFORM_STRIDE, size: MESH_UNIFORM_BYTES } },
         { binding: 1, resource: this._sampler },
         { binding: 2, resource: (mat.tex && mat.texEnabled ? this._texture(mat.tex) : null) || this._fallbackView() },
+        { binding: 3, resource: { buffer: this._boneBuffer, offset: base * BONE_BYTES, size: BONE_BYTES } },
       ];
       pass.setBindGroup(0, this.device.createBindGroup({ layout: this._bgl, entries: bgEntries }));
       pass.setVertexBuffer(0, buffers.vbuf);
+      pass.setVertexBuffer(1, skinMatrices ? buffers.sbuf : this._zeroSkinBuffer);
       pass.setIndexBuffer(buffers.ibuf, buffers.indexFormat);
       const transparent = isTransparent(e);
-      pass.setPipeline(transparent ? this._pipelineBlend : this._pipeline);
+      pass.setPipeline(skinMatrices
+        ? (transparent ? this._pipelineBlendSkin : this._pipelineSkin)
+        : (transparent ? this._pipelineBlend : this._pipeline));
       pass.drawIndexed(buffers.count);
       stats.drawCalls++;
       stats.tris += buffers.count / 3;
@@ -507,7 +578,7 @@ export class WebGPURenderer {
   }
 
   dispose() {
-    for (const [, e] of this._geoCache) { e.vbuf.destroy?.(); e.ibuf.destroy?.(); }
+    for (const [, e] of this._geoCache) { e.vbuf.destroy?.(); e.sbuf?.destroy?.(); e.ibuf.destroy?.(); }
     this._geoCache.clear();
     for (const [, e] of this._texCache) e.texture.destroy?.();
     this._texCache.clear();
@@ -516,6 +587,8 @@ export class WebGPURenderer {
     this._fallbackTex?.destroy?.();
     this._uniform?.destroy?.();
     this._skyUniform?.destroy?.();
+    this._boneBuffer?.destroy?.();
+    this._zeroSkinBuffer?.destroy?.();
     try { this.device.destroy?.(); } catch { /* already lost */ }
   }
 }

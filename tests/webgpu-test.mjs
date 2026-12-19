@@ -4,6 +4,7 @@
 // and that the WebGPU backend consumes the exact same scene graph the WebGL2
 // Renderer consumes.
 import { resolveBackend, WebGPURenderer } from '../src/webgpu.js';
+import * as publicWebGPU from 'four.js/webgpu';
 import { Renderer } from '../src/renderer.js';
 import { createScene, material, MAT, geo } from '../dist/four.js';
 
@@ -15,6 +16,7 @@ function check(name, ok, detail = '') {
 
 // ---------- pure selection logic ----------
 check('auto + no navigator.gpu -> webgl2', resolveBackend({}, null) === 'webgl2');
+check('public WebGPU entry exports the renderer and resolver', typeof publicWebGPU.WebGPURenderer === 'function' && typeof publicWebGPU.WebGPURenderer.isSupported === 'function' && typeof publicWebGPU.resolveBackend === 'function');
 check('webgl2 forced -> webgl2 even with gpu', resolveBackend({ backend: 'webgl2' }, makeEnv(true)) === 'webgl2');
 check('auto + gpu present -> webgpu', resolveBackend({}, makeEnv(true)) === 'webgpu');
 check('webgpu forced without gpu -> webgl2 fallback (never throws)', resolveBackend({ backend: 'webgpu' }, null) === 'webgl2');
@@ -51,7 +53,7 @@ function makeDevice(trace) {
     createShaderModule: ({ code }) => { trace?.codes?.push(code); return shader(); },
     createBuffer: ({ size }) => ({ size, __buffer: true }),
     createSampler: () => ({ __sampler: true }),
-    createBindGroupLayout: () => ({ __bgl: true }),
+    createBindGroupLayout: (desc) => { trace?.layouts?.push(desc); return { __bgl: true, desc }; },
     createPipelineLayout: () => ({ __pl: true }),
     createRenderPipeline: (desc) => { trace?.pipelines?.push(desc); return { __pipeline: true, desc }; },
     createTexture: ({ size }) => {
@@ -66,7 +68,8 @@ function makeDevice(trace) {
     createCommandEncoder: () => ({
       beginRenderPass: () => {
         const pass = {
-          setPipeline(pipeline) { trace?.pipelineUses?.push(pipeline); }, setBindGroup() { }, setVertexBuffer() { }, setIndexBuffer() { },
+          setPipeline(pipeline) { trace?.pipelineUses?.push(pipeline); }, setBindGroup() { },
+          setVertexBuffer(slot, buffer) { trace?.vertexBuffers?.push({ slot, buffer }); }, setIndexBuffer() { },
           draw(n) { trace?.draws?.push(n); }, drawIndexed(n) { trace?.drawsIndexed?.push(n); }, end() { trace?.passes?.push(1); },
         };
         return pass;
@@ -132,7 +135,7 @@ const state = { shadows: true, bloom: true, exposure: 1, culling: true, sky: tru
 
 // ---------- success path: WebGPU consumes the same scene graph ----------
 {
-  const trace = { draws: [], drawsIndexed: [], pipelines: [], pipelineUses: [], bindGroups: [], codes: [], submits: [], writes: [], passes: [], destroyed: [], textures: [], textureDestroys: [], copies: [] };
+  const trace = { draws: [], drawsIndexed: [], pipelines: [], pipelineUses: [], bindGroups: [], layouts: [], vertexBuffers: [], codes: [], submits: [], writes: [], passes: [], destroyed: [], textures: [], textureDestroys: [], copies: [] };
   const env = makeEnv(true, null, trace);
   const canvas = makeCanvas();
   const gpu = await WebGPURenderer.create(canvas, {}, env);
@@ -162,7 +165,7 @@ const state = { shadows: true, bloom: true, exposure: 1, culling: true, sky: tru
     `floats=${meshWrite?.data?.length} sizeArg=${meshWrite?.size}`);
   check('inverse-transpose normal handles non-uniform scale', !!meshWrite?.data &&
     Math.abs(meshWrite.data[32] - 0.5) < 1e-5 && Math.abs(meshWrite.data[37] - 1) < 1e-5 &&
-    Math.abs(meshWrite.data[42] - 2) < 1e-5 && trace.codes.some((code) => code.includes('U.normal * vec4<f32>(inNormal')));
+    Math.abs(meshWrite.data[42] - 2) < 1e-5 && trace.codes.some((code) => code.includes('U.normal * vec4<f32>(localNormal')));
   const fourthLight = meshWrite?.data?.slice(104, 112) || [];
   check('all four point lights fit in uploaded uniforms', fourthLight.length === 8 &&
     Math.abs(fourthLight[0] - 3) < 1e-5 && Math.abs(fourthLight[2] - 5) < 1e-5 &&
@@ -172,6 +175,12 @@ const state = { shadows: true, bloom: true, exposure: 1, culling: true, sky: tru
     p.fragment?.targets?.[0]?.blend && p.depthStencil?.depthCompare === 'less' && p.depthStencil?.depthWriteEnabled === false));
   check('stats mirror the WebGL2 stats contract', gpu.stats.drawCalls === 3 && gpu.stats.tris > 0 && typeof gpu.stats.culled === 'number', JSON.stringify(gpu.stats));
   check('WGSL mesh + sky shaders compiled', trace.codes.length >= 2);
+  const meshPipeline = trace.pipelines.find((p) => p.vertex?.entryPoint === 'vs_mesh');
+  const skinLayout = trace.layouts.find((layout) => layout.entries?.some((entry) => entry.binding === 3));
+  check('mesh pipeline declares joint and weight vertex streams', meshPipeline?.vertex?.buffers?.[1]?.attributes?.some((a) => a.shaderLocation === 3 && a.format === 'uint32x4') &&
+    meshPipeline?.vertex?.buffers?.[1]?.attributes?.some((a) => a.shaderLocation === 4 && a.format === 'float32x4'));
+  check('skin matrices use a vertex-visible read-only storage binding', skinLayout?.entries?.find((entry) => entry.binding === 3)?.buffer?.type === 'read-only-storage' &&
+    skinLayout?.entries?.find((entry) => entry.binding === 3)?.visibility === 1);
   gpu.releaseGeo({ __unknown: true });
   const imageTexture = { ready: true, version: 1, image: { width: 2, height: 2 } };
   const firstTextureView = gpu._texture(imageTexture);
@@ -184,6 +193,46 @@ const state = { shadows: true, bloom: true, exposure: 1, culling: true, sky: tru
     firstTextureView !== secondTextureView && firstGpuTexture !== secondGpuTexture && firstGpuTexture.destroyed === true);
   gpu.dispose();
   check('dispose destroys device and cached image textures', trace.destroyed.length === 1 && secondGpuTexture.destroyed === true);
+}
+
+// ---------- animated vertex deformation and posed-geometry culling ----------
+{
+  const trace = { drawsIndexed: [], layouts: [], vertexBuffers: [], bindGroups: [], codes: [], writes: [], pipelines: [], textures: [], textureDestroys: [], destroyed: [] };
+  const gpu = await WebGPURenderer.create(makeCanvas(), {}, makeEnv(true, null, trace));
+  const scene = createScene();
+  const skinnedGeo = geo.cube();
+  const vertexCount = skinnedGeo.positions.length / 3;
+  skinnedGeo.skinIndices = new Uint16Array(vertexCount * 4);
+  skinnedGeo.skinWeights = new Float32Array(vertexCount * 4);
+  for (let i = 0; i < vertexCount; i++) skinnedGeo.skinWeights[i * 4] = 1;
+  const matrices = new Float32Array(16);
+  matrices[0] = matrices[5] = matrices[10] = matrices[15] = 1;
+  matrices[12] = -4;
+  const rig = { skinMatrices: matrices };
+  scene.add({ name: 'Animated', position: [4, 0, 0], mesh: { geo: skinnedGeo, material: material() }, rig });
+  const identityCam = { pos: [0, 0, 0], view: F.m4.identity(new Float32Array(16)), proj: F.m4.identity(new Float32Array(16)) };
+  gpu.render(scene, identityCam, { sky: false, culling: true });
+  const boneWrite = trace.writes.find((write) => write.buf === gpu._boneBuffer && write.off === 0);
+  const meshBinding = trace.bindGroups.find((group) => group.entries?.some((entry) => entry.binding === 3));
+  const uniformBuffer = meshBinding?.entries?.find((entry) => entry.binding === 0)?.resource?.buffer;
+  const skinUniform = trace.writes.find((write) => write.buf === uniformBuffer && write.off === 0)?.data;
+  check('skinned mesh uploads the rig pose into its own storage-buffer slice', boneWrite?.data?.length === 1024 && boneWrite.data[12] === -4 &&
+    meshBinding?.entries?.find((entry) => entry.binding === 3)?.resource?.offset === 0);
+  check('vertex shader enables skinning and binds packed joint/weight attributes', skinUniform?.[75] === 1 &&
+    trace.vertexBuffers.some((entry) => entry.slot === 1 && entry.buffer === gpu._geoCache.get(skinnedGeo)?.sbuf) &&
+    trace.codes.some((code) => code.includes('skinMatrix(inJoints, inWeights)')));
+  check('animated geometry is not rejected by stale bind-pose frustum bounds', gpu.stats.drawCalls === 1 && gpu.stats.culled === 0,
+    JSON.stringify(gpu.stats));
+  const worldScene = createScene();
+  const worldRig = { skinMatrices: new Float32Array(matrices), gltfWorldSpace: true };
+  worldScene.add({ name: 'World-space GLB skin', position: [4, 0, 0], mesh: { geo: skinnedGeo, material: material() }, rig: worldRig });
+  gpu.render(worldScene, identityCam, { sky: false, culling: true });
+  const worldGroup = trace.bindGroups.at(-1);
+  const worldUniformBuffer = worldGroup?.entries?.find((entry) => entry.binding === 0)?.resource?.buffer;
+  const worldUniform = trace.writes.filter((write) => write.buf === worldUniformBuffer && write.off === 0).at(-1)?.data;
+  check('GLB world-space skin bypasses the entity model transform', worldUniform?.slice(16, 32).every((v, i) => v === [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1][i]) &&
+    worldUniform?.slice(32, 48).every((v, i) => v === [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1][i]));
+  gpu.dispose();
 }
 
 // ---------- conservative culling under parent-scale/child-rotation shear ----------

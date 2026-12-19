@@ -19,6 +19,11 @@
       "import": "./dist/four.core.js",
       "default": "./dist/four.core.js"
     },
+    "./webgpu": {
+      "types": "./dist/four.webgpu.d.ts",
+      "import": "./dist/four.webgpu.js",
+      "default": "./dist/four.webgpu.js"
+    },
     "./package.json": "./package.json",
     "./wasm": {
       "types": "./dist/four.d.ts",

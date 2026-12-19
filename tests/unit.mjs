@@ -64,6 +64,22 @@ scene.remove(e);
 check('scene remove disposes', scene.entities.size === 0);
 const probes = scene.buildGI();
 check('GI probes array', Array.isArray(probes));
+const giBudgetScene = createScene();
+for (let i = 0; i < 10; i++) giBudgetScene.add({
+  name: `GI source ${i}`,
+  position: [i, 0, 0],
+  light: { type: 'point', color: [1, 0.5, 0.25], intensity: i + 1, range: 10 },
+});
+giBudgetScene.add({ name: 'hidden GI source', visible: false, position: [99, 0, 0],
+  light: { type: 'point', color: [1, 1, 1], intensity: 1e4, range: 80 } });
+giBudgetScene.evaluate();
+const rankedProbes = giBudgetScene.buildGI();
+check('dynamic GI keeps strongest visible probes within the fixed budget', rankedProbes.length === 8
+  && rankedProbes[0].pos[0] === 9 && rankedProbes[7].pos[0] === 2);
+const movingSource = giBudgetScene.find('GI source 9');
+movingSource.position = [25, 0, 0];
+giBudgetScene.evaluate();
+check('dynamic GI refresh follows moving light sources', giBudgetScene.buildGI()[0].pos[0] === 25);
 const detachScene = createScene();
 const parent = detachScene.add({ position: [3, 0, 0], rotation: quat.fromEulerDeg([0, 35, 0]) });
 const child = detachScene.add({ parent: parent.id, position: [0, 0, -2] });

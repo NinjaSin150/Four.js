@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="data:,">
   <title>Four.js WebGPU hardware smoke test</title>
   <style>
     html, body { margin: 0; background: #111827; color: #e5e7eb; font: 14px/1.5 system-ui, sans-serif; }
@@ -23,7 +24,7 @@
   </main>
   <script type="module">
     import { WebGPURenderer } from '../dist/four.webgpu.js';
-    import { createScene, geo, material, math } from '../dist/four.js';
+    import { createScene, geo, material, math, Texture } from '../dist/four.js';
 
     const output = document.querySelector('#result');
     const canvas = document.querySelector('#stage');
@@ -63,6 +64,21 @@
       renderer.context = { getCurrentTexture: () => finalTexture };
 
       const scene = createScene();
+      const environmentImage = document.createElement('canvas');
+      environmentImage.width = 128;
+      environmentImage.height = 64;
+      const environmentContext = environmentImage.getContext('2d');
+      const environmentGradient = environmentContext.createLinearGradient(0, 0, 0, environmentImage.height);
+      environmentGradient.addColorStop(0, '#8ec5ff');
+      environmentGradient.addColorStop(1, '#202b45');
+      environmentContext.fillStyle = environmentGradient;
+      environmentContext.fillRect(0, 0, environmentImage.width, environmentImage.height);
+      environmentContext.fillStyle = '#fff0bf';
+      environmentContext.beginPath();
+      environmentContext.arc(86, 18, 7, 0, Math.PI * 2);
+      environmentContext.fill();
+      scene.environment = new Texture(environmentImage);
+      scene.environmentIntensity = 0.85;
       const skinnedGeometry = geo.cube();
       const vertexCount = skinnedGeometry.positions.length / 3;
       skinnedGeometry.skinIndices = new Uint16Array(vertexCount * 4);
@@ -165,6 +181,9 @@
       const initialStats = await drawAt(0);
       if (initialStats.drawCalls < 5 || initialStats.tris < 1) {
         throw new Error(`Expected one skinned mesh plus four HDR/bloom composite passes; got ${JSON.stringify(initialStats)}`);
+      }
+      if (!renderer._texCache.has(scene.environment)) {
+        throw new Error('The environment image was not uploaded to the WebGPU texture cache.');
       }
 
       report({

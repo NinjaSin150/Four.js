@@ -343,6 +343,8 @@ export declare class Scene {
   entities: Map<number, Entity>;
   roots: number[];
   sky: { top: RGB; bottom: RGB; sun: RGB; sunIntensity: number; stars: number; sunDir?: Vec3 };
+  environment: Texture | null;
+  environmentIntensity: number;
   fog: { density: number; color: RGB };
   background: RGB;
   particleSystems: ParticleSystem[];

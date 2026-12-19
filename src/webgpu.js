@@ -64,6 +64,13 @@ struct Uniforms {
 @group(0) @binding(1) var samp : sampler;
 @group(0) @binding(2) var tex : texture_2d<f32>;
 @group(0) @binding(3) var<storage, read> bones : array<mat4x4<f32>>;
+@group(0) @binding(4) var environmentTex : texture_2d<f32>;
+
+fn environmentUV(d0 : vec3<f32>) -> vec2<f32> {
+  let d = normalize(d0);
+  return vec2<f32>(atan2(d.z, d.x) * 0.15915494 + 0.5,
+    asin(clamp(d.y, -1.0, 1.0)) * 0.31830989 + 0.5);
+}
 
 struct VOut {
   @builtin(position) pos : vec4<f32>,
@@ -123,7 +130,12 @@ fn fs_mesh(in : VOut) -> @location(0) vec4<f32> {
   let spec = (a2 * a2) / (3.14159265 * dnm * dnm) * (0.05 + metallic * 0.95);
   let diff = max(dot(N, L), 0.0) * (1.0 - metallic * 0.85);
   let hemi = 0.5 + 0.5 * N.y;
-  var col = albedo * (U.sunColor.rgb * U.sun.w * diff + U.ambient.rgb * hemi);
+  var diffuseEnv = U.ambient.rgb * hemi;
+  if (U.ambient.w > 0.5) {
+    let imageIrradiance = textureSampleLevel(environmentTex, samp, environmentUV(N), 0.0).rgb;
+    diffuseEnv = mix(diffuseEnv, imageIrradiance * U.eye.w, 0.78);
+  }
+  var col = albedo * (U.sunColor.rgb * U.sun.w * diff + diffuseEnv);
   col += U.sunColor.rgb * U.sun.w * spec * max(dot(N, H), 0.0);
   // point lights
   for (var i = 0; i < ${MAX_POINT_LIGHTS}; i++) {
@@ -138,6 +150,18 @@ fn fs_mesh(in : VOut) -> @location(0) vec4<f32> {
       col += albedo * lc.rgb * li * nl;
     }
   }
+  let refl = reflect(-V, N);
+  let analyticEnv = mix(vec3<f32>(0.38, 0.40, 0.43), vec3<f32>(0.18, 0.28, 0.42), clamp(refl.y * 0.5 + 0.5, 0.0, 1.0));
+  var envCol = analyticEnv;
+  if (U.ambient.w > 0.5) {
+    let imageSpecular = textureSampleLevel(environmentTex, samp, environmentUV(refl), 0.0).rgb * U.eye.w;
+    envCol = mix(analyticEnv, imageSpecular, 0.92);
+  }
+  let ndv = clamp(dot(N, V), 0.0, 1.0);
+  let f0 = mix(vec3<f32>(0.04), albedo, metallic);
+  let grazing = pow(1.0 - ndv, 5.0);
+  let envF = f0 + (max(vec3<f32>(1.0 - rough), f0) - f0) * grazing;
+  col += envCol * envF * (1.0 - rough * 0.75) * 0.3;
   col += albedo * U.emissive.rgb;
   let dist = length(U.eye.xyz - in.world);
   let fogAmt = clamp(1.0 - exp(-U.fog.x * dist), 0.0, 1.0) * U.fog.z;
@@ -320,6 +344,7 @@ export class WebGPURenderer {
         { binding: 1, visibility: GSTAGE.FRAGMENT, sampler: { type: 'filtering' } },
         { binding: 2, visibility: GSTAGE.FRAGMENT, texture: { sampleType: 'float' } },
         { binding: 3, visibility: GSTAGE.VERTEX, buffer: { type: 'read-only-storage', minBindingSize: BONE_BYTES } },
+        { binding: 4, visibility: GSTAGE.FRAGMENT, texture: { sampleType: 'float' } },
       ],
     });
     this._meshLayout = device.createPipelineLayout({ bindGroupLayouts: [this._bgl] });
@@ -554,6 +579,8 @@ export class WebGPURenderer {
     const fog = scene.fog || { density: 0.006, color: [0.65, 0.72, 0.78] };
     const sky = scene.sky || { top: [0.18, 0.28, 0.42], bottom: [0.72, 0.78, 0.82], sun: [1, 0.96, 0.88], sunIntensity: 2.2 };
     const exposure = num(state.exposure, 1, 0.05, 8);
+    const environmentView = scene.environment ? this._texture(scene.environment) : null;
+    const environmentIntensity = num(scene.environmentIntensity, 1, 0, 16);
 
     const u32 = new Uint32Array(UNIFORM_STRIDE / 4);
     const uf = new Float32Array(u32.buffer);
@@ -647,9 +674,9 @@ export class WebGPURenderer {
       uf.set([em[0] * ei, em[1] * ei, em[2] * ei, 0], 56);
       uf.set([sunDir[0], sunDir[1], sunDir[2], sun.intensity], 60);
       uf.set([...sun.color, 1], 64);
-      uf.set([Math.min(2, ambient[0]), Math.min(2, ambient[1]), Math.min(2, ambient[2]), 1], 68);
+      uf.set([Math.min(2, ambient[0]), Math.min(2, ambient[1]), Math.min(2, ambient[2]), environmentView ? 1 : 0], 68);
       uf.set([num(fog.density, 0.006, 0, 1), exposure, 1, skinMatrices ? 1 : 0], 72);
-      uf.set([eye[0], eye[1], eye[2], 1], 76);
+      uf.set([eye[0], eye[1], eye[2], environmentIntensity], 76);
       points.forEach((p, i) => {
         uf.set([p.pos[0], p.pos[1], p.pos[2], p.range], 80 + i * 8);
         uf.set([p.color[0], p.color[1], p.color[2], p.intensity], 84 + i * 8);
@@ -671,6 +698,7 @@ export class WebGPURenderer {
         { binding: 1, resource: this._sampler },
         { binding: 2, resource: (mat.tex && mat.texEnabled ? this._texture(mat.tex) : null) || this._fallbackView() },
         { binding: 3, resource: { buffer: this._boneBuffer, offset: base * BONE_BYTES, size: BONE_BYTES } },
+        { binding: 4, resource: environmentView || this._fallbackView() },
       ];
       pass.setBindGroup(0, this.device.createBindGroup({ layout: this._bgl, entries: bgEntries }));
       pass.setVertexBuffer(0, buffers.vbuf);

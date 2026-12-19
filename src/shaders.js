@@ -97,6 +97,8 @@ uniform vec3 uProbePos[8];
 uniform vec3 uProbeColor[8];
 uniform float uProbeRadius[8];
 uniform vec3 uSkyCol, uGroundCol;
+uniform sampler2D uEnvironment;
+uniform float uEnvironmentEnabled, uEnvironmentIntensity, uEnvironmentMaxLod;
 uniform float uFogDensity;
 uniform vec3 uFogColor;
 uniform float uGIStrength;
@@ -127,6 +129,12 @@ uniform float uProcContrast;
 //   wave:    animated water normal perturbation + crest lightening
 //   horizon: distance haze fade for ground planes (lawn/sea to the horizon)
 uniform float uProcFlat, uProcWave, uProcHorizon;
+
+vec2 environmentUV(vec3 d){
+  d = normalize(d);
+  return vec2(atan(d.z, d.x) * 0.15915494 + 0.5,
+              asin(clamp(d.y, -1.0, 1.0)) * 0.31830989 + 0.5);
+}
 
 // --- procedural pattern helpers (original GLSL) ----------------------------
 float procHash(vec3 p){
@@ -257,16 +265,18 @@ float shadowFactor(vec3 n){
                * smoothstep(vec2(0.0), vec2(0.07), 1.0 - p.xy);
     return mix(1.0, one, edge1.x * edge1.y);
   }
-  float s = 0.0;
+  float s = 0.0, weightSum = 0.0;
   // Same 9 taps, spread 1.4 texels: softer penumbra, no extra cost.
   for(int x=-1;x<=1;x++) for(int y=-1;y<=1;y++){
     float d = texture(uShadowMap, p.xy + vec2(float(x),float(y)) * uShadowTexel * 1.4).r;
-    s += (p.z - bias) > d ? 0.0 : 1.0;
+    float weight = (x == 0 ? 2.0 : 1.0) * (y == 0 ? 2.0 : 1.0);
+    s += ((p.z - bias) > d ? 0.0 : 1.0) * weight;
+    weightSum += weight;
   }
   // Fade to lit at the shadow-map border instead of a hard cut line.
   vec2 edge = smoothstep(vec2(0.0), vec2(0.07), p.xy)
             * smoothstep(vec2(0.0), vec2(0.07), 1.0 - p.xy);
-  return mix(1.0, s / 9.0, edge.x * edge.y);
+  return mix(1.0, s / max(weightSum, 1.0), edge.x * edge.y);
 }
 vec3 fresnelSchlick(float c, vec3 f0){ float x = clamp(1.0 - c, 0.0, 1.0); float x2 = x * x; return f0 + (1.0 - f0) * (x2 * x2 * x); }
 float distributionGGX(float ndoth, float a){
@@ -482,13 +492,22 @@ void main(){
   // outside the map, so this is inert there.
   float skyOcc = mix(0.58, 1.0, sh);
   color += gi * albedo * (1.0 - uMetallic) * uGIStrength * skyOcc;
-  color += mix(uGroundCol, uSkyCol, N.y * 0.5 + 0.5) * albedo * (1.0 - uMetallic * 0.75) * 0.36 * skyOcc;
+  vec3 envDiffuse = mix(uGroundCol, uSkyCol, N.y * 0.5 + 0.5);
+  if(uEnvironmentEnabled > 0.5){
+    vec3 sampledDiffuse = textureLod(uEnvironment, environmentUV(N), uEnvironmentMaxLod).rgb;
+    envDiffuse = mix(envDiffuse, sampledDiffuse * uEnvironmentIntensity, 0.78);
+  }
+  color += envDiffuse * albedo * (1.0 - uMetallic * 0.75) * 0.36 * skyOcc;
   // Environment reflection with roughness-aware Schlick fresnel (Lagarde):
   // grazing angles pick up the sky/ground gradient, metals tint it by albedo.
   float ndotv = clamp(dot(N, V), 0.0, 1.0);
   float fresX = 1.0 - ndotv; float fresX2 = fresX * fresX; float fres = fresX2 * fresX2 * fresX;
   vec3 refl = reflect(-V, N);
   vec3 envCol = mix(uGroundCol, uSkyCol, pow(refl.y * 0.5 + 0.5, 1.35));
+  if(uEnvironmentEnabled > 0.5){
+    vec3 sampledSpecular = textureLod(uEnvironment, environmentUV(refl), rough * uEnvironmentMaxLod).rgb;
+    envCol = mix(envCol, sampledSpecular * uEnvironmentIntensity, 0.92);
+  }
   if(uShadeQuality < 0.5){
     vec3 envF = surf.f0 + (max(vec3(1.0 - rough), surf.f0) - surf.f0) * fres;
     color += envCol * envF * (1.0 - rough * 0.75) * 0.3 * mix(0.72, 1.0, sh)
@@ -577,8 +596,15 @@ uniform vec3 uProbePos[8];
 uniform vec3 uProbeColor[8];
 uniform float uProbeRadius[8];
 uniform vec3 uSkyCol, uGroundCol;
+uniform sampler2D uEnvironment;
+uniform float uEnvironmentEnabled, uEnvironmentIntensity, uEnvironmentMaxLod;
 uniform float uGIStrength;
 uniform float uShadeQuality; // 1 = shed (skip env/rim), 0/unset = full
+vec2 environmentUV(vec3 d){
+  d = normalize(d);
+  return vec2(atan(d.z, d.x) * 0.15915494 + 0.5,
+              asin(clamp(d.y, -1.0, 1.0)) * 0.31830989 + 0.5);
+}
 float shadowFactor(vec3 n){
   if(uShadowEnabled < 0.5) return 1.0;
   vec4 lp = uShadowVP * vec4(vWorld + n * 0.04, 1.0);
@@ -593,14 +619,16 @@ float shadowFactor(vec3 n){
                * smoothstep(vec2(0.0), vec2(0.07), 1.0 - p.xy);
     return mix(1.0, one, edge1.x * edge1.y);
   }
-  float s = 0.0;
+  float s = 0.0, weightSum = 0.0;
   for(int x=-1;x<=1;x++) for(int y=-1;y<=1;y++){
     float d = texture(uShadowMap, p.xy + vec2(float(x),float(y)) * uShadowTexel * 1.4).r;
-    s += (p.z - bias) > d ? 0.0 : 1.0;
+    float weight = (x == 0 ? 2.0 : 1.0) * (y == 0 ? 2.0 : 1.0);
+    s += ((p.z - bias) > d ? 0.0 : 1.0) * weight;
+    weightSum += weight;
   }
   vec2 edge = smoothstep(vec2(0.0), vec2(0.07), p.xy)
             * smoothstep(vec2(0.0), vec2(0.07), 1.0 - p.xy);
-  return mix(1.0, s / 9.0, edge.x * edge.y);
+  return mix(1.0, s / max(weightSum, 1.0), edge.x * edge.y);
 }
 vec3 fresnelSchlick(float c, vec3 f0){ float x = clamp(1.0 - c, 0.0, 1.0); float x2 = x * x; return f0 + (1.0 - f0) * (x2 * x2 * x); }
 float distributionGGX(float ndoth, float a){
@@ -655,12 +683,21 @@ void main(){
   }
   float skyOcc = mix(0.58, 1.0, sh); // contact grounding, as FS_MESH
   color += gi * albedo * (1.0 - uMetallic) * uGIStrength * skyOcc;
-  color += mix(uGroundCol, uSkyCol, N.y * 0.5 + 0.5) * albedo * (1.0 - uMetallic * 0.75) * 0.36 * skyOcc;
+  vec3 envDiffuse = mix(uGroundCol, uSkyCol, N.y * 0.5 + 0.5);
+  if(uEnvironmentEnabled > 0.5){
+    vec3 sampledDiffuse = textureLod(uEnvironment, environmentUV(N), uEnvironmentMaxLod).rgb;
+    envDiffuse = mix(envDiffuse, sampledDiffuse * uEnvironmentIntensity, 0.78);
+  }
+  color += envDiffuse * albedo * (1.0 - uMetallic * 0.75) * 0.36 * skyOcc;
   float ndotv = clamp(dot(N, V), 0.0, 1.0);
   float fresX = 1.0 - ndotv; float fresX2 = fresX * fresX; float fres = fresX2 * fresX2 * fresX;
   vec3 refl = reflect(-V, N);
   if(uShadeQuality < 0.5){
     vec3 envCol = mix(uGroundCol, uSkyCol, pow(refl.y * 0.5 + 0.5, 1.35));
+  if(uEnvironmentEnabled > 0.5){
+    vec3 sampledSpecular = textureLod(uEnvironment, environmentUV(refl), rough * uEnvironmentMaxLod).rgb;
+    envCol = mix(envCol, sampledSpecular * uEnvironmentIntensity, 0.92);
+  }
     vec3 f0 = mix(vec3(0.04), albedo, uMetallic);
     vec3 envF = f0 + (max(vec3(1.0 - rough), f0) - f0) * fres;
     color += envCol * envF * (1.0 - rough * 0.75) * 0.3 * mix(0.72, 1.0, sh);

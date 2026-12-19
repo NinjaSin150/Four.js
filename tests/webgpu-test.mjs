@@ -146,7 +146,10 @@ const state = { shadows: true, bloom: true, bloomStrength: 0.95, bloomThreshold:
   const gpu = await WebGPURenderer.create(canvas, {}, env);
   check('WebGPURenderer.create succeeds with a working mock device', !!gpu && gpu.backend === 'webgpu');
   check('adapter name surfaced', gpu.adapterName === 'MockGPU 9000', gpu.adapterName);
-  gpu.render(makeScene(), cam, state);
+  const sceneWithEnvironment = makeScene();
+  sceneWithEnvironment.environment = { image: { width: 32, height: 16 }, ready: true, version: 1 };
+  sceneWithEnvironment.environmentIntensity = 1.35;
+  gpu.render(sceneWithEnvironment, cam, state);
   const firstSky = trace.writes.find((w) => w.buf === gpu._skyUniform)?.data?.slice?.(0, 16);
   check('draws one indexed call per visible mesh (3)', trace.drawsIndexed.length === 3, `${trace.drawsIndexed.length} indexed + ${trace.draws.length} fullscreen`);
   check('HDR scene resolves to a sampleable rgba16float texture', trace.renderPasses[0]?.desc?.colorAttachments?.[0]?.resolveTarget?.texture?.desc?.format === 'rgba16float' &&
@@ -181,6 +184,12 @@ const state = { shadows: true, bloom: true, bloomStrength: 0.95, bloomThreshold:
   const meshWrite = trace.writes.find((w) => w.buf === meshUniformBuffer && w.off === 0);
   check('full aligned uniform slot is uploaded', meshWrite?.data?.length === 128 && meshWrite?.size === undefined,
     `floats=${meshWrite?.data?.length} sizeArg=${meshWrite?.size}`);
+  check('environment image uploads and binds to the PBR fragment stage', trace.copies.length === 1
+    && meshGroup?.entries?.some((e) => e.binding === 4 && e.resource?.__view)
+    && trace.layouts.some((layout) => layout.entries?.some((entry) => entry.binding === 4 && entry.visibility === 2))
+    && trace.codes.some((code) => code.includes('@binding(4) var environmentTex')));
+  check('environment enable and intensity reach the mesh uniforms', meshWrite?.data?.[71] === 1
+    && Math.abs(meshWrite?.data?.[79] - 1.35) < 1e-5);
   check('inverse-transpose normal handles non-uniform scale', !!meshWrite?.data &&
     Math.abs(meshWrite.data[32] - 0.5) < 1e-5 && Math.abs(meshWrite.data[37] - 1) < 1e-5 &&
     Math.abs(meshWrite.data[42] - 2) < 1e-5 && trace.codes.some((code) => code.includes('U.normal * vec4<f32>(localNormal')));

@@ -221,6 +221,10 @@ export class Scene {
     this.drivers = [];
     this.time = 0;
     this.sky = { top: [0.18, 0.28, 0.42], bottom: [0.72, 0.78, 0.82], sun: [1, 0.96, 0.88], sunIntensity: 2.2, stars: 0 };
+    // Optional equirectangular image used for diffuse and roughness-aware
+    // specular IBL. Texture upload/mip generation stays renderer-owned.
+    this.environment = null;
+    this.environmentIntensity = 1;
     this.fog = { density: 0.006, color: [0.65, 0.72, 0.78], height: 0.15 };
     this.nameCounters = Object.create(null);
     this._kids = null;
@@ -600,23 +604,36 @@ export class Scene {
   }
   /** Lumen-style probe set built from lights + strong emissive materials. */
   buildGI() {
-    const probes = [];
-    const add = (pos, color, radius) => {
-      if (probes.length >= 8) return;
-      probes.push({ pos: vec3(pos), color: vec3(color).map((c) => Math.min(8, Math.max(0, c))), radius: num(radius, 6, 0.5, 80) });
+    const candidates = [];
+    const add = (pos, color, radius, score) => {
+      const rgb = vec3(color).map((c) => Math.min(8, Math.max(0, c)));
+      const power = Number.isFinite(score) ? Math.max(0, score) : 0;
+      if (power > 0 && rgb.some((c) => c > 0)) candidates.push({
+        pos: vec3(pos), color: rgb, radius: num(radius, 6, 0.5, 80), score: power,
+      });
     };
     for (const e of this.entities.values()) {
       if (!e.visible) continue;
       if (e.light && (e.light.type === 'point' || e.light.type === 'spot')) {
-        add(m4.transformPoint(e.world, [0, 0, 0]), vec3(e.light.color, [1, 1, 1]).map((c) => c * num(e.light.intensity, 1, 0, 1e5) * 0.06), e.light.range || 12);
+        const intensity = num(e.light.intensity, 1, 0, 1e5);
+        const radius = num(e.light.range, 12, 0.5, 80);
+        const lightColor = vec3(e.light.color, [1, 1, 1]);
+        add(m4.transformPoint(e.world, [0, 0, 0]), lightColor.map((c) => c * intensity * 0.06), radius,
+          intensity * radius * (lightColor[0] + lightColor[1] + lightColor[2]));
       }
       const m = e.mesh?.material;
       if (m && num(m.emissiveIntensity) > 0.2) {
         const em = vec3(m.emissive);
         const lum = em[0] + em[1] + em[2];
-        if (lum > 0.05) add(m4.transformPoint(e.world, [0, 0, 0]), em.map((c) => c * num(m.emissiveIntensity, 0, 0, 1024) * 0.5), 7);
+        const intensity = num(m.emissiveIntensity, 0, 0, 1024);
+        if (lum > 0.05) add(m4.transformPoint(e.world, [0, 0, 0]), em.map((c) => c * intensity * 0.5), 7, lum * intensity * 7);
       }
     }
+    // Keep the fragment shader's fixed 8-probe loop useful in large scenes:
+    // prefer high-energy sources over whichever entities happened to be
+    // inserted first. Stable sorting preserves scene order for equal scores.
+    candidates.sort((a, b) => b.score - a.score);
+    const probes = candidates.slice(0, 8).map(({ pos, color, radius }) => ({ pos, color, radius }));
     this._gi.probes = probes;
     this._gi.version++;
     return probes;

@@ -6095,7 +6095,12 @@ var Renderer = class {
     if (state.shadows) {
       const every = Math.max(1, Math.floor(state.shadowEvery) || 1);
       this._shadowFrame = (this._shadowFrame || 0) + 1;
-      if (!this._shadowValid || every === 1 || this._shadowFrame % every === 0) {
+      const wantCascades = Math.max(1, Math.min(3, Math.floor(state.shadowCascades || 1)));
+      const rawSize = num(state.shadowSize, 1024);
+      const maxTex2 = this._maxTex || 4096;
+      let wantSize = Math.min(clamp(Math.floor(rawSize > 0 ? rawSize : 1024), 128, 4096), maxTex2);
+      if (wantSize * wantCascades > maxTex2) wantSize = Math.max(128, Math.floor(maxTex2 / wantCascades));
+      if (!this._shadowValid || every === 1 || this._shadowFrame % every === 0 || wantSize !== this._shadowSize || wantCascades !== this._cascadeCount) {
         this._renderShadow(scene, state, sun, cam);
       }
     }
@@ -11146,9 +11151,9 @@ var Engine = class {
   }
   _renderFrame() {
     if (this._disposed) return;
-    if (this.adaptive && !this._qualityLocked && this.gpu?.software && !this._drsPrimed) {
+    if (this.adaptive && !this._qualityLocked && this.gpu?.software && this._resScale > 0.4) {
       this._drsPrimed = true;
-      if (this._resScale > 0.4) this._resScale = 0.4;
+      this._resScale = 0.4;
     }
     this.updateCamera();
     if (this._contextLost || this.renderer.noGL || this.renderer.lost) {
@@ -11168,6 +11173,9 @@ var Engine = class {
     const st = this._stateScratch || (this._stateScratch = { shake: { amount: 0, offset: [0, 0, 0] } });
     st.shadows = this.shadows;
     st.shadowSize = this._resScale <= 0.35 ? Math.min(p.shadowSize, 256) : this._resScale <= 0.45 ? Math.min(p.shadowSize, 512) : this._resScale <= 0.62 ? Math.min(p.shadowSize, 1024) : p.shadowSize;
+    if (this.gpu?.software && this.adaptive && !this._qualityLocked) {
+      st.shadowSize = Math.min(st.shadowSize, 1024);
+    }
     st.shadowExtent = num(this.shadowExtent, 42, 4, 400);
     st.shadowCascades = this.gpu?.software || this._resScale <= 0.62 ? 1 : p.shadowCascades || 1;
     st.shadowDistance = p.shadowDistance || 96;

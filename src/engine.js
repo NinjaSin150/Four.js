@@ -768,9 +768,12 @@ export class Engine {
     // ultra frame before the scaler can react (0.4 also sheds bloom/
     // FXAA/shadow size immediately). Explicit locked quality is
     // untouched; DRS raises scale again if fps allows.
-    if (this.adaptive && !this._qualityLocked && this.gpu?.software && !this._drsPrimed) {
+    // Re-apply the cap whenever a scene reset puts the scale back to 1.
+    // A one-shot prime left later software frames at full resolution, and
+    // the SwiftShader queue then stalled the next paced readback for seconds.
+    if (this.adaptive && !this._qualityLocked && this.gpu?.software && this._resScale > 0.4) {
       this._drsPrimed = true;
-      if (this._resScale > 0.4) this._resScale = 0.4;
+      this._resScale = 0.4;
     }
     this.updateCamera();
     // Context lost / no WebGL2 / shader fallback exhausted: never call into
@@ -799,6 +802,12 @@ export class Engine {
     st.shadowSize = this._resScale <= 0.35 ? Math.min(p.shadowSize, 256)
       : this._resScale <= 0.45 ? Math.min(p.shadowSize, 512)
       : this._resScale <= 0.62 ? Math.min(p.shadowSize, 1024) : p.shadowSize;
+    // Unlocked software frames stay on a 1024 shadow map. A 2048 map of a
+    // few thousand casters is what fills the SwiftShader queue before DRS
+    // reacts. Locked quality, including the cinematic showcase, is unchanged.
+    if (this.gpu?.software && this.adaptive && !this._qualityLocked) {
+      st.shadowSize = Math.min(st.shadowSize, 1024);
+    }
     st.shadowExtent = num(this.shadowExtent, 42, 4, 400);
     st.shadowCascades = (this.gpu?.software || this._resScale <= 0.62) ? 1 : (p.shadowCascades || 1);
     st.shadowDistance = p.shadowDistance || 96;

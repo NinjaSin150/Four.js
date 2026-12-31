@@ -1801,7 +1801,15 @@ export class Renderer {
       // First frame / size change always renders (no valid map yet).
       const every = Math.max(1, Math.floor(state.shadowEvery) || 1);
       this._shadowFrame = (this._shadowFrame || 0) + 1;
-      if (!this._shadowValid || every === 1 || this._shadowFrame % every === 0) {
+      const wantCascades = Math.max(1, Math.min(3, Math.floor(state.shadowCascades || 1)));
+      const rawSize = num(state.shadowSize, 1024);
+      const maxTex = this._maxTex || 4096;
+      let wantSize = Math.min(clamp(Math.floor(rawSize > 0 ? rawSize : 1024), 128, 4096), maxTex);
+      if (wantSize * wantCascades > maxTex) wantSize = Math.max(128, Math.floor(maxTex / wantCascades));
+      // A scale drop must resize the map on this frame. Waiting for
+      // shadowEvery left a 2048 map alive after DRS had already shed.
+      if (!this._shadowValid || every === 1 || this._shadowFrame % every === 0
+        || wantSize !== this._shadowSize || wantCascades !== this._cascadeCount) {
         this._renderShadow(scene, state, sun, cam);
       }
     }

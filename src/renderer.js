@@ -32,6 +32,10 @@ import {
 } from './shaders.js';
 import { buildLods, pickLod, decimate, hasSkin, withFlatNormals, MAX_SKIN_BONES } from './geometry.js';
 import { Material } from './materials.js';
+import { pixelsFromSource } from './image.js';
+import {
+  buildIrradiance, buildPrefilter, buildBrdfLut, cascadeSplits, floatToRGBA16,
+} from './ibl.js';
 
 const MAX_LIGHTS = 8;
 const IDENTITY_MAT4 = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
@@ -228,6 +232,11 @@ export class Renderer {
     // Handles from a lost context are invalid; never delete/reuse them.
     this.shadowTex = null;
     this.shadowFbo = null;
+    this.shadowVP1 = new Float32Array(16);
+    this.shadowVP2 = new Float32Array(16);
+    this._cascadeCount = 1;
+    this._cascadeSplits = [40, 80, 120];
+    this._ibl = null;
     this._postVAO = null;
     this._corners = null;
     this._lineVAO = null;
@@ -396,9 +405,11 @@ export class Renderer {
     if (this.shadowTex) { gl.deleteTexture(this.shadowTex); gl.deleteFramebuffer(this.shadowFbo); }
     const rawSize = num(this._shadowSize, 1024);
     const size = Math.min(clamp(Math.floor(rawSize > 0 ? rawSize : 1024), 128, 4096), this._maxTex || 4096);
+    const cascades = Math.max(1, Math.min(3, this._cascadeCount || 1));
+    const atlasW = Math.min(size * cascades, this._maxTex || 4096);
     const tex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT24, size, size, 0, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT24, atlasW, size, 0, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
@@ -414,7 +425,11 @@ export class Renderer {
     this.shadowFbo = fbo;
     this._shadowValid = false;
     this.shadowVP = new Float32Array(16);
+    this.shadowVP1 = this.shadowVP1 || new Float32Array(16);
+    this.shadowVP2 = this.shadowVP2 || new Float32Array(16);
     this._shadowSize = size;
+    this._shadowAtlasW = atlasW;
+    this._cascadeCount = cascades;
   }
 
   _buildCorners() {
@@ -836,6 +851,8 @@ export class Renderer {
       mat.subsurface, ss?.[0], ss?.[1], ss?.[2],
       mat.anisotropy, mat.opacity, mat.normalScale,
       mat.tex || null, mat.normalMap || null,
+      mat.metallicRoughnessMap || null, mat.emissiveMap || null, mat.occlusionMap || null,
+      mat.roughnessMap || null, mat.metallicMap || null, mat.occlusionStrength,
       p ? 1 : 0, p?.type, p?.scale, p?.strength, p?.detail, p?.seed, p?.contrast,
       pa?.[0], pa?.[1], pa?.[2], pb?.[0], pb?.[1], pb?.[2],
     ];
@@ -852,6 +869,8 @@ export class Renderer {
       sc || null, sc?.[0], sc?.[1], sc?.[2],
       ss || null, ss?.[0], ss?.[1], ss?.[2],
       mat.tex || null, mat.normalMap || null,
+      mat.metallicRoughnessMap || null, mat.emissiveMap || null, mat.occlusionMap || null,
+      mat.roughnessMap || null, mat.metallicMap || null,
       p, p?.type, p?.scale, p?.strength, p?.detail, p?.seed, p?.contrast,
       pa || null, pa?.[0], pa?.[1], pa?.[2],
       pb || null, pb?.[0], pb?.[1], pb?.[2],
@@ -869,10 +888,13 @@ export class Renderer {
       && eq(sc || null, n[4]) && eq(sc?.[0], n[5]) && eq(sc?.[1], n[6]) && eq(sc?.[2], n[7])
       && eq(ss || null, n[8]) && eq(ss?.[0], n[9]) && eq(ss?.[1], n[10]) && eq(ss?.[2], n[11])
       && eq(mat.tex || null, n[12]) && eq(mat.normalMap || null, n[13])
-      && eq(p, n[14]) && eq(p?.type, n[15]) && eq(p?.scale, n[16]) && eq(p?.strength, n[17])
-      && eq(p?.detail, n[18]) && eq(p?.seed, n[19]) && eq(p?.contrast, n[20])
-      && eq(pa || null, n[21]) && eq(pa?.[0], n[22]) && eq(pa?.[1], n[23]) && eq(pa?.[2], n[24])
-      && eq(pb || null, n[25]) && eq(pb?.[0], n[26]) && eq(pb?.[1], n[27]) && eq(pb?.[2], n[28]);
+      && eq(mat.metallicRoughnessMap || null, n[14]) && eq(mat.emissiveMap || null, n[15])
+      && eq(mat.occlusionMap || null, n[16]) && eq(mat.roughnessMap || null, n[17])
+      && eq(mat.metallicMap || null, n[18])
+      && eq(p, n[19]) && eq(p?.type, n[20]) && eq(p?.scale, n[21]) && eq(p?.strength, n[22])
+      && eq(p?.detail, n[23]) && eq(p?.seed, n[24]) && eq(p?.contrast, n[25])
+      && eq(pa || null, n[26]) && eq(pa?.[0], n[27]) && eq(pa?.[1], n[28]) && eq(pa?.[2], n[29])
+      && eq(pb || null, n[30]) && eq(pb?.[0], n[31]) && eq(pb?.[1], n[32]) && eq(pb?.[2], n[33]);
   }
 
   /** True when FS_FAST shades this material identically to FS_MESH:
@@ -880,6 +902,8 @@ export class Renderer {
    *  field at its default (specular 0.5 / ior 1.5 give F0 = 0.04). */
   _isSimpleMaterial(mat) {
     return !mat.tex && !mat.normalMap && !mat.procedural
+      && !mat.metallicRoughnessMap && !mat.roughnessMap && !mat.metallicMap
+      && !mat.emissiveMap && !mat.occlusionMap
       && (mat.clearcoat ?? 0) <= 0.001 && (mat.sheen ?? 0) <= 0.001
       && (mat.subsurface ?? 0) <= 0.001 && (mat.transmission ?? 0) <= 0.001
       && (mat.anisotropy ?? 0) <= 0.001
@@ -1289,12 +1313,17 @@ export class Renderer {
     const gl = this.gl;
     let e = this.texCache.get(tex);
     if (e && e.version === tex.version && e.tex) return e.tex;
-    if (!tex.ready || !tex.image) return null;
+    if (!tex.ready || (!tex.image && !tex.pixels)) return null;
     if (e) { gl.deleteTexture(e.tex); }
     const t = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, t);
-    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, tex.image);
+    const pixels = tex.pixels;
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, tex.flipY === false ? false : true);
+    if (pixels?.data && pixels.width && pixels.height) {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, pixels.width, pixels.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels.data);
+    } else {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, tex.image);
+    }
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false); // don't leak flip state
     gl.generateMipmap(gl.TEXTURE_2D);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);

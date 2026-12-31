@@ -14,7 +14,7 @@
 <div class="title">
   <div class="kicker">FOUR.JS / GRAPHICS SHOWCASE</div>
   <h1>PBR Courtyard</h1>
-  <p>Stone floor, chrome hero, image lighting, soft cascaded shadows, HDR sky and ACES.</p>
+  <p>Limestone court, chrome hero, image lighting, soft shadows, and a deep sky.</p>
   <span class="tag">DRAG TO ORBIT</span>
 </div>
 <div class="hint">IBL · CSM · PCSS · PBR MAPS · ACES</div>
@@ -26,8 +26,8 @@
   if (params.get('shot') === '1') document.body.classList.add('shot');
   const app = create('#c', {
     quality: q, hud: params.get('shot') !== '1', title: 'PBR COURTYARD',
-    dist: 9.8, pitch: 0.14, yaw: 0.62, target: [0.1, 1.2, 0.2],
-    shadowExtent: 15, fov: 46,
+    dist: 8.8, pitch: 0.07, yaw: 0.52, target: [0.05, 1.08, 0.15],
+    shadowExtent: 14, fov: 40,
   });
 
   function canvasTex(draw, size = 512, wrap = 'repeat') {
@@ -47,65 +47,71 @@
     const a = hash(ix, iy), b = hash(ix + 1, iy), c = hash(ix, iy + 1), d = hash(ix + 1, iy + 1);
     return a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy;
   }
+  function fbm(x, y) {
+    return noise(x, y) * 0.55 + noise(x * 2.1, y * 2.1) * 0.28 + noise(x * 4.3, y * 4.3) * 0.17;
+  }
 
   function makeEnvironment() {
     const c = document.createElement('canvas');
     c.width = 1024; c.height = 512;
     const ctx = c.getContext('2d');
     const sky = ctx.createLinearGradient(0, 0, 0, 512);
-    sky.addColorStop(0, '#071c48');
-    sky.addColorStop(0.36, '#2f6eae');
-    sky.addColorStop(0.5, '#e8b56a');
-    sky.addColorStop(0.6, '#8a4e28');
-    sky.addColorStop(1, '#16110d');
+    sky.addColorStop(0, '#0a2248');
+    sky.addColorStop(0.34, '#3d6ea8');
+    sky.addColorStop(0.48, '#e2b56a');
+    sky.addColorStop(0.58, '#6a3c22');
+    sky.addColorStop(1, '#12100e');
     ctx.fillStyle = sky;
     ctx.fillRect(0, 0, 1024, 512);
-    const sun = ctx.createRadialGradient(760, 168, 6, 760, 168, 70);
-    sun.addColorStop(0, 'rgba(255,252,240,1)');
-    sun.addColorStop(0.18, 'rgba(255,214,140,0.95)');
-    sun.addColorStop(1, 'rgba(255,160,60,0)');
+    const sun = ctx.createRadialGradient(742, 150, 4, 742, 150, 54);
+    sun.addColorStop(0, 'rgba(255,250,236,1)');
+    sun.addColorStop(0.22, 'rgba(255,206,120,0.9)');
+    sun.addColorStop(1, 'rgba(255,150,50,0)');
     ctx.fillStyle = sun;
-    ctx.fillRect(680, 90, 170, 160);
+    ctx.fillRect(670, 80, 150, 150);
     return new Texture(c, { wrap: 'clamp' });
   }
 
   function stoneMaps() {
+    const tiles = 4;
     const albedo = canvasTex((ctx, s) => {
       const img = ctx.createImageData(s, s);
-      const tiles = 8;
       for (let y = 0; y < s; y++) for (let x = 0; x < s; x++) {
         const u = x / s * tiles, v = y / s * tiles;
         const tx = Math.floor(u), ty = Math.floor(v);
         const fx = u - tx, fy = v - ty;
-        const grout = fx < 0.045 || fy < 0.045 || fx > 0.955 || fy > 0.955;
-        const n = noise(x * 0.035, y * 0.035);
-        const n2 = noise(x * 0.11 + 8, y * 0.11);
-        const tone = 0.42 + (hash(tx, ty) - 0.5) * 0.1 + (n - 0.5) * 0.08;
+        const grout = Math.min(fx, fy, 1 - fx, 1 - fy);
+        const n = fbm(x * 0.008, y * 0.008);
+        const n2 = fbm(x * 0.022 + 3, y * 0.022);
+        const vein = Math.abs(fbm(x * 0.007 + tx * 0.7, y * 0.02) - 0.5);
+        const warm = hash(tx * 1.7, ty * 2.3);
         const i = (y * s + x) * 4;
-        if (grout) {
-          img.data[i] = 58; img.data[i + 1] = 54; img.data[i + 2] = 50;
+        if (grout < 0.018) {
+          const g = 92 + n * 12;
+          img.data[i] = g + 8; img.data[i + 1] = g + 2; img.data[i + 2] = g - 6;
         } else {
-          img.data[i] = Math.round(142 * tone + n2 * 16);
-          img.data[i + 1] = Math.round(130 * tone + n2 * 10);
-          img.data[i + 2] = Math.round(114 * tone + n2 * 8);
+          const wear = grout < 0.05 ? 0.92 : 1;
+          const tone = (0.54 + warm * 0.14 + (n - 0.5) * 0.2) * wear;
+          img.data[i] = Math.round((162 + n2 * 20 - vein * 26) * tone);
+          img.data[i + 1] = Math.round((140 + n2 * 12 - vein * 16) * tone);
+          img.data[i + 2] = Math.round((108 + n2 * 8 - vein * 8) * tone);
         }
         img.data[i + 3] = 255;
       }
       ctx.putImageData(img, 0, 0);
-    });
+    }, 1024);
     const normal = canvasTex((ctx, s) => {
       const img = ctx.createImageData(s, s);
-      const tiles = 8;
       for (let y = 0; y < s; y++) for (let x = 0; x < s; x++) {
         const u = x / s * tiles, v = y / s * tiles;
         const fx = u - Math.floor(u), fy = v - Math.floor(v);
-        let nx = (noise(x * 0.08, y * 0.08) - 0.5) * 0.35;
-        let ny = (noise(x * 0.08 + 4, y * 0.08) - 0.5) * 0.35;
-        const edge = 0.07;
-        if (fx < edge) nx -= (edge - fx) * 6;
-        if (fx > 1 - edge) nx += (fx - (1 - edge)) * 6;
-        if (fy < edge) ny -= (edge - fy) * 6;
-        if (fy > 1 - edge) ny += (fy - (1 - edge)) * 6;
+        let nx = (fbm(x * 0.06, y * 0.06) - 0.5) * 0.55;
+        let ny = (fbm(x * 0.06 + 5, y * 0.06) - 0.5) * 0.55;
+        const edge = 0.08;
+        if (fx < edge) nx -= (edge - fx) * 7;
+        if (fx > 1 - edge) nx += (fx - (1 - edge)) * 7;
+        if (fy < edge) ny -= (edge - fy) * 7;
+        if (fy > 1 - edge) ny += (fy - (1 - edge)) * 7;
         const i = (y * s + x) * 4;
         img.data[i] = Math.round((Math.max(-1, Math.min(1, nx)) * 0.5 + 0.5) * 255);
         img.data[i + 1] = Math.round((Math.max(-1, Math.min(1, ny)) * 0.5 + 0.5) * 255);
@@ -113,79 +119,53 @@
         img.data[i + 3] = 255;
       }
       ctx.putImageData(img, 0, 0);
-    });
+    }, 1024);
     const rough = canvasTex((ctx, s) => {
       const img = ctx.createImageData(s, s);
-      const tiles = 8;
       for (let y = 0; y < s; y++) for (let x = 0; x < s; x++) {
         const u = x / s * tiles, v = y / s * tiles;
         const fx = u - Math.floor(u), fy = v - Math.floor(v);
-        const grout = fx < 0.045 || fy < 0.045 || fx > 0.955 || fy > 0.955;
-        const r = grout ? 0.92 : 0.38 + noise(x * 0.05, y * 0.05) * 0.18;
+        const grout = Math.min(fx, fy, 1 - fx, 1 - fy) < 0.022;
+        const r = grout ? 0.9 : 0.5 + fbm(x * 0.02, y * 0.02) * 0.2;
         const i = (y * s + x) * 4;
-        img.data[i] = 8;
+        img.data[i] = 6;
         img.data[i + 1] = Math.round(r * 255);
-        img.data[i + 2] = 12;
+        img.data[i + 2] = 8;
         img.data[i + 3] = 255;
       }
       ctx.putImageData(img, 0, 0);
-    });
+    }, 1024);
     const ao = canvasTex((ctx, s) => {
       const img = ctx.createImageData(s, s);
-      const tiles = 8;
       for (let y = 0; y < s; y++) for (let x = 0; x < s; x++) {
         const u = x / s * tiles, v = y / s * tiles;
         const fx = u - Math.floor(u), fy = v - Math.floor(v);
         const edge = Math.min(fx, fy, 1 - fx, 1 - fy);
-        const occ = edge < 0.06 ? 0.45 + edge * 8 : 0.96;
+        const occ = edge < 0.05 ? 0.38 + edge * 11 : 0.97;
         const i = (y * s + x) * 4;
         const g = Math.round(occ * 255);
         img.data[i] = g; img.data[i + 1] = g; img.data[i + 2] = g; img.data[i + 3] = 255;
       }
       ctx.putImageData(img, 0, 0);
-    });
+    }, 1024);
     return { albedo, normal, rough, ao };
   }
 
-  const brickAlbedo = canvasTex((ctx, s) => {
-    ctx.fillStyle = '#6d4328';
-    ctx.fillRect(0, 0, s, s);
-    const rows = 10, cols = 6;
-    for (let y = 0; y < rows; y++) {
-      for (let x = 0; x < cols; x++) {
-        const ox = (y & 1) * (s / cols) * 0.5;
-        const shade = 0.78 + hash(x, y) * 0.28;
-        ctx.fillStyle = `rgb(${Math.round(150 * shade)},${Math.round(86 * shade)},${Math.round(48 * shade)})`;
-        ctx.fillRect(x * (s / cols) + ox + 3, y * (s / rows) + 3, s / cols - 6, s / rows - 6);
-      }
-    }
-  });
-  const brickNormal = canvasTex((ctx, s) => {
-    const img = ctx.createImageData(s, s);
-    for (let y = 0; y < s; y++) for (let x = 0; x < s; x++) {
-      const i = (y * s + x) * 4;
-      img.data[i] = 128 + Math.round((noise(x * 0.07, y * 0.07) - 0.5) * 40);
-      img.data[i + 1] = 128 + Math.round((noise(x * 0.07 + 3, y * 0.07) - 0.5) * 40);
-      img.data[i + 2] = 255;
-      img.data[i + 3] = 255;
-    }
-    ctx.putImageData(img, 0, 0);
-  });
-
-  const floor = geo.plane(28, 28, 48);
-  for (let i = 0; i < floor.uvs.length; i++) floor.uvs[i] *= 9;
+  const floor = geo.plane(36, 36, 64);
+  for (let i = 0; i < floor.uvs.length; i++) floor.uvs[i] *= 5.5;
   const stone = stoneMaps();
+  const sunDir = [0.42, 0.72, 0.38];
 
   app.scene.sky = {
-    top: [0.05, 0.16, 0.48], bottom: [0.55, 0.42, 0.32],
-    sun: [1, 0.94, 0.82], sunIntensity: 3.8, stars: 0,
-    sunDir: [0.52, 0.62, 0.28],
+    top: [0.015, 0.07, 0.28], bottom: [0.28, 0.38, 0.52],
+    sun: [1, 0.93, 0.8], sunIntensity: 1.7, stars: 0,
+    sunDir,
   };
-  app.scene.fog = { density: 0.0016, color: [0.42, 0.52, 0.66], height: 0.06 };
-  app.scene.background = [0.06, 0.1, 0.18];
-  app.setEnvironment(makeEnvironment(), 1.2);
-  app.setGrade({ saturation: 1.22, contrast: 0.52, temperature: 0.02 });
-  app.exposure = 0.9;
+  app.scene.fog = { density: 0.00035, color: [0.22, 0.3, 0.4], height: 0.04 };
+  app.scene.background = [0.03, 0.06, 0.12];
+  app.setEnvironment(makeEnvironment(), 1.05);
+  app.setGrade({ saturation: 1.16, contrast: 0.58, temperature: 0.05 });
+  app.exposure = 0.92;
   app.setPost({ volumetric: true, ssao: true, ssr: true, bloom: true });
 
   app.spawn({
@@ -193,73 +173,70 @@
     material: material({
       color: [1, 1, 1], metallic: 0.02, roughness: 1,
       tex: stone.albedo, normalMap: stone.normal, metallicRoughnessMap: stone.rough,
-      occlusionMap: stone.ao, occlusionStrength: 0.85, normalScale: 1.15,
+      occlusionMap: stone.ao, occlusionStrength: 0.9, normalScale: 1.25,
     }),
   });
 
   app.addLight('sun', {
-    color: [1, 0.94, 0.84], intensity: 3.5,
-    direction: [0.52, 0.62, 0.28], position: [8, 14, 6],
+    color: [1, 0.93, 0.82], intensity: 3.3,
+    direction: sunDir, position: [7, 16, 6],
   });
-  app.addLight('point', { color: [1, 0.62, 0.28], intensity: 10, range: 12, position: [-3.2, 2.4, 1.6] });
-  app.addLight('point', { color: [0.4, 0.7, 1], intensity: 8, range: 11, position: [4.2, 2.2, -2.2] });
+  app.addLight('point', { color: [1, 0.7, 0.38], intensity: 6, range: 9, position: [-2.4, 1.8, 1.4] });
 
-  // Hero: chrome knot on a stone plinth.
+  const limestone = { color: [0.42, 0.38, 0.32], roughness: 0.64, metallic: 0.04 };
+  const limestoneDark = { color: [0.26, 0.24, 0.21], roughness: 0.72, metallic: 0.03 };
+
+  // Far court wall and columns, kept behind the hero.
   app.spawn({
-    geoName: 'Cylinder', position: [0.15, 0.28, 0.2], scale: [1.7, 0.56, 1.7],
-    material: { color: [0.28, 0.27, 0.26], roughness: 0.55, metallic: 0.08 },
+    geoName: 'Cube', position: [0, 0.7, -9.2], scale: [16, 1.4, 0.55],
+    material: limestoneDark,
+  });
+  for (const x of [-6.2, -2.1, 2.1, 6.2]) {
+    app.spawn({
+      geoName: 'Cylinder', position: [x, 1.85, -8.4], scale: [0.72, 3.7, 0.72],
+      material: limestone,
+    });
+    app.spawn({
+      geoName: 'Cube', position: [x, 3.78, -8.4], scale: [1.05, 0.22, 1.05],
+      material: limestoneDark,
+    });
+  }
+
+  // Hero: chrome knot on a stepped limestone plinth.
+  app.spawn({
+    geoName: 'Cylinder', position: [0.2, 0.12, 0.15], scale: [2.15, 0.24, 2.15],
+    material: limestoneDark,
   });
   app.spawn({
-    geoName: 'TorusKnot', position: [0.15, 1.55, 0.2], scale: [1.55, 1.55, 1.55],
-    material: { color: [0.95, 0.96, 0.98], metallic: 1, roughness: 0.045 },
+    geoName: 'Cylinder', position: [0.2, 0.4, 0.15], scale: [1.7, 0.36, 1.7],
+    material: limestone,
   });
   app.spawn({
-    geoName: 'Icosphere', position: [-2.5, 0.72, 1.7], scale: [1.15, 1.15, 1.15],
-    material: { color: [1, 0.78, 0.32], metallic: 1, roughness: 0.16 },
+    geoName: 'TorusKnot', position: [0.2, 1.62, 0.15], scale: [1.7, 1.7, 1.7],
+    material: { color: [0.96, 0.97, 0.99], metallic: 1, roughness: 0.04 },
   });
   app.spawn({
-    geoName: 'Icosphere', position: [2.55, 0.7, 2.35], scale: [1.05, 1.05, 1.05],
-    material: { color: [0.72, 0.86, 1], metallic: 0, roughness: 0.04, transmission: 0.88, opacity: 0.55, ior: 1.5 },
+    geo: geo.icosphere(0.62, 4), position: [-2.35, 0.62, 1.55],
+    material: { color: [1, 0.76, 0.32], metallic: 1, roughness: 0.38 },
   });
   app.spawn({
-    geoName: 'Cube', position: [4.4, 1.05, -0.6], scale: [1.5, 2.1, 1.5],
-    material: material({
-      color: [1, 1, 1], metallic: 0.04, roughness: 1,
-      tex: brickAlbedo, normalMap: brickNormal, normalScale: 0.8,
-    }),
+    geo: geo.icosphere(0.58, 4), position: [2.45, 0.58, 1.85],
+    material: { color: [0.7, 0.84, 0.95], metallic: 0, roughness: 0.04, transmission: 0.72, opacity: 0.62, ior: 1.5 },
   });
 
-  // Compact material study, kept to the left so the hero stays readable.
-  for (let y = 0; y < 4; y++) {
+  // Material study, low and to the left so the hero stays the subject.
+  for (let y = 0; y < 3; y++) {
     for (let x = 0; x < 4; x++) {
       app.spawn({
-        geo: geo.icosphere(0.39, 3),
-        position: [-6.4 + x * 0.95, 0.42, -3.6 + y * 0.95],
+        geo: geo.icosphere(0.28, 3),
+        position: [-4.7 + x * 0.66, 0.28, 2.35 + y * 0.66],
         material: {
-          color: x < 2 ? [0.9, 0.76, 0.4] : [0.72, 0.2, 0.16],
+          color: x < 2 ? [0.86, 0.72, 0.38] : [0.62, 0.16, 0.13],
           metallic: x / 3,
-          roughness: 0.1 + y * 0.22,
+          roughness: 0.08 + y * 0.28,
         },
       });
     }
-  }
-
-  app.spawn({
-    geoName: 'Cylinder', position: [6.1, 1.7, -2.4], scale: [0.22, 3.4, 0.22],
-    material: { color: [0.04, 0.05, 0.07], emissive: [0.25, 0.8, 1], emissiveIntensity: 3.2, roughness: 0.28 },
-  });
-  app.spawn({
-    geoName: 'Cylinder', position: [-7.4, 1.7, -1.2], scale: [0.22, 3.4, 0.22],
-    material: { color: [0.07, 0.03, 0.04], emissive: [1, 0.32, 0.5], emissiveIntensity: 3.0, roughness: 0.28 },
-  });
-
-  for (let i = 0; i < 5; i++) {
-    app.spawn({
-      geoName: 'Cube',
-      position: [-8 + i * 4, 1.5, -11.5],
-      scale: [1.2, 3.0, 1.2],
-      material: { color: [0.34, 0.33, 0.32], roughness: 0.68, metallic: 0.06 },
-    });
   }
 
   window.__FOUR_APP = app;

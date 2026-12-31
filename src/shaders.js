@@ -49,7 +49,7 @@ vec2 shadowPoisson(int i){
   if(i==14) return vec2(0.19984126, 0.78641367);
   return vec2(0.14383161, -0.14100790);
 }
-float sampleShadowMap(sampler2D map, mat4 vp, vec3 n, float cascade){
+float sampleShadowMap(highp sampler2DShadow map, mat4 vp, vec3 n, float cascade){
   float ndl = clamp(dot(n, normalize(uSunDir)), 0.0, 1.0);
   // Receiver offset grows at grazing angles so sphere caps and curved
   // silhouettes do not self-shadow. Bias stays large enough for 24-bit
@@ -66,38 +66,25 @@ float sampleShadowMap(sampler2D map, mat4 vp, vec3 n, float cascade){
   float u1 = (cascade + 1.0) / count;
   vec2 edge = smoothstep(vec2(0.0), vec2(0.05), p.xy)
             * smoothstep(vec2(0.0), vec2(0.05), 1.0 - p.xy);
+  float ref = p.z - bias;
   if(uShadowQuality > 0.5 && uShadowQuality < 1.5){
-    float d = texture(map, atlas).r;
-    float one = (p.z - bias) > d ? 0.0 : 1.0;
+    float one = texture(map, vec3(atlas, ref));
     return mix(1.0, one, edge.x * edge.y);
   }
   float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
   float ang = ign * 6.2831853;
   float cs = cos(ang), sn = sin(ang);
-  // PCSS: blocker search sets a penumbra width so contact shadows stay
-  // tight and distant floor shadows soften instead of stair-stepping.
-  float blocker = 0.0, blockers = 0.0;
-  for(int i = 0; i < 8; i++){
-    vec2 o = shadowPoisson(i);
-    vec2 rot = vec2(o.x * cs - o.y * sn, o.x * sn + o.y * cs);
-    vec2 uv = atlas + rot * texel * 3.2;
-    uv.x = clamp(uv.x, u0 + texel.x, u1 - texel.x);
-    uv.y = clamp(uv.y, texel.y, 1.0 - texel.y);
-    float d = texture(map, uv).r;
-    if((p.z - bias) > d){ blocker += d; blockers += 1.0; }
-  }
-  if(blockers < 0.5) return 1.0;
-  blocker /= blockers;
-  float penumbra = clamp((p.z - blocker) / max(blocker, 1e-4) * 22.0, 1.35, 7.0);
+  // Hardware compare + rotated Poisson disk. Each tap is already a
+  // bilinear depth compare, so the penumbra stays smooth instead of
+  // stair-stepping across shadow texels.
   float s = 0.0;
   for(int i = 0; i < 16; i++){
     vec2 o = shadowPoisson(i);
     vec2 rot = vec2(o.x * cs - o.y * sn, o.x * sn + o.y * cs);
-    vec2 uv = atlas + rot * texel * penumbra;
+    vec2 uv = atlas + rot * texel * 11.0;
     uv.x = clamp(uv.x, u0 + texel.x, u1 - texel.x);
     uv.y = clamp(uv.y, texel.y, 1.0 - texel.y);
-    float d = texture(map, uv).r;
-    s += (p.z - bias) > d ? 0.0 : 1.0;
+    s += texture(map, vec3(uv, ref));
   }
   return mix(1.0, s / 16.0, edge.x * edge.y);
 }
@@ -184,7 +171,7 @@ uniform float uNormalEnabled, uNormalScale;
 uniform vec3 uSunDir, uSunColor;
 uniform float uSunIntensity;
 uniform float uShadowEnabled;
-uniform sampler2D uShadowMap;
+uniform highp sampler2DShadow uShadowMap;
 uniform mat4 uShadowVP;
 uniform float uShadowTexel;
 uniform float uShadowQuality;
@@ -696,7 +683,7 @@ uniform float uEmissiveI;
 uniform vec3 uSunDir, uSunColor;
 uniform float uSunIntensity;
 uniform float uShadowEnabled;
-uniform sampler2D uShadowMap;
+uniform highp sampler2DShadow uShadowMap;
 uniform mat4 uShadowVP;
 uniform float uShadowTexel;
 uniform float uShadowQuality;
@@ -1144,7 +1131,7 @@ void main(){
     // geometry still melts into it.
     float isSky = step(0.9999, d);
     float fogF = 1.0 - exp(-dist * uFogDensity * (0.35 + 0.65 * height));
-    float haze = pow(1.0 - abs(vd.y), 5.0) * 0.2;
+    float haze = pow(1.0 - abs(vd.y), 6.0) * 0.07;
     float amt = mix(clamp(fogF * uVolumetric, 0.0, 0.96),
                     clamp(haze * uVolumetric, 0.0, 0.5), isSky);
     c = mix(c, fogCol, amt);

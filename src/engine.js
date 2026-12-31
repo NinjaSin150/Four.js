@@ -73,7 +73,7 @@ export const PRESETS = {
   },
   // Showcase: everything on at full resolution with a slightly stronger grade.
   cinematic: {
-    resolutionScale: 1, shadows: true, shadowSize: 2048, shadowCascades: 3, shadowDistance: 140, bloom: true, bloomStrength: 1.1,
+    resolutionScale: 1, shadows: true, shadowSize: 4096, shadowCascades: 3, shadowDistance: 140, bloom: true, bloomStrength: 1.1,
     bloomThreshold: 0.7, ssao: true, ssr: true, volumetric: true, volumetricStrength: 1.1,
     fxaa: true, gi: true, giEvery: 3, giStrength: 0.95, exposure: 1.0, dprCap: 1.5,
     grain: 0.006, vignette: 0.3, chromatic: 0.0007,
@@ -169,6 +169,7 @@ export class Engine {
     this.fxaa = this.preset.fxaa;
     this.gi = this.preset.gi;
     this.grade = { saturation: 1.1, contrast: 0.32, temperature: 0 };
+    this.shadowExtent = num(opts.shadowExtent, 42, 4, 400);
     // Explicit setPost() overrides (key -> bool). Tracked so an explicitly
     // enabled SSAO/SSR is honoured even when dynamic resolution dips below
     // the automatic cut-off in _renderState(). Cleared by setQuality().
@@ -798,7 +799,7 @@ export class Engine {
     st.shadowSize = this._resScale <= 0.35 ? Math.min(p.shadowSize, 256)
       : this._resScale <= 0.45 ? Math.min(p.shadowSize, 512)
       : this._resScale <= 0.62 ? Math.min(p.shadowSize, 1024) : p.shadowSize;
-    st.shadowExtent = 42;
+    st.shadowExtent = num(this.shadowExtent, 42, 4, 400);
     st.shadowCascades = (this.gpu?.software || this._resScale <= 0.62) ? 1 : (p.shadowCascades || 1);
     st.shadowDistance = p.shadowDistance || 96;
     st.saturation = this.grade?.saturation ?? 1.1;

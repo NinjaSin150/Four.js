@@ -1587,6 +1587,8 @@ export class Renderer {
     gl.depthFunc(gl.LEQUAL);
     gl.enable(gl.CULL_FACE);
     gl.cullFace(gl.FRONT);
+    gl.enable(gl.POLYGON_OFFSET_FILL);
+    gl.polygonOffset(1.75, 3.0);
     const instDepth = state.batching !== false ? this._instDepthProgram() : null;
     const rawExt = num(state.shadowExtent, 40);
     const ext = clamp(rawExt > 0 ? rawExt : 40, 1, 1000);
@@ -1609,6 +1611,7 @@ export class Renderer {
     if (cascades < 3) this.shadowVP2.set(cascades < 2 ? this.shadowVP : this.shadowVP1);
     gl.bindVertexArray(null);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.disable(gl.POLYGON_OFFSET_FILL);
     gl.cullFace(gl.BACK);
     gl.frontFace(gl.CCW);
     this._shadowValid = true;

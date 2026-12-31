@@ -5,158 +5,260 @@
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Four.js — PBR Courtyard</title>
 <link rel="stylesheet" href="style.css" />
+<style>
+  body.shot .title, body.shot .hint { display: none; }
+</style>
 </head>
 <body>
 <canvas id="c"></canvas>
 <div class="title">
   <div class="kicker">FOUR.JS / GRAPHICS SHOWCASE</div>
   <h1>PBR Courtyard</h1>
-  <p>Textured metal-roughness materials, split-sum image lighting, cascaded shadows, HDR bloom and ACES.</p>
+  <p>Stone floor, chrome hero, image lighting, soft cascaded shadows, HDR sky and ACES.</p>
   <span class="tag">DRAG TO ORBIT</span>
 </div>
-<div class="hint">IBL · CSM · PBR MAPS · BLOOM · ACES</div>
+<div class="hint">IBL · CSM · PCSS · PBR MAPS · ACES</div>
 <script type="module">
-  import { create, Texture, material } from '../dist/four.js';
+  import { create, Texture, material, geo } from '../dist/four.js';
 
-  const q = new URLSearchParams(location.search).get('q') || 'cinematic';
-  const app = create('#c', { quality: q, hud: true, title: 'PBR COURTYARD', dist: 16, pitch: 0.32, yaw: 0.72, target: [0, 1.1, 0] });
+  const params = new URLSearchParams(location.search);
+  const q = params.get('q') || 'cinematic';
+  if (params.get('shot') === '1') document.body.classList.add('shot');
+  const app = create('#c', {
+    quality: q, hud: params.get('shot') !== '1', title: 'PBR COURTYARD',
+    dist: 9.8, pitch: 0.14, yaw: 0.62, target: [0.1, 1.2, 0.2],
+    shadowExtent: 15, fov: 46,
+  });
 
-  function canvasTex(draw, size = 256, wrap = 'repeat') {
+  function canvasTex(draw, size = 512, wrap = 'repeat') {
     const c = document.createElement('canvas');
     c.width = c.height = size;
     draw(c.getContext('2d'), size);
     return new Texture(c, { wrap });
   }
+  function hash(x, y) {
+    const n = Math.sin(x * 127.1 + y * 311.7) * 43758.5453;
+    return n - Math.floor(n);
+  }
+  function noise(x, y) {
+    const ix = Math.floor(x), iy = Math.floor(y);
+    const fx = x - ix, fy = y - iy;
+    const ux = fx * fx * (3 - 2 * fx), uy = fy * fy * (3 - 2 * fy);
+    const a = hash(ix, iy), b = hash(ix + 1, iy), c = hash(ix, iy + 1), d = hash(ix + 1, iy + 1);
+    return a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy;
+  }
 
   function makeEnvironment() {
     const c = document.createElement('canvas');
-    c.width = 512; c.height = 256;
+    c.width = 1024; c.height = 512;
     const ctx = c.getContext('2d');
-    const sky = ctx.createLinearGradient(0, 0, 0, 256);
-    sky.addColorStop(0, '#6ea8ff');
-    sky.addColorStop(0.42, '#d7ecff');
-    sky.addColorStop(0.52, '#f3c27a');
-    sky.addColorStop(0.62, '#8a6238');
-    sky.addColorStop(1, '#2a2118');
+    const sky = ctx.createLinearGradient(0, 0, 0, 512);
+    sky.addColorStop(0, '#071c48');
+    sky.addColorStop(0.36, '#2f6eae');
+    sky.addColorStop(0.5, '#e8b56a');
+    sky.addColorStop(0.6, '#8a4e28');
+    sky.addColorStop(1, '#16110d');
     ctx.fillStyle = sky;
-    ctx.fillRect(0, 0, 512, 256);
-    const sun = ctx.createRadialGradient(390, 78, 4, 390, 78, 46);
-    sun.addColorStop(0, 'rgba(255,248,220,1)');
-    sun.addColorStop(0.25, 'rgba(255,196,92,0.85)');
+    ctx.fillRect(0, 0, 1024, 512);
+    const sun = ctx.createRadialGradient(760, 168, 6, 760, 168, 70);
+    sun.addColorStop(0, 'rgba(255,252,240,1)');
+    sun.addColorStop(0.18, 'rgba(255,214,140,0.95)');
     sun.addColorStop(1, 'rgba(255,160,60,0)');
     ctx.fillStyle = sun;
-    ctx.fillRect(330, 20, 130, 120);
+    ctx.fillRect(680, 90, 170, 160);
     return new Texture(c, { wrap: 'clamp' });
   }
 
-  const albedo = canvasTex((ctx, s) => {
-    ctx.fillStyle = '#8d5a32';
+  function stoneMaps() {
+    const albedo = canvasTex((ctx, s) => {
+      const img = ctx.createImageData(s, s);
+      const tiles = 8;
+      for (let y = 0; y < s; y++) for (let x = 0; x < s; x++) {
+        const u = x / s * tiles, v = y / s * tiles;
+        const tx = Math.floor(u), ty = Math.floor(v);
+        const fx = u - tx, fy = v - ty;
+        const grout = fx < 0.045 || fy < 0.045 || fx > 0.955 || fy > 0.955;
+        const n = noise(x * 0.035, y * 0.035);
+        const n2 = noise(x * 0.11 + 8, y * 0.11);
+        const tone = 0.42 + (hash(tx, ty) - 0.5) * 0.1 + (n - 0.5) * 0.08;
+        const i = (y * s + x) * 4;
+        if (grout) {
+          img.data[i] = 58; img.data[i + 1] = 54; img.data[i + 2] = 50;
+        } else {
+          img.data[i] = Math.round(142 * tone + n2 * 16);
+          img.data[i + 1] = Math.round(130 * tone + n2 * 10);
+          img.data[i + 2] = Math.round(114 * tone + n2 * 8);
+        }
+        img.data[i + 3] = 255;
+      }
+      ctx.putImageData(img, 0, 0);
+    });
+    const normal = canvasTex((ctx, s) => {
+      const img = ctx.createImageData(s, s);
+      const tiles = 8;
+      for (let y = 0; y < s; y++) for (let x = 0; x < s; x++) {
+        const u = x / s * tiles, v = y / s * tiles;
+        const fx = u - Math.floor(u), fy = v - Math.floor(v);
+        let nx = (noise(x * 0.08, y * 0.08) - 0.5) * 0.35;
+        let ny = (noise(x * 0.08 + 4, y * 0.08) - 0.5) * 0.35;
+        const edge = 0.07;
+        if (fx < edge) nx -= (edge - fx) * 6;
+        if (fx > 1 - edge) nx += (fx - (1 - edge)) * 6;
+        if (fy < edge) ny -= (edge - fy) * 6;
+        if (fy > 1 - edge) ny += (fy - (1 - edge)) * 6;
+        const i = (y * s + x) * 4;
+        img.data[i] = Math.round((Math.max(-1, Math.min(1, nx)) * 0.5 + 0.5) * 255);
+        img.data[i + 1] = Math.round((Math.max(-1, Math.min(1, ny)) * 0.5 + 0.5) * 255);
+        img.data[i + 2] = 255;
+        img.data[i + 3] = 255;
+      }
+      ctx.putImageData(img, 0, 0);
+    });
+    const rough = canvasTex((ctx, s) => {
+      const img = ctx.createImageData(s, s);
+      const tiles = 8;
+      for (let y = 0; y < s; y++) for (let x = 0; x < s; x++) {
+        const u = x / s * tiles, v = y / s * tiles;
+        const fx = u - Math.floor(u), fy = v - Math.floor(v);
+        const grout = fx < 0.045 || fy < 0.045 || fx > 0.955 || fy > 0.955;
+        const r = grout ? 0.92 : 0.38 + noise(x * 0.05, y * 0.05) * 0.18;
+        const i = (y * s + x) * 4;
+        img.data[i] = 8;
+        img.data[i + 1] = Math.round(r * 255);
+        img.data[i + 2] = 12;
+        img.data[i + 3] = 255;
+      }
+      ctx.putImageData(img, 0, 0);
+    });
+    const ao = canvasTex((ctx, s) => {
+      const img = ctx.createImageData(s, s);
+      const tiles = 8;
+      for (let y = 0; y < s; y++) for (let x = 0; x < s; x++) {
+        const u = x / s * tiles, v = y / s * tiles;
+        const fx = u - Math.floor(u), fy = v - Math.floor(v);
+        const edge = Math.min(fx, fy, 1 - fx, 1 - fy);
+        const occ = edge < 0.06 ? 0.45 + edge * 8 : 0.96;
+        const i = (y * s + x) * 4;
+        const g = Math.round(occ * 255);
+        img.data[i] = g; img.data[i + 1] = g; img.data[i + 2] = g; img.data[i + 3] = 255;
+      }
+      ctx.putImageData(img, 0, 0);
+    });
+    return { albedo, normal, rough, ao };
+  }
+
+  const brickAlbedo = canvasTex((ctx, s) => {
+    ctx.fillStyle = '#6d4328';
     ctx.fillRect(0, 0, s, s);
-    for (let y = 0; y < 8; y++) {
-      ctx.fillStyle = y % 2 ? '#a56b3c' : '#7a4a28';
-      ctx.fillRect(0, y * (s / 8), s, s / 8 - 2);
-      for (let x = 0; x < 6; x++) {
-        ctx.fillStyle = '#5c341c';
-        ctx.fillRect(x * (s / 6) + (y % 2) * 18, y * (s / 8), 2, s / 8);
+    const rows = 10, cols = 6;
+    for (let y = 0; y < rows; y++) {
+      for (let x = 0; x < cols; x++) {
+        const ox = (y & 1) * (s / cols) * 0.5;
+        const shade = 0.78 + hash(x, y) * 0.28;
+        ctx.fillStyle = `rgb(${Math.round(150 * shade)},${Math.round(86 * shade)},${Math.round(48 * shade)})`;
+        ctx.fillRect(x * (s / cols) + ox + 3, y * (s / rows) + 3, s / cols - 6, s / rows - 6);
       }
     }
   });
-  const normal = canvasTex((ctx, s) => {
+  const brickNormal = canvasTex((ctx, s) => {
     const img = ctx.createImageData(s, s);
     for (let y = 0; y < s; y++) for (let x = 0; x < s; x++) {
       const i = (y * s + x) * 4;
-      const nx = Math.sin(x * 0.18) * 0.35;
-      const ny = Math.cos(y * 0.22) * 0.35;
-      img.data[i] = Math.round((nx * 0.5 + 0.5) * 255);
-      img.data[i + 1] = Math.round((ny * 0.5 + 0.5) * 255);
+      img.data[i] = 128 + Math.round((noise(x * 0.07, y * 0.07) - 0.5) * 40);
+      img.data[i + 1] = 128 + Math.round((noise(x * 0.07 + 3, y * 0.07) - 0.5) * 40);
       img.data[i + 2] = 255;
       img.data[i + 3] = 255;
     }
     ctx.putImageData(img, 0, 0);
   });
-  const metalRough = canvasTex((ctx, s) => {
-    const img = ctx.createImageData(s, s);
-    for (let y = 0; y < s; y++) for (let x = 0; x < s; x++) {
-      const i = (y * s + x) * 4;
-      const brick = ((Math.floor(x / 32) + Math.floor(y / 16)) & 1) ? 210 : 90;
-      img.data[i] = 0;
-      img.data[i + 1] = brick;
-      img.data[i + 2] = 20;
-      img.data[i + 3] = 255;
-    }
-    ctx.putImageData(img, 0, 0);
-  });
-  const groundAlbedo = canvasTex((ctx, s) => {
-    ctx.fillStyle = '#3d4450';
-    ctx.fillRect(0, 0, s, s);
-    for (let i = 0; i < 900; i++) {
-      const g = 50 + (i * 17) % 40;
-      ctx.fillStyle = `rgb(${g},${g + 4},${g + 10})`;
-      ctx.fillRect((i * 47) % s, (i * 91) % s, 3, 3);
-    }
-  }, 256);
 
-  app.scene.sky = { top: [0.22, 0.38, 0.68], bottom: [0.78, 0.62, 0.42], sun: [1, 0.93, 0.82], sunIntensity: 3.1, stars: 0 };
-  app.scene.fog = { density: 0.01, color: [0.55, 0.6, 0.68], height: 0.12 };
-  app.scene.background = [0.18, 0.24, 0.34];
-  app.setEnvironment(makeEnvironment(), 0.82);
-  app.setGrade({ saturation: 1.14, contrast: 0.38, temperature: 0.06 });
-  app.exposure = 0.92;
+  const floor = geo.plane(28, 28, 48);
+  for (let i = 0; i < floor.uvs.length; i++) floor.uvs[i] *= 9;
+  const stone = stoneMaps();
+
+  app.scene.sky = {
+    top: [0.05, 0.16, 0.48], bottom: [0.55, 0.42, 0.32],
+    sun: [1, 0.94, 0.82], sunIntensity: 3.8, stars: 0,
+    sunDir: [0.52, 0.62, 0.28],
+  };
+  app.scene.fog = { density: 0.0016, color: [0.42, 0.52, 0.66], height: 0.06 };
+  app.scene.background = [0.06, 0.1, 0.18];
+  app.setEnvironment(makeEnvironment(), 1.2);
+  app.setGrade({ saturation: 1.22, contrast: 0.52, temperature: 0.02 });
+  app.exposure = 0.9;
+  app.setPost({ volumetric: true, ssao: true, ssr: true, bloom: true });
 
   app.spawn({
-    geoName: 'Plane', scale: [48, 1, 48], position: [0, 0, 0],
-    material: { color: [0.55, 0.56, 0.58], roughness: 0.82, metallic: 0.04, tex: groundAlbedo },
+    geo: floor, position: [0, 0, 0], lod: false,
+    material: material({
+      color: [1, 1, 1], metallic: 0.02, roughness: 1,
+      tex: stone.albedo, normalMap: stone.normal, metallicRoughnessMap: stone.rough,
+      occlusionMap: stone.ao, occlusionStrength: 0.85, normalScale: 1.15,
+    }),
   });
-  app.addLight('sun', { color: [1, 0.94, 0.84], intensity: 2.8, position: [8, 14, 6] });
-  app.addLight('point', { color: [1, 0.55, 0.22], intensity: 18, range: 16, position: [-4, 3.2, 2] });
-  app.addLight('point', { color: [0.35, 0.7, 1], intensity: 14, range: 14, position: [5, 2.6, -3] });
 
-  // Metal / roughness sweep — the classic PBR readability test.
-  for (let y = 0; y < 5; y++) {
-    for (let x = 0; x < 5; x++) {
+  app.addLight('sun', {
+    color: [1, 0.94, 0.84], intensity: 3.5,
+    direction: [0.52, 0.62, 0.28], position: [8, 14, 6],
+  });
+  app.addLight('point', { color: [1, 0.62, 0.28], intensity: 10, range: 12, position: [-3.2, 2.4, 1.6] });
+  app.addLight('point', { color: [0.4, 0.7, 1], intensity: 8, range: 11, position: [4.2, 2.2, -2.2] });
+
+  // Hero: chrome knot on a stone plinth.
+  app.spawn({
+    geoName: 'Cylinder', position: [0.15, 0.28, 0.2], scale: [1.7, 0.56, 1.7],
+    material: { color: [0.28, 0.27, 0.26], roughness: 0.55, metallic: 0.08 },
+  });
+  app.spawn({
+    geoName: 'TorusKnot', position: [0.15, 1.55, 0.2], scale: [1.55, 1.55, 1.55],
+    material: { color: [0.95, 0.96, 0.98], metallic: 1, roughness: 0.045 },
+  });
+  app.spawn({
+    geoName: 'Icosphere', position: [-2.5, 0.72, 1.7], scale: [1.15, 1.15, 1.15],
+    material: { color: [1, 0.78, 0.32], metallic: 1, roughness: 0.16 },
+  });
+  app.spawn({
+    geoName: 'Icosphere', position: [2.55, 0.7, 2.35], scale: [1.05, 1.05, 1.05],
+    material: { color: [0.72, 0.86, 1], metallic: 0, roughness: 0.04, transmission: 0.88, opacity: 0.55, ior: 1.5 },
+  });
+  app.spawn({
+    geoName: 'Cube', position: [4.4, 1.05, -0.6], scale: [1.5, 2.1, 1.5],
+    material: material({
+      color: [1, 1, 1], metallic: 0.04, roughness: 1,
+      tex: brickAlbedo, normalMap: brickNormal, normalScale: 0.8,
+    }),
+  });
+
+  // Compact material study, kept to the left so the hero stays readable.
+  for (let y = 0; y < 4; y++) {
+    for (let x = 0; x < 4; x++) {
       app.spawn({
-        geoName: 'Sphere',
-        position: [-6 + x * 1.35, 0.7, -5.2 + y * 1.35],
+        geo: geo.icosphere(0.39, 3),
+        position: [-6.4 + x * 0.95, 0.42, -3.6 + y * 0.95],
         material: {
-          color: x < 3 ? [0.92, 0.78, 0.42] : [0.75, 0.22, 0.18],
-          metallic: x / 4,
-          roughness: 0.08 + y * 0.2,
+          color: x < 2 ? [0.9, 0.76, 0.4] : [0.72, 0.2, 0.16],
+          metallic: x / 3,
+          roughness: 0.1 + y * 0.22,
         },
       });
     }
   }
 
   app.spawn({
-    geoName: 'Cube', position: [4.6, 1.1, 1.4], scale: [1.6, 2.2, 1.6],
-    material: material({
-      color: [1, 1, 1], metallic: 0.05, roughness: 1,
-      tex: albedo, normalMap: normal, metallicRoughnessMap: metalRough, normalScale: 1.1,
-    }),
+    geoName: 'Cylinder', position: [6.1, 1.7, -2.4], scale: [0.22, 3.4, 0.22],
+    material: { color: [0.04, 0.05, 0.07], emissive: [0.25, 0.8, 1], emissiveIntensity: 3.2, roughness: 0.28 },
   });
   app.spawn({
-    geoName: 'TorusKnot', position: [0.2, 1.7, 2.4],
-    material: { color: [0.85, 0.86, 0.9], metallic: 1, roughness: 0.12 },
-  });
-  app.spawn({
-    geoName: 'Sphere', position: [-3.4, 1.15, 2.8], scale: [1.3, 1.3, 1.3],
-    material: { color: [0.7, 0.86, 1], metallic: 0, roughness: 0.05, transmission: 0.85, opacity: 0.72, ior: 1.5 },
-  });
-  app.spawn({
-    geoName: 'Cylinder', position: [6.4, 1.6, -1.2], scale: [0.35, 3.2, 0.35],
-    material: { color: [0.05, 0.06, 0.08], emissive: [0.2, 0.85, 1], emissiveIntensity: 4.5, roughness: 0.3 },
-  });
-  app.spawn({
-    geoName: 'Cylinder', position: [-7.2, 1.6, -1.6], scale: [0.35, 3.2, 0.35],
-    material: { color: [0.08, 0.04, 0.05], emissive: [1, 0.28, 0.55], emissiveIntensity: 4.2, roughness: 0.3 },
+    geoName: 'Cylinder', position: [-7.4, 1.7, -1.2], scale: [0.22, 3.4, 0.22],
+    material: { color: [0.07, 0.03, 0.04], emissive: [1, 0.32, 0.5], emissiveIntensity: 3.0, roughness: 0.28 },
   });
 
-  // Distant blocks so cascaded shadows have something to hold at range.
-  for (let i = 0; i < 7; i++) {
+  for (let i = 0; i < 5; i++) {
     app.spawn({
       geoName: 'Cube',
-      position: [-12 + i * 4, 1.4, -16],
-      scale: [1.4, 2.8, 1.4],
-      material: { color: [0.42, 0.4, 0.38], roughness: 0.7, metallic: 0.08 },
+      position: [-8 + i * 4, 1.5, -11.5],
+      scale: [1.2, 3.0, 1.2],
+      material: { color: [0.34, 0.33, 0.32], roughness: 0.68, metallic: 0.06 },
     });
   }
 

@@ -57,7 +57,9 @@ try {
     page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
     page.on('pageerror', (e) => errors.push(e.message));
     try {
-      await page.goto(`http://127.0.0.1:${PORT}/${path}?q=high`);
+      const quality = path.includes('showcase') ? 'cinematic' : 'high';
+      const shot = path.includes('showcase') ? '&shot=1' : '';
+      await page.goto(`http://127.0.0.1:${PORT}/${path}?q=${quality}${shot}`);
       await page.waitForTimeout(wait);
       await page.screenshot({ path: join(OUT, SUFFIX ? `${name}-${SUFFIX}.png` : `${name}.png`), timeout: 90000 });
     } catch (e) {

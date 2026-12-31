@@ -923,37 +923,77 @@ var SHADOW_GLSL = `
 uniform int uCascadeCount;
 uniform mat4 uShadowVP1, uShadowVP2;
 uniform vec3 uCascadeSplits;
+vec2 shadowPoisson(int i){
+  // 16-tap Poisson disk. Rotated per pixel so the penumbra does not
+  // read as a repeating 3x3 stamp.
+  if(i==0) return vec2(-0.94201624, -0.39906216);
+  if(i==1) return vec2(0.94558609, -0.76890725);
+  if(i==2) return vec2(-0.09418410, -0.92938870);
+  if(i==3) return vec2(0.34495938, 0.29387760);
+  if(i==4) return vec2(-0.91588581, 0.45771432);
+  if(i==5) return vec2(-0.81544232, -0.87912464);
+  if(i==6) return vec2(-0.38277543, 0.27676845);
+  if(i==7) return vec2(0.97484398, 0.75648379);
+  if(i==8) return vec2(0.44323325, -0.97511554);
+  if(i==9) return vec2(0.53742981, -0.47373420);
+  if(i==10) return vec2(-0.26496911, -0.41893023);
+  if(i==11) return vec2(0.79197514, 0.19090188);
+  if(i==12) return vec2(-0.24188840, 0.99706507);
+  if(i==13) return vec2(-0.81409955, 0.91437590);
+  if(i==14) return vec2(0.19984126, 0.78641367);
+  return vec2(0.14383161, -0.14100790);
+}
 float sampleShadowMap(sampler2D map, mat4 vp, vec3 n, float cascade){
-  vec4 lp = vp * vec4(vWorld + n * 0.04, 1.0);
+  float ndl = clamp(dot(n, normalize(uSunDir)), 0.0, 1.0);
+  // Receiver offset grows at grazing angles so sphere caps and curved
+  // silhouettes do not self-shadow. Bias stays large enough for 24-bit
+  // depth without peter-panning contact shadows off the floor.
+  float normalOff = 0.018 + 0.055 * (1.0 - ndl);
+  vec4 lp = vp * vec4(vWorld + n * normalOff, 1.0);
   vec3 p = lp.xyz / lp.w * 0.5 + 0.5;
   if(p.z > 1.0 || p.x < 0.0 || p.x > 1.0 || p.y < 0.0 || p.y > 1.0) return 1.0;
-  float ndl = clamp(dot(n, normalize(uSunDir)), 0.0, 1.0);
-  float bias = 0.0009 + 0.0032 * (1.0 - ndl);
+  float bias = 0.0016 + 0.0048 * (1.0 - ndl) + uShadowTexel * 1.8;
   float count = max(float(uCascadeCount), 1.0);
   vec2 atlas = vec2((p.x + cascade) / count, p.y);
   vec2 texel = vec2(uShadowTexel / count, uShadowTexel);
   float u0 = cascade / count;
   float u1 = (cascade + 1.0) / count;
+  vec2 edge = smoothstep(vec2(0.0), vec2(0.05), p.xy)
+            * smoothstep(vec2(0.0), vec2(0.05), 1.0 - p.xy);
   if(uShadowQuality > 0.5 && uShadowQuality < 1.5){
     float d = texture(map, atlas).r;
     float one = (p.z - bias) > d ? 0.0 : 1.0;
-    vec2 edge1 = smoothstep(vec2(0.0), vec2(0.07), p.xy)
-               * smoothstep(vec2(0.0), vec2(0.07), 1.0 - p.xy);
-    return mix(1.0, one, edge1.x * edge1.y);
+    return mix(1.0, one, edge.x * edge.y);
   }
-  float s = 0.0, weightSum = 0.0;
-  for(int x=-1;x<=1;x++) for(int y=-1;y<=1;y++){
-    vec2 uv = atlas + vec2(float(x), float(y)) * texel * 1.4;
+  float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+  float ang = ign * 6.2831853;
+  float cs = cos(ang), sn = sin(ang);
+  // PCSS: blocker search sets a penumbra width so contact shadows stay
+  // tight and distant floor shadows soften instead of stair-stepping.
+  float blocker = 0.0, blockers = 0.0;
+  for(int i = 0; i < 8; i++){
+    vec2 o = shadowPoisson(i);
+    vec2 rot = vec2(o.x * cs - o.y * sn, o.x * sn + o.y * cs);
+    vec2 uv = atlas + rot * texel * 3.2;
     uv.x = clamp(uv.x, u0 + texel.x, u1 - texel.x);
     uv.y = clamp(uv.y, texel.y, 1.0 - texel.y);
     float d = texture(map, uv).r;
-    float weight = (x == 0 ? 2.0 : 1.0) * (y == 0 ? 2.0 : 1.0);
-    s += ((p.z - bias) > d ? 0.0 : 1.0) * weight;
-    weightSum += weight;
+    if((p.z - bias) > d){ blocker += d; blockers += 1.0; }
   }
-  vec2 edge = smoothstep(vec2(0.0), vec2(0.07), p.xy)
-            * smoothstep(vec2(0.0), vec2(0.07), 1.0 - p.xy);
-  return mix(1.0, s / max(weightSum, 1.0), edge.x * edge.y);
+  if(blockers < 0.5) return 1.0;
+  blocker /= blockers;
+  float penumbra = clamp((p.z - blocker) / max(blocker, 1e-4) * 22.0, 1.35, 7.0);
+  float s = 0.0;
+  for(int i = 0; i < 16; i++){
+    vec2 o = shadowPoisson(i);
+    vec2 rot = vec2(o.x * cs - o.y * sn, o.x * sn + o.y * cs);
+    vec2 uv = atlas + rot * texel * penumbra;
+    uv.x = clamp(uv.x, u0 + texel.x, u1 - texel.x);
+    uv.y = clamp(uv.y, texel.y, 1.0 - texel.y);
+    float d = texture(map, uv).r;
+    s += (p.z - bias) > d ? 0.0 : 1.0;
+  }
+  return mix(1.0, s / 16.0, edge.x * edge.y);
 }
 float shadowFactor(vec3 n){
   if(uShadowEnabled < 0.5) return 1.0;
@@ -1972,6 +2012,9 @@ void main(){
   // keep detail while blacks/whites gain a little punch (pre-gamma).
   float contrast = uContrast <= 0.0 ? 0.32 : uContrast;
   c = clamp(mix(c, c * c * (3.0 - 2.0 * c), contrast), 0.0, 1.0);
+  // A second, milder toe keeps blacks from lifting into the fogged grey
+  // that made outdoor scenes read as haze rather than shade.
+  c = mix(c, c * (c * 0.35 + 0.65), 0.18);
   c = pow(c, vec3(1.0 / 2.2));
   float dd = distance(uv, vec2(0.5));
   c *= 1.0 - uVignette * smoothstep(0.42, 0.98, dd);
@@ -5853,6 +5896,8 @@ var Renderer = class {
     gl.depthFunc(gl.LEQUAL);
     gl.enable(gl.CULL_FACE);
     gl.cullFace(gl.FRONT);
+    gl.enable(gl.POLYGON_OFFSET_FILL);
+    gl.polygonOffset(1.75, 3);
     const instDepth = state.batching !== false ? this._instDepthProgram() : null;
     const rawExt = num(state.shadowExtent, 40);
     const ext = clamp(rawExt > 0 ? rawExt : 40, 1, 1e3);
@@ -5875,6 +5920,7 @@ var Renderer = class {
     if (cascades < 3) this.shadowVP2.set(cascades < 2 ? this.shadowVP : this.shadowVP1);
     gl.bindVertexArray(null);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.disable(gl.POLYGON_OFFSET_FILL);
     gl.cullFace(gl.BACK);
     gl.frontFace(gl.CCW);
     this._shadowValid = true;
@@ -10372,7 +10418,7 @@ var PRESETS = {
   cinematic: {
     resolutionScale: 1,
     shadows: true,
-    shadowSize: 2048,
+    shadowSize: 4096,
     shadowCascades: 3,
     shadowDistance: 140,
     bloom: true,
@@ -10475,6 +10521,7 @@ var Engine = class {
     this.fxaa = this.preset.fxaa;
     this.gi = this.preset.gi;
     this.grade = { saturation: 1.1, contrast: 0.32, temperature: 0 };
+    this.shadowExtent = num(opts.shadowExtent, 42, 4, 400);
     this._postOverrides = {};
     if (opts.post && typeof opts.post === "object") this.setPost(opts.post);
     this._qualityLocked = !!opts.quality;
@@ -11100,7 +11147,7 @@ var Engine = class {
     const st = this._stateScratch || (this._stateScratch = { shake: { amount: 0, offset: [0, 0, 0] } });
     st.shadows = this.shadows;
     st.shadowSize = this._resScale <= 0.35 ? Math.min(p.shadowSize, 256) : this._resScale <= 0.45 ? Math.min(p.shadowSize, 512) : this._resScale <= 0.62 ? Math.min(p.shadowSize, 1024) : p.shadowSize;
-    st.shadowExtent = 42;
+    st.shadowExtent = num(this.shadowExtent, 42, 4, 400);
     st.shadowCascades = this.gpu?.software || this._resScale <= 0.62 ? 1 : p.shadowCascades || 1;
     st.shadowDistance = p.shadowDistance || 96;
     st.saturation = this.grade?.saturation ?? 1.1;

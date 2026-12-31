@@ -7,6 +7,7 @@
 - High/ultra/cinematic quality uses a 3-cascade sun-shadow atlas with practical split distances. Low/performance keep the previous single camera-following map.
 - Equirectangular environments build a cosine irradiance map, a roughness-prefiltered specular chain, and a split-sum BRDF LUT. `engine.setEnvironment()` and `engine.setGrade()` expose the new lighting and colour-grade controls.
 - `loadGLB` decodes embedded PNG images (and browser-supported JPEG/WebP) and binds base-colour, metal-rough, normal, emissive, and occlusion maps.
+- Sun shadows use a stronger slope bias, polygon offset, and 16-tap PCSS so contact shadows stay attached and distant floor shadows soften instead of stair-stepping.
 
 ### Rendering (previous)
 - Optional WebGPU rendering keeps scene color in linear `rgba16float` HDR through

@@ -204,6 +204,10 @@ uniform sampler2D uBrdfLUT;
 uniform float uIBLEnabled;
 uniform sampler2D uMetalRoughMap;
 uniform float uMetalRoughEnabled;
+uniform sampler2D uRoughnessMap;
+uniform sampler2D uMetallicMap;
+uniform float uRoughnessMapEnabled, uMetallicMapEnabled;
+uniform float uAlphaCutoff, uAlphaMask;
 uniform sampler2D uEmissiveMap;
 uniform float uEmissiveMapEnabled;
 uniform sampler2D uOcclusionMap;
@@ -438,7 +442,13 @@ vec3 brdf(vec3 N, vec3 V, vec3 L, Surf s){
 }
 void main(){
   vec3 albedo = uMatColor;
-  if(uTexEnabled > 0.5) albedo *= texture(uTex, vUV).rgb;
+  float texAlpha = 1.0;
+  if(uTexEnabled > 0.5){
+    vec4 baseTex = texture(uTex, vUV);
+    albedo *= baseTex.rgb;
+    texAlpha = baseTex.a;
+  }
+  if(uAlphaMask > 0.5 && texAlpha < uAlphaCutoff) discard;
   vec4 proc = proceduralAlbedo(albedo);
   albedo = proc.rgb;
   float metallic = clamp(uMetallic, 0.0, 1.0);
@@ -447,6 +457,9 @@ void main(){
     vec3 mr = texture(uMetalRoughMap, vUV).rgb;
     roughSample = clamp(uRoughness * mr.g, 0.04, 1.0);
     metallic = clamp(uMetallic * mr.b, 0.0, 1.0);
+  } else {
+    if(uRoughnessMapEnabled > 0.5) roughSample = clamp(uRoughness * texture(uRoughnessMap, vUV).g, 0.04, 1.0);
+    if(uMetallicMapEnabled > 0.5) metallic = clamp(uMetallic * texture(uMetallicMap, vUV).b, 0.0, 1.0);
   }
   vec3 N = normalize(vNormal);
   if(uNormalEnabled > 0.5){
@@ -641,6 +654,7 @@ void main(){
   // Transmission thins face-on alpha; grazing angles stay reflective.
   float opacity = uOpacity <= 0.0 ? clamp(uMetallic, 0.0, 1.0)
                                   : clamp(uOpacity, 0.0, 1.0);
+  opacity *= texAlpha;
   float alpha = clamp(opacity - transmission * 0.45 * (1.0 - fres), 0.04, 1.0);
   outColor = vec4(max(color, vec3(0.0)), alpha);
   vec3 vn = normalize(mat3(uView) * N);

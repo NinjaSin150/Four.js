@@ -719,7 +719,23 @@ export function parseGLB(arrayBuffer) {
       }
     }
 
+    let uvs1 = null;
+    if (attrs.TEXCOORD_1 !== undefined) {
+      try {
+        const uv = readFloats(attrs.TEXCOORD_1, 2, `${label} TEXCOORD_1`);
+        if (uv.count === vertexCount) {
+          uvs1 = new Float32Array(uv.data);
+          for (let i = 0; i < uvs1.length; i++) if (!Number.isFinite(uvs1[i])) uvs1[i] = 0;
+        } else {
+          warn(`${label}: TEXCOORD_1 count ${uv.count} != vertex count ${vertexCount}; ignored`);
+        }
+      } catch (e) {
+        warn(`${label}: TEXCOORD_1 ignored (${e.message})`);
+      }
+    }
+
     const geometry = { positions, normals, uvs, indices, aabb: computeAABB(positions), lods: null };
+    if (uvs1) geometry.uvs1 = uvs1;
 
     // Skinning.
     if (attrs.JOINTS_0 !== undefined || attrs.WEIGHTS_0 !== undefined) {
@@ -1019,18 +1035,33 @@ export function parseGLB(arrayBuffer) {
   }));
   const images = (Array.isArray(json.images) ? json.images.slice(0, 4096) : []).map((img, i) => {
     let data = null;
+    let mimeFromUri = null;
     if (Number.isInteger(img?.bufferView)) {
       try {
         const { buffer, start, length } = readRawView(img.bufferView, `image ${i}`);
         data = buffer.subarray(start, start + length);
       } catch (e) { warn(`image ${i} ("${img?.name || ''}"): ${e.message}`); }
+    } else if (typeof img?.uri === 'string' && img.uri.startsWith('data:')) {
+      try {
+        const comma = img.uri.indexOf(',');
+        const meta = comma >= 0 ? img.uri.slice(5, comma) : '';
+        const payload = comma >= 0 ? img.uri.slice(comma + 1) : '';
+        if (/;base64/i.test(meta) && typeof atob === 'function') {
+          const bin = atob(payload);
+          data = new Uint8Array(bin.length);
+          for (let b = 0; b < bin.length; b++) data[b] = bin.charCodeAt(b);
+        } else if (payload) {
+          data = new TextEncoder().encode(decodeURIComponent(payload));
+        }
+        if (!img.mimeType && meta) mimeFromUri = meta.split(';')[0];
+      } catch (e) { warn(`image ${i} ("${img?.name || ''}"): data URI could not be decoded (${e.message})`); }
     }
     return {
       index: i,
       name: img?.name || `image_${i}`,
-      mimeType: img?.mimeType || null,
+      mimeType: img?.mimeType || mimeFromUri || null,
       uri: typeof img?.uri === 'string' && !img.uri.startsWith('data:') ? img.uri : null,
-      data, // embedded bytes (not decoded); null for external/data-URI images
+      data, // embedded bytes (not decoded); null for external images
     };
   });
   const jsonTextures = Array.isArray(json.textures) ? json.textures : [];
@@ -1243,6 +1274,18 @@ export async function bindGLBTextures(parsed, opts = {}) {
     if (em) mat.emissiveMap = em;
     if (ao) mat.occlusionMap = ao;
     if (maps.normal?.scale != null) mat.normalScale = maps.normal.scale;
+    if (mat.alphaMode) mat.alphaCutoff = mat.alphaCutoff ?? 0.5;
+    const uvSets = [maps.baseColor, maps.metallicRoughness, maps.normal, maps.emissive, maps.occlusion]
+      .filter(Boolean).map((ref) => ref.texCoord || 0);
+    const wantsUv1 = uvSets.some((set) => set === 1);
+    if (wantsUv1 && mesh.geometry?.uvs1) {
+      if (uvSets.some((set) => set !== 1)) {
+        parsed.warnings?.push?.(`mesh "${mesh.name}": mixed UV sets; using TEXCOORD_1 for this primitive`);
+      }
+      mesh.geometry.uvs = mesh.geometry.uvs1;
+    } else if (uvSets.some((set) => set > 0)) {
+      parsed.warnings?.push?.(`mesh "${mesh.name}": texture texCoord ${uvSets.find((set) => set > 0)} is unavailable; using TEXCOORD_0`);
+    }
   }
   parsed.texturesBound = true;
   return parsed;

@@ -156,6 +156,20 @@ function packGLB(json, bin) {
   const loaded = await loadGLB(glb);
   check('loadGLB attaches decoded textures',
     loaded.meshes?.[0]?.material?.tex?.pixels?.height === 2);
+
+  const dataUri = `data:image/png;base64,${Buffer.from(png).toString('base64')}`;
+  const uriJson = {
+    ...json,
+    images: [{ uri: dataUri, mimeType: 'image/png' }],
+    buffers: [{ byteLength: 42 }],
+    bufferViews: json.bufferViews.slice(0, 2),
+  };
+  const uriParsed = parseGLB(packGLB(uriJson, bin.subarray(0, 42)));
+  check('parseGLB keeps embedded data-URI image bytes',
+    uriParsed.images?.[0]?.data?.length === png.length);
+  await bindGLBTextures(uriParsed);
+  check('bindGLBTextures decodes a data-URI PNG',
+    uriParsed.meshes?.[0]?.material?.tex?.pixels?.width === 2);
 }
 
 // Browser: showcase compiles shaders and draws a non-empty frame

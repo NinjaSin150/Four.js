@@ -1091,6 +1091,10 @@ uniform sampler2D uBrdfLUT;
 uniform float uIBLEnabled;
 uniform sampler2D uMetalRoughMap;
 uniform float uMetalRoughEnabled;
+uniform sampler2D uRoughnessMap;
+uniform sampler2D uMetallicMap;
+uniform float uRoughnessMapEnabled, uMetallicMapEnabled;
+uniform float uAlphaCutoff, uAlphaMask;
 uniform sampler2D uEmissiveMap;
 uniform float uEmissiveMapEnabled;
 uniform sampler2D uOcclusionMap;
@@ -1325,7 +1329,13 @@ vec3 brdf(vec3 N, vec3 V, vec3 L, Surf s){
 }
 void main(){
   vec3 albedo = uMatColor;
-  if(uTexEnabled > 0.5) albedo *= texture(uTex, vUV).rgb;
+  float texAlpha = 1.0;
+  if(uTexEnabled > 0.5){
+    vec4 baseTex = texture(uTex, vUV);
+    albedo *= baseTex.rgb;
+    texAlpha = baseTex.a;
+  }
+  if(uAlphaMask > 0.5 && texAlpha < uAlphaCutoff) discard;
   vec4 proc = proceduralAlbedo(albedo);
   albedo = proc.rgb;
   float metallic = clamp(uMetallic, 0.0, 1.0);
@@ -1334,6 +1344,9 @@ void main(){
     vec3 mr = texture(uMetalRoughMap, vUV).rgb;
     roughSample = clamp(uRoughness * mr.g, 0.04, 1.0);
     metallic = clamp(uMetallic * mr.b, 0.0, 1.0);
+  } else {
+    if(uRoughnessMapEnabled > 0.5) roughSample = clamp(uRoughness * texture(uRoughnessMap, vUV).g, 0.04, 1.0);
+    if(uMetallicMapEnabled > 0.5) metallic = clamp(uMetallic * texture(uMetallicMap, vUV).b, 0.0, 1.0);
   }
   vec3 N = normalize(vNormal);
   if(uNormalEnabled > 0.5){
@@ -1528,6 +1541,7 @@ void main(){
   // Transmission thins face-on alpha; grazing angles stay reflective.
   float opacity = uOpacity <= 0.0 ? clamp(uMetallic, 0.0, 1.0)
                                   : clamp(uOpacity, 0.0, 1.0);
+  opacity *= texAlpha;
   float alpha = clamp(opacity - transmission * 0.45 * (1.0 - fres), 0.04, 1.0);
   outColor = vec4(max(color, vec3(0.0)), alpha);
   vec3 vn = normalize(mat3(uView) * N);
@@ -4680,9 +4694,11 @@ var Renderer = class {
       gl.deleteFramebuffer(this.shadowFbo);
     }
     const rawSize = num(this._shadowSize, 1024);
-    const size = Math.min(clamp(Math.floor(rawSize > 0 ? rawSize : 1024), 128, 4096), this._maxTex || 4096);
     const cascades = Math.max(1, Math.min(3, this._cascadeCount || 1));
-    const atlasW = Math.min(size * cascades, this._maxTex || 4096);
+    const maxTex = this._maxTex || 4096;
+    let size = Math.min(clamp(Math.floor(rawSize > 0 ? rawSize : 1024), 128, 4096), maxTex);
+    if (size * cascades > maxTex) size = Math.max(128, Math.floor(maxTex / cascades));
+    const atlasW = size * cascades;
     const tex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT24, atlasW, size, 0, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null);
@@ -5881,13 +5897,16 @@ var Renderer = class {
     if (!this.pDepth) return;
     const camPos = Array.isArray(cam?.pos) ? cam.pos : Array.isArray(cam) ? cam : [0, 0, 0];
     const rawSize = num(state.shadowSize, 1024);
-    const size = Math.min(clamp(Math.floor(rawSize > 0 ? rawSize : 1024), 128, 4096), this._maxTex || 4096);
     const cascades = Math.max(1, Math.min(3, Math.floor(state.shadowCascades || 1)));
+    const maxTex = this._maxTex || 4096;
+    let size = Math.min(clamp(Math.floor(rawSize > 0 ? rawSize : 1024), 128, 4096), maxTex);
+    if (size * cascades > maxTex) size = Math.max(128, Math.floor(maxTex / cascades));
     if (size !== this._shadowSize || cascades !== this._cascadeCount) {
       this._shadowSize = size;
       this._cascadeCount = cascades;
       this._initShadow();
     }
+    size = this._shadowSize || size;
     const atlasW = this._shadowAtlasW || size;
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.shadowFbo);
     gl.viewport(0, 0, atlasW, size);
@@ -6000,7 +6019,7 @@ var Renderer = class {
     }
   }
   _metalRoughMap(mat) {
-    return mat?.metallicRoughnessMap || mat?.roughnessMap || mat?.metallicMap || null;
+    return mat?.metallicRoughnessMap || null;
   }
   _bindMaterialMaps(prog, mat) {
     const gl = this.gl;
@@ -6018,6 +6037,19 @@ var Renderer = class {
     this._ui(prog, "uMetalRoughMap", 4);
     this._u1(prog, "uMetalRoughEnabled", mr ? 1 : 0);
     gl.bindTexture(gl.TEXTURE_2D, mr);
+    gl.activeTexture(gl.TEXTURE9);
+    const roughMap = mr ? null : this._texture(mat.roughnessMap);
+    this._ui(prog, "uRoughnessMap", 9);
+    this._u1(prog, "uRoughnessMapEnabled", roughMap ? 1 : 0);
+    gl.bindTexture(gl.TEXTURE_2D, roughMap);
+    gl.activeTexture(gl.TEXTURE10);
+    const metalMap = mr ? null : this._texture(mat.metallicMap);
+    this._ui(prog, "uMetallicMap", 10);
+    this._u1(prog, "uMetallicMapEnabled", metalMap ? 1 : 0);
+    gl.bindTexture(gl.TEXTURE_2D, metalMap);
+    const mask = mat.alphaMode === "MASK" || mat.alphaMode === "mask";
+    this._u1(prog, "uAlphaMask", mask ? 1 : 0);
+    this._u1(prog, "uAlphaCutoff", num(mat.alphaCutoff, 0.5, 0, 1));
     gl.activeTexture(gl.TEXTURE5);
     const em = this._texture(mat.emissiveMap);
     this._ui(prog, "uEmissiveMap", 5);
@@ -6034,7 +6066,7 @@ var Renderer = class {
   render(scene, cam, state = {}) {
     const gl = this.gl;
     if (!gl || this._lost || this._noGL) return;
-    for (let i = 0; i < 9; i++) {
+    for (let i = 0; i < 11; i++) {
       gl.activeTexture(gl.TEXTURE0 + i);
       gl.bindTexture(gl.TEXTURE_2D, null);
     }

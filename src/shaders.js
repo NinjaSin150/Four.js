@@ -63,14 +63,17 @@ float sampleShadowMap(sampler2D map, mat4 vp, vec3 n, float cascade){
 }
 float shadowFactor(vec3 n){
   if(uShadowEnabled < 0.5) return 1.0;
+  // Single-cascade path keeps the previous per-fragment cost for low
+  // quality, software GPUs, and dynamic-resolution shed.
+  if(uCascadeCount <= 1) return sampleShadowMap(uShadowMap, uShadowVP, n, 0.0);
   float viewZ = -(uView * vec4(vWorld, 1.0)).z;
   float cascade = 0.0;
   mat4 vp = uShadowVP;
-  if(uCascadeCount > 1 && viewZ > uCascadeSplits.x){ cascade = 1.0; vp = uShadowVP1; }
+  if(viewZ > uCascadeSplits.x){ cascade = 1.0; vp = uShadowVP1; }
   if(uCascadeCount > 2 && viewZ > uCascadeSplits.y){ cascade = 2.0; vp = uShadowVP2; }
   float sh = sampleShadowMap(uShadowMap, vp, n, cascade);
   // Soft blend into the next cascade so split lines do not pop.
-  if(uCascadeCount > 1 && cascade < 0.5 && viewZ > uCascadeSplits.x * 0.85){
+  if(cascade < 0.5 && viewZ > uCascadeSplits.x * 0.85){
     float next = sampleShadowMap(uShadowMap, uShadowVP1, n, 1.0);
     sh = mix(sh, next, smoothstep(uCascadeSplits.x * 0.85, uCascadeSplits.x, viewZ));
   } else if(uCascadeCount > 2 && cascade > 0.5 && cascade < 1.5 && viewZ > uCascadeSplits.y * 0.85){
@@ -545,7 +548,7 @@ void main(){
     vec3 sampledDiffuse = textureLod(uEnvironment, environmentUV(N), uEnvironmentMaxLod).rgb;
     envDiffuse = mix(envDiffuse, sampledDiffuse * uEnvironmentIntensity, 0.78);
   }
-  color += envDiffuse * albedo * (1.0 - metallic * 0.75) * (uIBLEnabled > 0.5 ? 1.0 : 0.36) * skyOcc * occlusion;
+  color += envDiffuse * albedo * (1.0 - metallic * 0.75) * (uIBLEnabled > 0.5 ? 0.62 : 0.36) * skyOcc * occlusion;
   // Environment reflection with roughness-aware Schlick fresnel (Lagarde):
   // grazing angles pick up the sky/ground gradient, metals tint it by albedo.
   float ndotv = clamp(dot(N, V), 0.0, 1.0);
@@ -725,7 +728,7 @@ void main(){
     vec3 sampledDiffuse = textureLod(uEnvironment, environmentUV(N), uEnvironmentMaxLod).rgb;
     envDiffuse = mix(envDiffuse, sampledDiffuse * uEnvironmentIntensity, 0.78);
   }
-  color += envDiffuse * albedo * (1.0 - uMetallic * 0.75) * (uIBLEnabled > 0.5 ? 1.0 : 0.36) * skyOcc;
+  color += envDiffuse * albedo * (1.0 - uMetallic * 0.75) * (uIBLEnabled > 0.5 ? 0.62 : 0.36) * skyOcc;
   float ndotv = clamp(dot(N, V), 0.0, 1.0);
   float fresX = 1.0 - ndotv; float fresX2 = fresX * fresX; float fres = fresX2 * fresX2 * fresX;
   vec3 refl = reflect(-V, N);

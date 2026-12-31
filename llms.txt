@@ -225,7 +225,9 @@ hero.animator.play('block', { fade: 0.05, layer: 'upper', mask: ['Spine', 'Upper
 - `createFighter(engine, { name, position, color, hp })` -> { entity, rig, animator, body, hp, play }.
 
 ## GLB
-`await loadGLB(urlOrData, { engine })` -> { scene/entities, rig, animator, clips } (meshes + skin + clips).
+`await loadGLB(urlOrData, { engine })` -> { scene/entities, rig, animator, clips } (meshes + skin + clips + decoded PBR maps).
+`engine.setEnvironment(textureOrUrl, intensity)` builds split-sum IBL. `engine.setGrade({ saturation, contrast, temperature })` grades the ACES composite.
+Materials accept `tex`, `normalMap`, `metallicRoughnessMap`, `emissiveMap`, `occlusionMap`. High quality uses 3 cascaded sun shadows.
 `parseGLB(arrayBufferOrUint8Array)` -> parsed model without attaching to a scene.
 `exportGLB(sceneOrEntities)` -> ArrayBuffer (binary glTF, synchronous).
 

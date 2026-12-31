@@ -47,6 +47,7 @@ const pages = [
   ['game-three', 'examples/game-three.html', 3200],
   ['atelier', 'examples/atelier.html', 4200],
   ['fight-v2', 'examples/fight.html', 4200],
+  ['showcase', 'examples/showcase.html', 3600],
 ];
 let failures = 0;
 try {

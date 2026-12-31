@@ -158,6 +158,19 @@ app.audio.music('synthwave');                                      // procedural
 app.onFrame((dt, t) => { /* animate anything */ });
 ```
 
+Textured glTF, image-based lighting, and cascaded shadows:
+
+```js
+import { create, loadGLB, Texture } from 'four.js';
+
+const app = create('#stage', { quality: 'cinematic' });
+app.setEnvironment(new Texture('studio-equirect.png', { wrap: 'clamp' }), 1.1);
+await loadGLB('hero.glb', { engine: app }); // embedded PBR maps decode automatically
+app.setGrade({ saturation: 1.08, temperature: 0.05 });
+```
+
+See [`examples/showcase.html`](examples/showcase.html) for a courtyard that uses those paths, and [`ROADMAP.md`](ROADMAP.md) for the honest comparison with three.js / Godot / Unity / Unreal.
+
 Agent/MCP tools cover general creation too — build scenes, tweak looks/materials/lighting,
 screenshot/capture, export code/GLB, physics, particles and audio — alongside the rig tools.
 

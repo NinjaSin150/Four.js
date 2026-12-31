@@ -799,7 +799,7 @@ export class Engine {
       : this._resScale <= 0.45 ? Math.min(p.shadowSize, 512)
       : this._resScale <= 0.62 ? Math.min(p.shadowSize, 1024) : p.shadowSize;
     st.shadowExtent = 42;
-    st.shadowCascades = this._resScale <= 0.45 ? 1 : (p.shadowCascades || 1);
+    st.shadowCascades = (this.gpu?.software || this._resScale <= 0.62) ? 1 : (p.shadowCascades || 1);
     st.shadowDistance = p.shadowDistance || 96;
     st.saturation = this.grade?.saturation ?? 1.1;
     st.contrast = this.grade?.contrast ?? 0.32;

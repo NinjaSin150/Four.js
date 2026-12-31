@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Four.js — PBR Courtyard</title>
+<link rel="stylesheet" href="style.css" />
+</head>
+<body>
+<canvas id="c"></canvas>
+<div class="title">
+  <div class="kicker">FOUR.JS / GRAPHICS SHOWCASE</div>
+  <h1>PBR Courtyard</h1>
+  <p>Textured metal-roughness materials, split-sum image lighting, cascaded shadows, HDR bloom and ACES.</p>
+  <span class="tag">DRAG TO ORBIT</span>
+</div>
+<div class="hint">IBL · CSM · PBR MAPS · BLOOM · ACES</div>
+<script type="module">
+  import { create, Texture, material } from '../dist/four.js';
+
+  const q = new URLSearchParams(location.search).get('q') || 'cinematic';
+  const app = create('#c', { quality: q, hud: true, title: 'PBR COURTYARD', dist: 16, pitch: 0.32, yaw: 0.72, target: [0, 1.1, 0] });
+
+  function canvasTex(draw, size = 256, wrap = 'repeat') {
+    const c = document.createElement('canvas');
+    c.width = c.height = size;
+    draw(c.getContext('2d'), size);
+    return new Texture(c, { wrap });
+  }
+
+  function makeEnvironment() {
+    const c = document.createElement('canvas');
+    c.width = 512; c.height = 256;
+    const ctx = c.getContext('2d');
+    const sky = ctx.createLinearGradient(0, 0, 0, 256);
+    sky.addColorStop(0, '#6ea8ff');
+    sky.addColorStop(0.42, '#d7ecff');
+    sky.addColorStop(0.52, '#f3c27a');
+    sky.addColorStop(0.62, '#8a6238');
+    sky.addColorStop(1, '#2a2118');
+    ctx.fillStyle = sky;
+    ctx.fillRect(0, 0, 512, 256);
+    const sun = ctx.createRadialGradient(390, 78, 4, 390, 78, 46);
+    sun.addColorStop(0, 'rgba(255,248,220,1)');
+    sun.addColorStop(0.25, 'rgba(255,196,92,0.85)');
+    sun.addColorStop(1, 'rgba(255,160,60,0)');
+    ctx.fillStyle = sun;
+    ctx.fillRect(330, 20, 130, 120);
+    return new Texture(c, { wrap: 'clamp' });
+  }
+
+  const albedo = canvasTex((ctx, s) => {
+    ctx.fillStyle = '#8d5a32';
+    ctx.fillRect(0, 0, s, s);
+    for (let y = 0; y < 8; y++) {
+      ctx.fillStyle = y % 2 ? '#a56b3c' : '#7a4a28';
+      ctx.fillRect(0, y * (s / 8), s, s / 8 - 2);
+      for (let x = 0; x < 6; x++) {
+        ctx.fillStyle = '#5c341c';
+        ctx.fillRect(x * (s / 6) + (y % 2) * 18, y * (s / 8), 2, s / 8);
+      }
+    }
+  });
+  const normal = canvasTex((ctx, s) => {
+    const img = ctx.createImageData(s, s);
+    for (let y = 0; y < s; y++) for (let x = 0; x < s; x++) {
+      const i = (y * s + x) * 4;
+      const nx = Math.sin(x * 0.18) * 0.35;
+      const ny = Math.cos(y * 0.22) * 0.35;
+      img.data[i] = Math.round((nx * 0.5 + 0.5) * 255);
+      img.data[i + 1] = Math.round((ny * 0.5 + 0.5) * 255);
+      img.data[i + 2] = 255;
+      img.data[i + 3] = 255;
+    }
+    ctx.putImageData(img, 0, 0);
+  });
+  const metalRough = canvasTex((ctx, s) => {
+    const img = ctx.createImageData(s, s);
+    for (let y = 0; y < s; y++) for (let x = 0; x < s; x++) {
+      const i = (y * s + x) * 4;
+      const brick = ((Math.floor(x / 32) + Math.floor(y / 16)) & 1) ? 210 : 90;
+      img.data[i] = 0;
+      img.data[i + 1] = brick;
+      img.data[i + 2] = 20;
+      img.data[i + 3] = 255;
+    }
+    ctx.putImageData(img, 0, 0);
+  });
+  const groundAlbedo = canvasTex((ctx, s) => {
+    ctx.fillStyle = '#3d4450';
+    ctx.fillRect(0, 0, s, s);
+    for (let i = 0; i < 900; i++) {
+      const g = 50 + (i * 17) % 40;
+      ctx.fillStyle = `rgb(${g},${g + 4},${g + 10})`;
+      ctx.fillRect((i * 47) % s, (i * 91) % s, 3, 3);
+    }
+  }, 256);
+
+  app.scene.sky = { top: [0.22, 0.38, 0.68], bottom: [0.78, 0.62, 0.42], sun: [1, 0.93, 0.82], sunIntensity: 3.1, stars: 0 };
+  app.scene.fog = { density: 0.01, color: [0.55, 0.6, 0.68], height: 0.12 };
+  app.scene.background = [0.18, 0.24, 0.34];
+  app.setEnvironment(makeEnvironment(), 0.82);
+  app.setGrade({ saturation: 1.14, contrast: 0.38, temperature: 0.06 });
+  app.exposure = 0.92;
+
+  app.spawn({
+    geoName: 'Plane', scale: [48, 1, 48], position: [0, 0, 0],
+    material: { color: [0.55, 0.56, 0.58], roughness: 0.82, metallic: 0.04, tex: groundAlbedo },
+  });
+  app.addLight('sun', { color: [1, 0.94, 0.84], intensity: 2.8, position: [8, 14, 6] });
+  app.addLight('point', { color: [1, 0.55, 0.22], intensity: 18, range: 16, position: [-4, 3.2, 2] });
+  app.addLight('point', { color: [0.35, 0.7, 1], intensity: 14, range: 14, position: [5, 2.6, -3] });
+
+  // Metal / roughness sweep — the classic PBR readability test.
+  for (let y = 0; y < 5; y++) {
+    for (let x = 0; x < 5; x++) {
+      app.spawn({
+        geoName: 'Sphere',
+        position: [-6 + x * 1.35, 0.7, -5.2 + y * 1.35],
+        material: {
+          color: x < 3 ? [0.92, 0.78, 0.42] : [0.75, 0.22, 0.18],
+          metallic: x / 4,
+          roughness: 0.08 + y * 0.2,
+        },
+      });
+    }
+  }
+
+  app.spawn({
+    geoName: 'Cube', position: [4.6, 1.1, 1.4], scale: [1.6, 2.2, 1.6],
+    material: material({
+      color: [1, 1, 1], metallic: 0.05, roughness: 1,
+      tex: albedo, normalMap: normal, metallicRoughnessMap: metalRough, normalScale: 1.1,
+    }),
+  });
+  app.spawn({
+    geoName: 'TorusKnot', position: [0.2, 1.7, 2.4],
+    material: { color: [0.85, 0.86, 0.9], metallic: 1, roughness: 0.12 },
+  });
+  app.spawn({
+    geoName: 'Sphere', position: [-3.4, 1.15, 2.8], scale: [1.3, 1.3, 1.3],
+    material: { color: [0.7, 0.86, 1], metallic: 0, roughness: 0.05, transmission: 0.85, opacity: 0.72, ior: 1.5 },
+  });
+  app.spawn({
+    geoName: 'Cylinder', position: [6.4, 1.6, -1.2], scale: [0.35, 3.2, 0.35],
+    material: { color: [0.05, 0.06, 0.08], emissive: [0.2, 0.85, 1], emissiveIntensity: 4.5, roughness: 0.3 },
+  });
+  app.spawn({
+    geoName: 'Cylinder', position: [-7.2, 1.6, -1.6], scale: [0.35, 3.2, 0.35],
+    material: { color: [0.08, 0.04, 0.05], emissive: [1, 0.28, 0.55], emissiveIntensity: 4.2, roughness: 0.3 },
+  });
+
+  // Distant blocks so cascaded shadows have something to hold at range.
+  for (let i = 0; i < 7; i++) {
+    app.spawn({
+      geoName: 'Cube',
+      position: [-12 + i * 4, 1.4, -16],
+      scale: [1.4, 2.8, 1.4],
+      material: { color: [0.42, 0.4, 0.38], roughness: 0.7, metallic: 0.08 },
+    });
+  }
+
+  window.__FOUR_APP = app;
+  window.__READY = true;
+</script>
+</body>
+</html>

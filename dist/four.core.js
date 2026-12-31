@@ -6686,10 +6686,31 @@ function scaleVec(v) {
   });
 }
 var posVec = (v) => vec3(v, [0, 0, 0], -1e6, 1e6);
+function clearLocalMatrixOverride(entity) {
+  entity._localMatrixOverride = null;
+  entity._overrideTRS = null;
+}
+function snapshotOverrideTRS(entity) {
+  entity._overrideTRS = {
+    position: [entity.position[0], entity.position[1], entity.position[2]],
+    rotation: [entity.rotation[0], entity.rotation[1], entity.rotation[2], entity.rotation[3]],
+    scale: [entity.scale[0], entity.scale[1], entity.scale[2]]
+  };
+}
+function overrideTRSUnchanged(entity) {
+  const snap = entity._overrideTRS;
+  if (!snap) return false;
+  const p = entity.position, r = entity.rotation, s = entity.scale;
+  return p[0] === snap.position[0] && p[1] === snap.position[1] && p[2] === snap.position[2] && r[0] === snap.rotation[0] && r[1] === snap.rotation[1] && r[2] === snap.rotation[2] && r[3] === snap.rotation[3] && s[0] === snap.scale[0] && s[1] === snap.scale[1] && s[2] === snap.scale[2];
+}
 function updateLocalMatrix(entity, parentWorld) {
-  if (parentWorld) entity._localMatrixOverride = null;
-  if (!parentWorld && entity._localMatrixOverride) entity.local.set(entity._localMatrixOverride);
-  else m4.fromTRS(entity.local, entity.position, entity.rotation, entity.scale);
+  if (parentWorld) clearLocalMatrixOverride(entity);
+  if (!parentWorld && entity._localMatrixOverride && overrideTRSUnchanged(entity)) {
+    entity.local.set(entity._localMatrixOverride);
+  } else {
+    if (entity._localMatrixOverride) clearLocalMatrixOverride(entity);
+    m4.fromTRS(entity.local, entity.position, entity.rotation, entity.scale);
+  }
 }
 var Entity = class {
   constructor(propsIn = {}) {
@@ -6697,6 +6718,7 @@ var Entity = class {
     this.id = NEXT_ID++;
     this.name = typeof props.name === "string" && props.name ? props.name.slice(0, 200) : "Entity";
     this._localMatrixOverride = null;
+    this._overrideTRS = null;
     this.parent = props.parent ?? null;
     this.position = posVec(props.position);
     this.rotation = quatNorm(props.rotation, [0, 0, 0, 1]);
@@ -6726,11 +6748,11 @@ var Entity = class {
   set parent(v) {
     if (v === this._parent) return;
     this._parent = v;
-    this._localMatrixOverride = null;
+    clearLocalMatrixOverride(this);
     this._dirty = true;
   }
   set position(v) {
-    this._localMatrixOverride = null;
+    clearLocalMatrixOverride(this);
     this._position = posVec(v);
     this._dirty = true;
   }
@@ -6738,7 +6760,7 @@ var Entity = class {
     return this._position;
   }
   set rotation(v) {
-    this._localMatrixOverride = null;
+    clearLocalMatrixOverride(this);
     this._rotation = quatNorm(v, [0, 0, 0, 1]);
     this._dirty = true;
   }
@@ -6746,7 +6768,7 @@ var Entity = class {
     return this._rotation;
   }
   set scale(v) {
-    this._localMatrixOverride = null;
+    clearLocalMatrixOverride(this);
     this._scale = scaleVec(v);
     this._dirty = true;
   }
@@ -6952,7 +6974,12 @@ var Scene = class {
       if (c.parent === id) {
         const world = new Float32Array(c.world);
         c.parent = null;
+        const trs = m4.decompose(world);
+        c.position = trs.position;
+        c.rotation = trs.quaternion;
+        c.scale = trs.scale;
         c._localMatrixOverride = world;
+        snapshotOverrideTRS(c);
         c._dirty = true;
       }
     }

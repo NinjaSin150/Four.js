@@ -98,6 +98,43 @@ shearScene.remove(shearParent);
 shearScene.evaluate();
 check('scene parent removal preserves sheared child world matrix', shearChild.parent === null
   && beforeShearDetach.every((v, i) => Math.abs(v - shearChild.world[i]) < 1e-5));
+const editScene = createScene();
+const editParent = editScene.add({ position: [3, 0, 0], rotation: quat.fromEulerDeg([0, 35, 0]) });
+const editChild = editScene.add({ parent: editParent.id, position: [0, 0, -2] });
+editScene.evaluate();
+const detachedWorld = [...editChild.world];
+editScene.remove(editParent);
+editScene.evaluate();
+check('detached child TRS matches preserved world pose',
+  Math.abs(editChild.position[0] - detachedWorld[12]) < 1e-5
+  && Math.abs(editChild.position[1] - detachedWorld[13]) < 1e-5
+  && Math.abs(editChild.position[2] - detachedWorld[14]) < 1e-5);
+editChild.position[0] = 9;
+editScene.touch(editChild);
+editScene.evaluate();
+check('detached child responds to in-place transform edit + touch',
+  Math.abs(editChild.world[12] - 9) < 1e-5
+  && Math.abs(editChild.position[0] - 9) < 1e-5);
+const readdScene = createScene();
+const readdParent = readdScene.add({ position: [4, 0, 0] });
+const readdChild = readdScene.add({ parent: readdParent.id, position: [1, 2, 3] });
+readdScene.evaluate();
+readdScene.remove(readdParent);
+readdScene.evaluate();
+readdScene.remove(readdChild);
+readdScene.add(readdChild);
+readdChild.position[1] = 8;
+readdScene.touch(readdChild);
+readdScene.evaluate();
+check('re-added detached child responds to in-place transform edit + touch',
+  Math.abs(readdChild.world[13] - 8) < 1e-5
+  && Math.abs(readdChild.position[1] - 8) < 1e-5);
+shearChild.position[0] = 4;
+shearScene.touch(shearChild);
+shearScene.evaluate();
+check('sheared detached child responds to in-place transform edit + touch',
+  Math.abs(shearChild.world[12] - 4) < 1e-5
+  && Math.abs(shearChild.position[0] - 4) < 1e-5);
 
 // physics
 const world = new PhysicsWorld({ gravity: [0, -9.81, 0] });

@@ -75,7 +75,7 @@ const CORE_STUB_FNS = {
   animation: ['createFightClips'],
   combat: ['attachFighterBoxes', 'setHitboxActive', 'setBoxActive', 'sphereHit', 'shapesOverlap'],
   editor: [],
-  gltf: ['parseGLB', 'loadGLB', 'exportGLB'],
+  gltf: ['parseGLB', 'loadGLB', 'exportGLB', 'bindGLBTextures'],
   fighter: ['createFighter'],
   demos: ['buildDemo'],
 };
@@ -183,6 +183,12 @@ export interface MaterialOptions {
   side?: 'front' | 'double';
   tex?: Texture | HTMLImageElement | HTMLCanvasElement | string;
   normalMap?: Texture | HTMLImageElement | HTMLCanvasElement | string;
+  metallicRoughnessMap?: Texture | HTMLImageElement | HTMLCanvasElement | string;
+  roughnessMap?: Texture | HTMLImageElement | HTMLCanvasElement | string;
+  metallicMap?: Texture | HTMLImageElement | HTMLCanvasElement | string;
+  emissiveMap?: Texture | HTMLImageElement | HTMLCanvasElement | string;
+  occlusionMap?: Texture | HTMLImageElement | HTMLCanvasElement | string;
+  occlusionStrength?: number;
   normalScale?: number;
   specular?: number;
   ior?: number;
@@ -207,6 +213,8 @@ export declare class Material {
   emissiveIntensity: number; opacity: number; transparent: boolean;
   flat: boolean; unlit: boolean; side: 'front' | 'double';
   tex: Texture | null; normalMap: Texture | null; normalScale: number;
+  metallicRoughnessMap: Texture | null; roughnessMap: Texture | null; metallicMap: Texture | null;
+  emissiveMap: Texture | null; occlusionMap: Texture | null; occlusionStrength: number;
   texEnabled: boolean; castShadow: boolean; name: string;
   specular: number; ior: number; transmission: number;
   clearcoat: number; clearcoatRoughness: number;
@@ -227,10 +235,12 @@ export { Material as MeshPhysicalMaterial };
 export { Material as MeshBasicMaterial };
 
 export declare class Texture {
-  constructor(src?: string | HTMLImageElement | HTMLCanvasElement,
-    opts?: { wrap?: 'repeat' | 'clamp'; filter?: 'linear' | 'nearest' });
+  constructor(src?: string | HTMLImageElement | HTMLCanvasElement | { width: number; height: number; data: Uint8Array | Uint8ClampedArray },
+    opts?: { wrap?: 'repeat' | 'clamp'; filter?: 'linear' | 'nearest'; colorSpace?: string });
+  static fromPixels(width: number, height: number, data: Uint8Array | Uint8ClampedArray, opts?: { wrap?: 'repeat' | 'clamp' }): Texture;
   ready: boolean;
-  image: HTMLImageElement | HTMLCanvasElement | null;
+  image: HTMLImageElement | HTMLCanvasElement | { width: number; height: number } | null;
+  pixels: { width: number; height: number; data: Uint8Array | Uint8ClampedArray } | null;
   dispose(): void;
 }
 export declare function fallbackTexture(kind?: string): HTMLCanvasElement | null;
@@ -448,6 +458,8 @@ export declare class Engine {
   setQuality(q: Quality): this;
   setPost(post: Partial<Record<'bloom'|'ssao'|'ssr'|'volumetric'|'fxaa'|'gi'|'shadows', boolean>>): this;
   getPost(): Record<string, boolean>;
+  setEnvironment(src: Texture | string | HTMLImageElement | HTMLCanvasElement | null, intensity?: number): this;
+  setGrade(opts: { saturation?: number; contrast?: number; temperature?: number }): this;
   setAdaptive(v: boolean): this;
   setCamera(opts: { pos?: Vec3; lookAt?: Vec3; target?: Vec3; fov?: number; dist?: number; yaw?: number; pitch?: number }): this;
   orbit(dx: number, dy: number): void;
@@ -677,6 +689,10 @@ export interface GLBModel {
   [key: string]: unknown;
 }
 export declare function parseGLB(data: ArrayBuffer | Uint8Array): GLBModel;
+export declare function bindGLBTextures(parsed: GLBModel, opts?: Record<string, unknown>): Promise<GLBModel>;
+export declare function decodePNG(bytes: ArrayBuffer | Uint8Array): Promise<{ width: number; height: number; data: Uint8Array }>;
+export declare function encodePNG(width: number, height: number, rgba: Uint8Array | Uint8ClampedArray): Promise<Uint8Array>;
+export declare function cascadeSplits(near: number, far: number, count: number, lambda?: number): number[];
 export declare function loadGLB(
   urlOrData: string | ArrayBuffer | Uint8Array,
   opts?: { engine?: Engine; scene?: Scene; [key: string]: unknown },

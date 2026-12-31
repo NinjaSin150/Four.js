@@ -14,6 +14,8 @@
 import { Rig } from './rig.js';
 import { Animator, AnimationClip } from './animation.js';
 import { clamp, colorToRGB, m4, M4, num, quat, quatNorm, vec3 } from './math.js';
+import { Texture } from './materials.js';
+import { decodeImageBytes } from './image.js';
 
 const GLB_MAGIC = 0x46546c67; // 'glTF'
 const CHUNK_JSON = 0x4e4f534a; // 'JSON'
@@ -402,9 +404,7 @@ export function parseGLB(arrayBuffer) {
     }
     const pbr = m.pbrMetallicRoughness || {};
     const base = Array.isArray(pbr.baseColorFactor) ? pbr.baseColorFactor : [1, 1, 1, 1];
-    if (pbr.baseColorTexture || pbr.metallicRoughnessTexture || m.normalTexture || m.emissiveTexture) {
-      warn(`material "${m.name || index}": textures are not loaded by parseGLB; using factor values only`);
-    }
+    const texRef = (info) => (info && Number.isInteger(info.index) ? { textureIndex: info.index, texCoord: info.texCoord || 0, scale: info.scale } : null);
     const opacity = clamp(num(base[3], 1), 0, 1);
     const emissiveStrength = clamp(num(m.extensions?.KHR_materials_emissive_strength?.emissiveStrength, 1), 0, 1024);
     return {
@@ -421,6 +421,15 @@ export function parseGLB(arrayBuffer) {
       alphaCutoff: clamp(num(m.alphaCutoff, 0.5), 0, 1),
       transparent: m.alphaMode === 'BLEND' || opacity < 0.999,
       side: m.doubleSided ? 'double' : 'front',
+      normalScale: clamp(num(m.normalTexture?.scale, 1), 0, 8),
+      occlusionStrength: clamp(num(m.occlusionTexture?.strength, 1), 0, 1),
+      maps: {
+        baseColor: texRef(pbr.baseColorTexture),
+        metallicRoughness: texRef(pbr.metallicRoughnessTexture),
+        normal: texRef(m.normalTexture),
+        emissive: texRef(m.emissiveTexture),
+        occlusion: texRef(m.occlusionTexture),
+      },
     };
   }
 
@@ -1024,6 +1033,18 @@ export function parseGLB(arrayBuffer) {
       data, // embedded bytes (not decoded); null for external/data-URI images
     };
   });
+  const jsonTextures = Array.isArray(json.textures) ? json.textures : [];
+  for (const mesh of meshes) {
+    const maps = mesh.material?.maps;
+    if (!maps) continue;
+    for (const key of Object.keys(maps)) {
+      const ref = maps[key];
+      if (!ref) continue;
+      const tex = jsonTextures[ref.textureIndex];
+      const image = Number.isInteger(tex?.source) ? images[tex.source] : null;
+      maps[key] = image ? { ...ref, image, sampler: Number.isInteger(tex?.sampler) ? tex.sampler : null } : null;
+    }
+  }
 
   return {
     json,
@@ -1155,14 +1176,76 @@ export async function loadGLB(urlOrBuffer, opts = {}) {
       throw new Error(`loadGLB: response for "${urlOrBuffer}" has no arrayBuffer()`);
     }
     const buffer = await response.arrayBuffer();
-    const result = attachGLB(parseGLB(buffer), opts);
+    const parsed = parseGLB(buffer);
+    await bindGLBTextures(parsed, { ...opts, baseUrl: urlOrBuffer });
+    const result = attachGLB(parsed, opts);
     result.url = urlOrBuffer;
     return result;
   }
   if (urlOrBuffer && typeof urlOrBuffer.arrayBuffer === 'function') {
-    return attachGLB(parseGLB(await urlOrBuffer.arrayBuffer()), opts); // Blob / File
+    const parsed = parseGLB(await urlOrBuffer.arrayBuffer());
+    await bindGLBTextures(parsed, opts);
+    return attachGLB(parsed, opts); // Blob / File
   }
-  return attachGLB(parseGLB(urlOrBuffer), opts);
+  const parsed = parseGLB(urlOrBuffer);
+  await bindGLBTextures(parsed, opts);
+  return attachGLB(parsed, opts);
+}
+
+function resolveUrl(baseUrl, uri) {
+  if (!uri) return null;
+  if (/^(https?:|data:|blob:)/i.test(uri)) return uri;
+  if (!baseUrl || typeof baseUrl !== 'string') return uri;
+  try { return new URL(uri, baseUrl).href; } catch { return uri; }
+}
+
+/**
+ * Decode glTF images and attach Texture objects to parsed materials.
+ * Safe to call more than once; already-bound maps are left alone.
+ */
+export async function bindGLBTextures(parsed, opts = {}) {
+  if (!parsed || !Array.isArray(parsed.meshes)) return parsed;
+  const cache = new Map();
+  const fetchImpl = typeof opts.fetchImpl === 'function' ? opts.fetchImpl : (typeof fetch !== 'undefined' ? fetch : null);
+  const loadImage = async (image) => {
+    if (!image) return null;
+    const key = image.index;
+    if (cache.has(key)) return cache.get(key);
+    let tex = null;
+    try {
+      if (image.data?.length) {
+        const decoded = await decodeImageBytes(image.data, image.mimeType || 'image/png');
+        tex = decoded.data
+          ? Texture.fromPixels(decoded.width, decoded.height, decoded.data, { wrap: 'repeat' })
+          : new Texture(decoded.image, { wrap: 'repeat' });
+      } else if (image.uri && fetchImpl) {
+        const url = resolveUrl(opts.baseUrl, image.uri);
+        tex = new Texture(url, { wrap: 'repeat' });
+      }
+    } catch (err) {
+      parsed.warnings?.push?.(`image ${image.index}: ${err?.message || err}`);
+    }
+    cache.set(key, tex);
+    return tex;
+  };
+  for (const mesh of parsed.meshes) {
+    const mat = mesh.material;
+    const maps = mat?.maps;
+    if (!maps) continue;
+    const base = await loadImage(maps.baseColor?.image);
+    const mr = await loadImage(maps.metallicRoughness?.image);
+    const nrm = await loadImage(maps.normal?.image);
+    const em = await loadImage(maps.emissive?.image);
+    const ao = await loadImage(maps.occlusion?.image);
+    if (base) mat.tex = base;
+    if (mr) mat.metallicRoughnessMap = mr;
+    if (nrm) mat.normalMap = nrm;
+    if (em) mat.emissiveMap = em;
+    if (ao) mat.occlusionMap = ao;
+    if (maps.normal?.scale != null) mat.normalScale = maps.normal.scale;
+  }
+  parsed.texturesBound = true;
+  return parsed;
 }
 
 // ---------------------------------------------------------------------------

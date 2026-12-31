@@ -34,31 +34,31 @@ import { PhysicsWorld, Body } from './physics.js';
 import { ParticleSystem } from './particles.js';
 import { AudioEngine } from './audio.js';
 import { HUD } from './hud.js';
-import { material, MAT } from './materials.js';
+import { material, MAT, Texture } from './materials.js';
 import { GENERATORS, buildLods } from './geometry.js';
 import { m4, M4, num, clamp, vec3 } from './math.js';
 
 export const PRESETS = {
   low: {
-    resolutionScale: 0.72, shadows: true, shadowSize: 512, bloom: true, bloomStrength: 0.95,
+    resolutionScale: 0.72, shadows: true, shadowSize: 512, shadowCascades: 1, shadowDistance: 64, bloom: true, bloomStrength: 0.95,
     bloomThreshold: 0.8, ssao: false, ssr: false, volumetric: true, volumetricStrength: 0.6,
     fxaa: true, gi: true, giEvery: 8, giStrength: 0.7, exposure: 1.08, dprCap: 1.0,
     grain: 0.003, vignette: 0.22, chromatic: 0,
   },
   medium: {
-    resolutionScale: 0.85, shadows: true, shadowSize: 1024, bloom: true, bloomStrength: 1.0,
+    resolutionScale: 0.85, shadows: true, shadowSize: 1024, shadowCascades: 2, shadowDistance: 80, bloom: true, bloomStrength: 1.0,
     bloomThreshold: 0.75, ssao: false, ssr: false, volumetric: true, volumetricStrength: 0.85,
     fxaa: true, gi: true, giEvery: 6, giStrength: 0.8, exposure: 1.04, dprCap: 1.15,
     grain: 0.004, vignette: 0.26, chromatic: 0,
   },
   high: {
-    resolutionScale: 1, shadows: true, shadowSize: 2048, bloom: true, bloomStrength: 1.0,
+    resolutionScale: 1, shadows: true, shadowSize: 2048, shadowCascades: 3, shadowDistance: 110, bloom: true, bloomStrength: 1.0,
     bloomThreshold: 0.72, ssao: true, ssr: true, volumetric: true, volumetricStrength: 1,
     fxaa: true, gi: true, giEvery: 4, giStrength: 0.9, exposure: 1.0, dprCap: 1.25,
     grain: 0.005, vignette: 0.28, chromatic: 0.0006,
   },
   ultra: {
-    resolutionScale: 1, shadows: true, shadowSize: 2048, bloom: true, bloomStrength: 1.15,
+    resolutionScale: 1, shadows: true, shadowSize: 2048, shadowCascades: 3, shadowDistance: 140, bloom: true, bloomStrength: 1.15,
     bloomThreshold: 0.68, ssao: true, ssr: true, volumetric: true, volumetricStrength: 1.15,
     fxaa: true, gi: true, giEvery: 2, giStrength: 1.0, exposure: 1.0, dprCap: 1.5,
     grain: 0.008, vignette: 0.3, chromatic: 0.0008,
@@ -66,14 +66,14 @@ export const PRESETS = {
   // Fast but still styled: bloom/FXAA/shadows/GI stay (they carry the look),
   // volumetric fog + SSAO + SSR go, internal resolution drops to 0.75x.
   performance: {
-    resolutionScale: 0.75, shadows: true, shadowSize: 512, bloom: true, bloomStrength: 0.95,
+    resolutionScale: 0.75, shadows: true, shadowSize: 512, shadowCascades: 1, shadowDistance: 64, bloom: true, bloomStrength: 0.95,
     bloomThreshold: 0.8, ssao: false, ssr: false, volumetric: false, volumetricStrength: 0.6,
     fxaa: true, gi: true, giEvery: 10, giStrength: 0.7, exposure: 1.06, dprCap: 1.0,
     grain: 0.003, vignette: 0.22, chromatic: 0,
   },
   // Showcase: everything on at full resolution with a slightly stronger grade.
   cinematic: {
-    resolutionScale: 1, shadows: true, shadowSize: 2048, bloom: true, bloomStrength: 1.1,
+    resolutionScale: 1, shadows: true, shadowSize: 2048, shadowCascades: 3, shadowDistance: 140, bloom: true, bloomStrength: 1.1,
     bloomThreshold: 0.7, ssao: true, ssr: true, volumetric: true, volumetricStrength: 1.1,
     fxaa: true, gi: true, giEvery: 3, giStrength: 0.95, exposure: 1.0, dprCap: 1.5,
     grain: 0.006, vignette: 0.3, chromatic: 0.0007,
@@ -168,6 +168,7 @@ export class Engine {
     this.volumetric = this.preset.volumetric;
     this.fxaa = this.preset.fxaa;
     this.gi = this.preset.gi;
+    this.grade = { saturation: 1.1, contrast: 0.32, temperature: 0 };
     // Explicit setPost() overrides (key -> bool). Tracked so an explicitly
     // enabled SSAO/SSR is honoured even when dynamic resolution dips below
     // the automatic cut-off in _renderState(). Cleared by setQuality().
@@ -798,6 +799,11 @@ export class Engine {
       : this._resScale <= 0.45 ? Math.min(p.shadowSize, 512)
       : this._resScale <= 0.62 ? Math.min(p.shadowSize, 1024) : p.shadowSize;
     st.shadowExtent = 42;
+    st.shadowCascades = this._resScale <= 0.45 ? 1 : (p.shadowCascades || 1);
+    st.shadowDistance = p.shadowDistance || 96;
+    st.saturation = this.grade?.saturation ?? 1.1;
+    st.contrast = this.grade?.contrast ?? 0.32;
+    st.temperature = this.grade?.temperature ?? 0;
     // Shadow map refreshes every other frame once DRS has shed to half
     // resolution or below; full rate at high quality.
     st.shadowEvery = this._resScale <= 0.35 ? 4 : this._resScale <= 0.5 ? 2 : 1;
@@ -904,6 +910,26 @@ export class Engine {
       this.addAnimator(opts.animator, e);
     }
     return e;
+  }
+
+  /** Assign an equirectangular environment for IBL. Accepts a Texture, URL, or pixels. */
+  setEnvironment(src, intensity = 1) {
+    if (!src) {
+      this.scene.environment = null;
+      return this;
+    }
+    this.scene.environment = src instanceof Texture || src?.ready != null ? src : new Texture(src, { wrap: 'clamp' });
+    this.scene.environmentIntensity = Number.isFinite(intensity) ? intensity : 1;
+    return this;
+  }
+
+  /** Color grade applied in the ACES composite. Defaults match the previous look. */
+  setGrade(opts = {}) {
+    if (!opts || typeof opts !== 'object') return this;
+    if (opts.saturation != null) this.grade.saturation = Math.max(0, Math.min(2, Number(opts.saturation) || 0));
+    if (opts.contrast != null) this.grade.contrast = Math.max(0, Math.min(1, Number(opts.contrast) || 0));
+    if (opts.temperature != null) this.grade.temperature = Math.max(-1, Math.min(1, Number(opts.temperature) || 0));
+    return this;
   }
 
   addLight(type = 'point', opts = {}) {

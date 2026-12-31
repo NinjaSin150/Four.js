@@ -14,7 +14,9 @@ import { PhysicsWorld, Body, RigidBody, Physics, CharacterController, canCollide
 import { Rig, Bone, normalizeSkinWeights, HUMANOID_BONES } from './rig.js';
 import { Animator, AnimationClip, createFightClips } from './animation.js';
 import { CombatSystem, ImpactFX, attachFighterBoxes, setHitboxActive, setBoxActive, sphereHit, shapesOverlap } from './combat.js';
-import { parseGLB, loadGLB, exportGLB } from './gltf.js';
+import { parseGLB, loadGLB, exportGLB, bindGLBTextures } from './gltf.js';
+import { decodePNG, encodePNG, decodeImageBytes } from './image.js';
+import { cascadeSplits, buildIrradiance, buildBrdfLut } from './ibl.js';
 import { SceneEditor } from './editor.js';
 import { createFighter as buildFighter } from './fighter.js';
 import { Modifiers, applyModifiers } from './modifiers.js';
@@ -412,7 +414,8 @@ export {
   Rig, Bone, normalizeSkinWeights, HUMANOID_BONES,
   Animator, AnimationClip, createFightClips,
   CombatSystem, ImpactFX, attachFighterBoxes, setHitboxActive, setBoxActive, sphereHit, shapesOverlap,
-  parseGLB, loadGLB, exportGLB, SceneEditor,
+  parseGLB, loadGLB, exportGLB, bindGLBTextures, SceneEditor,
+  decodePNG, encodePNG, decodeImageBytes, cascadeSplits, buildIrradiance, buildBrdfLut,
   Modifiers, applyModifiers, Procedural, createRNG,
   scatterOnSurface, scatterInVolume, scatterInBox, instanceTransforms,
   radialArray, gridArray, mergeGeometries, transformGeometry,
@@ -434,7 +437,8 @@ const BASE = {
   Rig, Bone, normalizeSkinWeights, HUMANOID_BONES,
   Animator, AnimationClip, createFightClips,
   CombatSystem, ImpactFX, attachFighterBoxes, setHitboxActive, setBoxActive, sphereHit, shapesOverlap,
-  parseGLB, loadGLB, exportGLB, SceneEditor, createFighter,
+  parseGLB, loadGLB, exportGLB, bindGLBTextures, SceneEditor,
+  decodePNG, encodePNG, decodeImageBytes, cascadeSplits, buildIrradiance, buildBrdfLut, createFighter,
   Modifiers, modifiers, ModifierStack, applyModifiers,
   Procedural, createRNG, seededRandom, scatter, createInstances,
   scatterOnSurface, scatterInVolume, scatterInBox, instanceTransforms,

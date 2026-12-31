@@ -26,6 +26,16 @@ const KEYMAP = {
   // core / legacy aliases
   metalness: 'metallic',
   metalnessmap: 'metallicMap',
+  metallicmap: 'metallicMap',
+  roughnessmap: 'roughnessMap',
+  metallicroughnessmap: 'metallicRoughnessMap',
+  metalroughmap: 'metallicRoughnessMap',
+  emissivemap: 'emissiveMap',
+  emissionmap: 'emissiveMap',
+  occlusionmap: 'occlusionMap',
+  aomap: 'occlusionMap',
+  aomapintensity: 'occlusionStrength',
+  occlusionstrength: 'occlusionStrength',
   emissivei: 'emissiveIntensity',
   emissiveintensity: 'emissiveIntensity',
   colorhex: 'color',
@@ -165,6 +175,12 @@ export class Material {
     this.normalMap = null;
     this.normalScale = 1;
     this.texEnabled = false;
+    this.metallicRoughnessMap = null;
+    this.metallicMap = null;
+    this.roughnessMap = null;
+    this.emissiveMap = null;
+    this.occlusionMap = null;
+    this.occlusionStrength = 1;
     // Principled-style extended fields (defaults = legacy look exactly).
     this.specular = 0.5;          // specular IOR level, 0..1 (0.5 -> F0 0.04)
     this.ior = 1.5;               // index of refraction, 1..2.5
@@ -201,7 +217,14 @@ export class Material {
   dispose() {
     if (this.tex && this.tex.dispose) this.tex.dispose();
     if (this.normalMap && this.normalMap.dispose) this.normalMap.dispose();
+    if (this.metallicRoughnessMap && this.metallicRoughnessMap.dispose) this.metallicRoughnessMap.dispose();
+    if (this.metallicMap && this.metallicMap.dispose) this.metallicMap.dispose();
+    if (this.roughnessMap && this.roughnessMap.dispose) this.roughnessMap.dispose();
+    if (this.emissiveMap && this.emissiveMap.dispose) this.emissiveMap.dispose();
+    if (this.occlusionMap && this.occlusionMap.dispose) this.occlusionMap.dispose();
     this.tex = null; this.normalMap = null;
+    this.metallicRoughnessMap = null; this.metallicMap = null; this.roughnessMap = null;
+    this.emissiveMap = null; this.occlusionMap = null;
   }
 }
 
@@ -237,6 +260,9 @@ function assign(target, key, value) {
       break;
     case 'normalScale':
       target.normalScale = num(value, target.normalScale, 0, 8);
+      break;
+    case 'occlusionStrength':
+      target.occlusionStrength = num(value, target.occlusionStrength, 0, 1);
       break;
     case 'specular':
       target.specular = num(value, target.specular, 0, 1);
@@ -287,6 +313,11 @@ function assign(target, key, value) {
       break;
     case 'tex':
     case 'normalMap':
+    case 'metallicRoughnessMap':
+    case 'metallicMap':
+    case 'roughnessMap':
+    case 'emissiveMap':
+    case 'occlusionMap':
       target[key] = value || null;
       if (key === 'tex') target.texEnabled = !!value;
       break;
@@ -370,10 +401,12 @@ export class Texture {
     this.wrap = opts.wrap || 'repeat';
     this.filter = opts.filter || 'linear';
     this.image = null;
+    this.pixels = null;
     this.ready = false;
     this.version = 0;
     this.onerror = null;
     this._img = null;
+    this.colorSpace = opts.colorSpace || opts.encoding || 'srgb';
     if (typeof src === 'string' && typeof Image !== 'undefined') {
       const img = new Image();
       img.crossOrigin = 'anonymous';
@@ -387,13 +420,22 @@ export class Texture {
       };
       img.src = src;
       this._img = img;
+    } else if (src && src.data && src.width && src.height) {
+      this.pixels = { width: src.width, height: src.height, data: src.data };
+      this.image = { width: src.width, height: src.height, data: src.data };
+      this.ready = true;
+      this.version++;
     } else if (src) {
       this.image = src;
       this.ready = true;
       this.version++;
     }
   }
-  dispose() { this._img = null; this.image = null; this.ready = false; }
+  /** Build a texture from raw RGBA pixels. */
+  static fromPixels(width, height, data, opts = {}) {
+    return new Texture({ width, height, data }, opts);
+  }
+  dispose() { this._img = null; this.image = null; this.pixels = null; this.ready = false; }
 }
 
 // Premium presets accept either a color (array / 0xRRGGBB / '#rrggbb') or an

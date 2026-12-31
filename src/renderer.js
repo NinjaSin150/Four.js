@@ -32,6 +32,10 @@ import {
 } from './shaders.js';
 import { buildLods, pickLod, decimate, hasSkin, withFlatNormals, MAX_SKIN_BONES } from './geometry.js';
 import { Material } from './materials.js';
+import { pixelsFromSource } from './image.js';
+import {
+  buildIrradiance, buildPrefilter, buildBrdfLut, cascadeSplits, floatToRGBA16,
+} from './ibl.js';
 
 const MAX_LIGHTS = 8;
 const IDENTITY_MAT4 = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
@@ -228,6 +232,11 @@ export class Renderer {
     // Handles from a lost context are invalid; never delete/reuse them.
     this.shadowTex = null;
     this.shadowFbo = null;
+    this.shadowVP1 = new Float32Array(16);
+    this.shadowVP2 = new Float32Array(16);
+    this._cascadeCount = 1;
+    this._cascadeSplits = [40, 80, 120];
+    this._ibl = null;
     this._postVAO = null;
     this._corners = null;
     this._lineVAO = null;
@@ -395,14 +404,23 @@ export class Renderer {
     const gl = this.gl;
     if (this.shadowTex) { gl.deleteTexture(this.shadowTex); gl.deleteFramebuffer(this.shadowFbo); }
     const rawSize = num(this._shadowSize, 1024);
-    const size = Math.min(clamp(Math.floor(rawSize > 0 ? rawSize : 1024), 128, 4096), this._maxTex || 4096);
+    const cascades = Math.max(1, Math.min(3, this._cascadeCount || 1));
+    const maxTex = this._maxTex || 4096;
+    // Keep every cascade tile inside MAX_TEXTURE_SIZE. A 4096 atlas cannot
+    // hold three 2048 tiles, so the tile shrinks to fit instead of drawing
+    // cascade 2 past the end of the texture.
+    let size = Math.min(clamp(Math.floor(rawSize > 0 ? rawSize : 1024), 128, 4096), maxTex);
+    if (size * cascades > maxTex) size = Math.max(128, Math.floor(maxTex / cascades));
+    const atlasW = size * cascades;
     const tex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT24, size, size, 0, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT24, atlasW, size, 0, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_MODE, gl.COMPARE_REF_TO_TEXTURE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_FUNC, gl.LEQUAL);
     const fbo = gl.createFramebuffer();
     gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, tex, 0);
@@ -414,7 +432,11 @@ export class Renderer {
     this.shadowFbo = fbo;
     this._shadowValid = false;
     this.shadowVP = new Float32Array(16);
+    this.shadowVP1 = this.shadowVP1 || new Float32Array(16);
+    this.shadowVP2 = this.shadowVP2 || new Float32Array(16);
     this._shadowSize = size;
+    this._shadowAtlasW = atlasW;
+    this._cascadeCount = cascades;
   }
 
   _buildCorners() {
@@ -836,6 +858,8 @@ export class Renderer {
       mat.subsurface, ss?.[0], ss?.[1], ss?.[2],
       mat.anisotropy, mat.opacity, mat.normalScale,
       mat.tex || null, mat.normalMap || null,
+      mat.metallicRoughnessMap || null, mat.emissiveMap || null, mat.occlusionMap || null,
+      mat.roughnessMap || null, mat.metallicMap || null, mat.occlusionStrength,
       p ? 1 : 0, p?.type, p?.scale, p?.strength, p?.detail, p?.seed, p?.contrast,
       pa?.[0], pa?.[1], pa?.[2], pb?.[0], pb?.[1], pb?.[2],
     ];
@@ -852,6 +876,8 @@ export class Renderer {
       sc || null, sc?.[0], sc?.[1], sc?.[2],
       ss || null, ss?.[0], ss?.[1], ss?.[2],
       mat.tex || null, mat.normalMap || null,
+      mat.metallicRoughnessMap || null, mat.emissiveMap || null, mat.occlusionMap || null,
+      mat.roughnessMap || null, mat.metallicMap || null,
       p, p?.type, p?.scale, p?.strength, p?.detail, p?.seed, p?.contrast,
       pa || null, pa?.[0], pa?.[1], pa?.[2],
       pb || null, pb?.[0], pb?.[1], pb?.[2],
@@ -869,10 +895,13 @@ export class Renderer {
       && eq(sc || null, n[4]) && eq(sc?.[0], n[5]) && eq(sc?.[1], n[6]) && eq(sc?.[2], n[7])
       && eq(ss || null, n[8]) && eq(ss?.[0], n[9]) && eq(ss?.[1], n[10]) && eq(ss?.[2], n[11])
       && eq(mat.tex || null, n[12]) && eq(mat.normalMap || null, n[13])
-      && eq(p, n[14]) && eq(p?.type, n[15]) && eq(p?.scale, n[16]) && eq(p?.strength, n[17])
-      && eq(p?.detail, n[18]) && eq(p?.seed, n[19]) && eq(p?.contrast, n[20])
-      && eq(pa || null, n[21]) && eq(pa?.[0], n[22]) && eq(pa?.[1], n[23]) && eq(pa?.[2], n[24])
-      && eq(pb || null, n[25]) && eq(pb?.[0], n[26]) && eq(pb?.[1], n[27]) && eq(pb?.[2], n[28]);
+      && eq(mat.metallicRoughnessMap || null, n[14]) && eq(mat.emissiveMap || null, n[15])
+      && eq(mat.occlusionMap || null, n[16]) && eq(mat.roughnessMap || null, n[17])
+      && eq(mat.metallicMap || null, n[18])
+      && eq(p, n[19]) && eq(p?.type, n[20]) && eq(p?.scale, n[21]) && eq(p?.strength, n[22])
+      && eq(p?.detail, n[23]) && eq(p?.seed, n[24]) && eq(p?.contrast, n[25])
+      && eq(pa || null, n[26]) && eq(pa?.[0], n[27]) && eq(pa?.[1], n[28]) && eq(pa?.[2], n[29])
+      && eq(pb || null, n[30]) && eq(pb?.[0], n[31]) && eq(pb?.[1], n[32]) && eq(pb?.[2], n[33]);
   }
 
   /** True when FS_FAST shades this material identically to FS_MESH:
@@ -880,6 +909,8 @@ export class Renderer {
    *  field at its default (specular 0.5 / ior 1.5 give F0 = 0.04). */
   _isSimpleMaterial(mat) {
     return !mat.tex && !mat.normalMap && !mat.procedural
+      && !mat.metallicRoughnessMap && !mat.roughnessMap && !mat.metallicMap
+      && !mat.emissiveMap && !mat.occlusionMap
       && (mat.clearcoat ?? 0) <= 0.001 && (mat.sheen ?? 0) <= 0.001
       && (mat.subsurface ?? 0) <= 0.001 && (mat.transmission ?? 0) <= 0.001
       && (mat.anisotropy ?? 0) <= 0.001
@@ -1289,12 +1320,17 @@ export class Renderer {
     const gl = this.gl;
     let e = this.texCache.get(tex);
     if (e && e.version === tex.version && e.tex) return e.tex;
-    if (!tex.ready || !tex.image) return null;
+    if (!tex.ready || (!tex.image && !tex.pixels)) return null;
     if (e) { gl.deleteTexture(e.tex); }
     const t = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, t);
-    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, tex.image);
+    const pixels = tex.pixels;
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, tex.flipY === false ? false : true);
+    if (pixels?.data && pixels.width && pixels.height) {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, pixels.width, pixels.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels.data);
+    } else {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, tex.image);
+    }
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false); // don't leak flip state
     gl.generateMipmap(gl.TEXTURE_2D);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
@@ -1411,30 +1447,11 @@ export class Renderer {
     this._u3c(prog, 'uGroundCol', gndC);
   }
 
-  // ---------- shadow ----------
-  _renderShadow(scene, state, sun, camPos = [0, 0, 0]) {
-    const gl = this.gl;
-    if (!this.pDepth) return;
-    const rawSize = num(state.shadowSize, 1024);
-    const size = Math.min(clamp(Math.floor(rawSize > 0 ? rawSize : 1024), 128, 4096), this._maxTex || 4096);
-    if (size !== this._shadowSize) { this._shadowSize = size; this._initShadow(); }
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.shadowFbo);
-    gl.viewport(0, 0, size, size);
-    gl.clear(gl.DEPTH_BUFFER_BIT);
-    gl.enable(gl.DEPTH_TEST);
-    gl.depthFunc(gl.LEQUAL);
-    gl.enable(gl.CULL_FACE);
-    gl.cullFace(gl.FRONT);
-    gl.useProgram(this.pDepth);
-    const rawExt = num(state.shadowExtent, 40);
-    const ext = clamp(rawExt > 0 ? rawExt : 40, 1, 1000);
+  _legacyShadowVP(sun, camPos, ext, size, out) {
     const center = [0, 1, 2].map((k) => (Number.isFinite(camPos?.[k]) ? camPos[k] : 0));
     const eye = [center[0] + sun.dir[0] * 70, center[1] + sun.dir[1] * 70, center[2] + sun.dir[2] * 70];
     const view = M4(), proj = M4();
     m4.lookAt(view, eye, center, [0, 1, 0]);
-    // Snap the camera-following light-space origin to shadow texels. This
-    // stabilizes the map while the view moves, without changing its extent or
-    // adding any shadow-pass work.
     const texelWorld = (2 * ext) / Math.max(1, size);
     const right = [view[0], view[4], view[8]], up = [view[1], view[5], view[9]];
     const lx = center[0] * right[0] + center[1] * right[1] + center[2] * right[2];
@@ -1445,14 +1462,63 @@ export class Renderer {
     const snappedEye = eye.map((v, k) => v + right[k] * dx + up[k] * dy);
     m4.lookAt(view, snappedEye, snappedCenter, [0, 1, 0]);
     m4.ortho(proj, -ext, ext, -ext, ext, 1, 160);
-    m4.mul(this.shadowVP, proj, view);
-    this._um4(this.pDepth, 'uLightVP', this.shadowVP);
-    const planes = frustumPlanes(this.shadowVP);
-    // Depth ignores material, so casters batch by canonical geometry
-    // alone — the shadow pass was one draw per caster. Skinned casters
-    // (and singletons, where instancing saves nothing) keep the
-    // per-entity depth draw with skinning.
-    const instDepth = state.batching !== false ? this._instDepthProgram() : null;
+    return m4.mul(out, proj, view);
+  }
+
+  _cascadeVP(cam, sun, near, far, size, out) {
+    const aspect = (this.canvas?.width || 1) / Math.max(1, this.canvas?.height || 1);
+    const fov = num(cam?.fov, 52, 8, 150) * Math.PI / 180;
+    const tan = Math.tan(fov * 0.5);
+    const eye = Array.isArray(cam?.pos) ? cam.pos : [0, 2, 10];
+    const view = cam?.view;
+    const right = view ? [view[0], view[4], view[8]] : [1, 0, 0];
+    const up = view ? [view[1], view[5], view[9]] : [0, 1, 0];
+    const fwd = view ? [-view[2], -view[6], -view[10]] : [0, 0, -1];
+    const corners = [];
+    for (const dist of [near, far]) {
+      const hh = tan * dist, hw = hh * aspect;
+      const cx = eye[0] + fwd[0] * dist, cy = eye[1] + fwd[1] * dist, cz = eye[2] + fwd[2] * dist;
+      for (const sy of [-1, 1]) for (const sx of [-1, 1]) {
+        corners.push([
+          cx + right[0] * hw * sx + up[0] * hh * sy,
+          cy + right[1] * hw * sx + up[1] * hh * sy,
+          cz + right[2] * hw * sx + up[2] * hh * sy,
+        ]);
+      }
+    }
+    const center = [0, 0, 0];
+    for (const c of corners) { center[0] += c[0]; center[1] += c[1]; center[2] += c[2]; }
+    center[0] /= 8; center[1] /= 8; center[2] /= 8;
+    const lightEye = [center[0] + sun.dir[0] * 90, center[1] + sun.dir[1] * 90, center[2] + sun.dir[2] * 90];
+    const lightView = M4(), proj = M4();
+    m4.lookAt(lightView, lightEye, center, [0, 1, 0]);
+    let minX = Infinity, minY = Infinity, minZ = Infinity;
+    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+    for (const c of corners) {
+      const x = lightView[0] * c[0] + lightView[4] * c[1] + lightView[8] * c[2] + lightView[12];
+      const y = lightView[1] * c[0] + lightView[5] * c[1] + lightView[9] * c[2] + lightView[13];
+      const z = lightView[2] * c[0] + lightView[6] * c[1] + lightView[10] * c[2] + lightView[14];
+      if (x < minX) minX = x; if (x > maxX) maxX = x;
+      if (y < minY) minY = y; if (y > maxY) maxY = y;
+      if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+    }
+    const pad = Math.max(1.5, (far - near) * 0.08);
+    minX -= pad; maxX += pad; minY -= pad; maxY += pad;
+    const texelX = (maxX - minX) / Math.max(1, size);
+    const texelY = (maxY - minY) / Math.max(1, size);
+    minX = Math.floor(minX / texelX) * texelX;
+    maxX = Math.ceil(maxX / texelX) * texelX;
+    minY = Math.floor(minY / texelY) * texelY;
+    maxY = Math.ceil(maxY / texelY) * texelY;
+    const zNear = Math.max(0.5, -maxZ - 40);
+    const zFar = Math.max(zNear + 1, -minZ + 40);
+    m4.ortho(proj, minX, maxX, minY, maxY, zNear, zFar);
+    return m4.mul(out, proj, lightView);
+  }
+
+  _drawShadowCasters(scene, state, camPos, lightVP, instDepth) {
+    const gl = this.gl;
+    const planes = frustumPlanes(lightVP);
     const singles = [], groups = new Map();
     const canonMemo = new Map();
     for (const e of scene.entities.values()) {
@@ -1465,8 +1531,6 @@ export class Renderer {
       const casterGeo = this._lodGeo(e, e.mesh.geo, camPos, state);
       let canon = canonMemo.get(casterGeo);
       if (!canon) { canon = this._canonical(casterGeo); canonMemo.set(casterGeo, canon); }
-      // Mirrored casters flip winding; they cannot share an instanced
-      // draw (one frontFace state) with unmirrored ones.
       const mirrored = isMirrored(e.world);
       const gkey = canon.key + (mirrored ? '|m' : '');
       let group = groups.get(gkey);
@@ -1476,6 +1540,8 @@ export class Renderer {
     for (const [key, group] of groups) {
       if (group.items.length < 2) { singles.push(group.items[0].e); groups.delete(key); }
     }
+    gl.useProgram(this.pDepth);
+    this._um4(this.pDepth, 'uLightVP', lightVP);
     let frontCW = false;
     for (const e of singles) {
       const worldSpaceSkin = hasSkin(e.mesh.geo) && this._rigOf(e)?.gltfWorldSpace === true;
@@ -1491,7 +1557,7 @@ export class Renderer {
     }
     if (groups.size) {
       gl.useProgram(instDepth);
-      this._um4(instDepth, 'uLightVP', this.shadowVP);
+      this._um4(instDepth, 'uLightVP', lightVP);
       for (const group of groups.values()) {
         const entry = this._geo(group.geo);
         const cached = entry && this._batchVAO(group.geo);
@@ -1505,11 +1571,180 @@ export class Renderer {
         this.stats.instances += group.items.length;
       }
     }
+  }
+
+  // ---------- shadow ----------
+  _renderShadow(scene, state, sun, cam = {}) {
+    const gl = this.gl;
+    if (!this.pDepth) return;
+    const camPos = Array.isArray(cam?.pos) ? cam.pos : (Array.isArray(cam) ? cam : [0, 0, 0]);
+    const rawSize = num(state.shadowSize, 1024);
+    const cascades = Math.max(1, Math.min(3, Math.floor(state.shadowCascades || 1)));
+    const maxTex = this._maxTex || 4096;
+    let size = Math.min(clamp(Math.floor(rawSize > 0 ? rawSize : 1024), 128, 4096), maxTex);
+    if (size * cascades > maxTex) size = Math.max(128, Math.floor(maxTex / cascades));
+    if (size !== this._shadowSize || cascades !== this._cascadeCount) {
+      this._shadowSize = size;
+      this._cascadeCount = cascades;
+      this._initShadow();
+    }
+    size = this._shadowSize || size;
+    const atlasW = this._shadowAtlasW || size;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.shadowFbo);
+    gl.viewport(0, 0, atlasW, size);
+    gl.clear(gl.DEPTH_BUFFER_BIT);
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.LEQUAL);
+    gl.enable(gl.CULL_FACE);
+    gl.cullFace(gl.FRONT);
+    gl.enable(gl.POLYGON_OFFSET_FILL);
+    gl.polygonOffset(1.75, 3.0);
+    const instDepth = state.batching !== false ? this._instDepthProgram() : null;
+    const rawExt = num(state.shadowExtent, 40);
+    const ext = clamp(rawExt > 0 ? rawExt : 40, 1, 1000);
+    const shadowFar = clamp(num(state.shadowDistance, 96), 16, 400);
+    const near = clamp(num(cam?.near, 0.1), 0.05, 10);
+    const splits = cascades > 1 ? cascadeSplits(near, shadowFar, cascades) : [shadowFar];
+    this._cascadeSplits = [splits[0] || shadowFar, splits[1] || shadowFar, splits[2] || shadowFar];
+    const vps = [this.shadowVP, this.shadowVP1, this.shadowVP2];
+    for (let i = 0; i < cascades; i++) {
+      gl.viewport(i * size, 0, size, size);
+      if (cascades === 1) this._legacyShadowVP(sun, camPos, ext, size, vps[0]);
+      else {
+        const sliceNear = i === 0 ? near : splits[i - 1];
+        const sliceFar = splits[i];
+        this._cascadeVP(cam, sun, sliceNear, sliceFar, size, vps[i]);
+      }
+      this._drawShadowCasters(scene, state, camPos, vps[i], instDepth);
+    }
+    if (cascades < 2) this.shadowVP1.set(this.shadowVP);
+    if (cascades < 3) this.shadowVP2.set(cascades < 2 ? this.shadowVP : this.shadowVP1);
     gl.bindVertexArray(null);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.disable(gl.POLYGON_OFFSET_FILL);
     gl.cullFace(gl.BACK);
     gl.frontFace(gl.CCW);
     this._shadowValid = true;
+  }
+
+  _uploadShadowUniforms(prog) {
+    this._um4(prog, 'uShadowVP', this.shadowVP);
+    this._um4(prog, 'uShadowVP1', this.shadowVP1 || this.shadowVP);
+    this._um4(prog, 'uShadowVP2', this.shadowVP2 || this.shadowVP);
+    this._ui(prog, 'uCascadeCount', this._cascadeCount || 1);
+    this._u3(prog, 'uCascadeSplits', this._cascadeSplits || [40, 80, 120]);
+    this._u1(prog, 'uShadowTexel', 1 / (this._shadowSize || 1024));
+  }
+
+  _uploadPixels(pixels, opts = {}) {
+    const gl = this.gl;
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, opts.flipY !== false);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, pixels.width, pixels.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels.data);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    if (opts.mipmaps) gl.generateMipmap(gl.TEXTURE_2D);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, opts.mipmaps ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    return tex;
+  }
+
+  _ensureIBL(scene) {
+    const gl = this.gl;
+    const src = scene?.environment;
+    if (!src) {
+      this._ibl = null;
+      return null;
+    }
+    const key = `${this._texId(src)}:${src.version || 0}`;
+    if (this._ibl?.key === key) return this._ibl;
+    const pixels = pixelsFromSource(src);
+    if (!pixels) {
+      this._ibl = null;
+      return null;
+    }
+    if (this._ibl) {
+      if (this._ibl.irradiance) gl.deleteTexture(this._ibl.irradiance);
+      if (this._ibl.prefilter) gl.deleteTexture(this._ibl.prefilter);
+      if (this._ibl.brdf) gl.deleteTexture(this._ibl.brdf);
+    }
+    try {
+      const irr = floatToRGBA16(buildIrradiance(pixels, 32, 16, 20));
+      const levels = buildPrefilter(pixels, 128, 12);
+      const lut = buildBrdfLut(64, 24);
+      const irradiance = this._uploadPixels(irr, { flipY: true });
+      const prefilter = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, prefilter);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+      for (let i = 0; i < levels.length; i++) {
+        const packed = floatToRGBA16(levels[i]);
+        gl.texImage2D(gl.TEXTURE_2D, i, gl.RGBA, packed.width, packed.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, packed.data);
+      }
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, levels.length - 1);
+      const brdf = this._uploadPixels(lut, { flipY: false });
+      this._ibl = {
+        key, irradiance, prefilter, brdf,
+        maxLod: Math.max(0, levels.length - 1),
+      };
+      return this._ibl;
+    } catch (err) {
+      console.warn(`Four.js: IBL build failed — ${err?.message || err}`);
+      this._ibl = null;
+      return null;
+    }
+  }
+
+  _metalRoughMap(mat) {
+    return mat?.metallicRoughnessMap || null;
+  }
+
+  _bindMaterialMaps(prog, mat) {
+    const gl = this.gl;
+    gl.activeTexture(gl.TEXTURE1);
+    const tex = this._texture(mat.tex);
+    this._u1(prog, 'uTexEnabled', tex ? 1 : 0);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.activeTexture(gl.TEXTURE2);
+    const nmap = this._texture(mat.normalMap);
+    this._u1(prog, 'uNormalEnabled', nmap ? 1 : 0);
+    this._u1(prog, 'uNormalScale', num(mat.normalScale, 1, 0, 8));
+    gl.bindTexture(gl.TEXTURE_2D, nmap);
+    gl.activeTexture(gl.TEXTURE4);
+    const mr = this._texture(this._metalRoughMap(mat));
+    this._ui(prog, 'uMetalRoughMap', 4);
+    this._u1(prog, 'uMetalRoughEnabled', mr ? 1 : 0);
+    gl.bindTexture(gl.TEXTURE_2D, mr);
+    gl.activeTexture(gl.TEXTURE9);
+    const roughMap = mr ? null : this._texture(mat.roughnessMap);
+    this._ui(prog, 'uRoughnessMap', 9);
+    this._u1(prog, 'uRoughnessMapEnabled', roughMap ? 1 : 0);
+    gl.bindTexture(gl.TEXTURE_2D, roughMap);
+    gl.activeTexture(gl.TEXTURE10);
+    const metalMap = mr ? null : this._texture(mat.metallicMap);
+    this._ui(prog, 'uMetallicMap', 10);
+    this._u1(prog, 'uMetallicMapEnabled', metalMap ? 1 : 0);
+    gl.bindTexture(gl.TEXTURE_2D, metalMap);
+    const mask = mat.alphaMode === 'MASK' || mat.alphaMode === 'mask';
+    this._u1(prog, 'uAlphaMask', mask ? 1 : 0);
+    this._u1(prog, 'uAlphaCutoff', num(mat.alphaCutoff, 0.5, 0, 1));
+    gl.activeTexture(gl.TEXTURE5);
+    const em = this._texture(mat.emissiveMap);
+    this._ui(prog, 'uEmissiveMap', 5);
+    this._u1(prog, 'uEmissiveMapEnabled', em ? 1 : 0);
+    gl.bindTexture(gl.TEXTURE_2D, em);
+    gl.activeTexture(gl.TEXTURE6);
+    const ao = this._texture(mat.occlusionMap);
+    this._ui(prog, 'uOcclusionMap', 6);
+    this._u1(prog, 'uOcclusionEnabled', ao ? 1 : 0);
+    this._u1(prog, 'uOcclusionStrength', num(mat.occlusionStrength, 1, 0, 1));
+    gl.bindTexture(gl.TEXTURE_2D, ao);
   }
 
   // ---------- main ----------
@@ -1519,7 +1754,7 @@ export class Renderer {
     // Clear stale texture bindings from the previous frame's post pass — otherwise
     // rendering into rtScene while its own color/depth textures are still bound
     // forms a forbidden framebuffer feedback loop.
-    for (let i = 0; i < 6; i++) { gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_2D, null); }
+    for (let i = 0; i < 11; i++) { gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_2D, null); }
     gl.activeTexture(gl.TEXTURE0);
     const canvas = this.canvas;
     const W = canvas.width, H = canvas.height;
@@ -1566,8 +1801,16 @@ export class Renderer {
       // First frame / size change always renders (no valid map yet).
       const every = Math.max(1, Math.floor(state.shadowEvery) || 1);
       this._shadowFrame = (this._shadowFrame || 0) + 1;
-      if (!this._shadowValid || every === 1 || this._shadowFrame % every === 0) {
-        this._renderShadow(scene, state, sun, cam.pos);
+      const wantCascades = Math.max(1, Math.min(3, Math.floor(state.shadowCascades || 1)));
+      const rawSize = num(state.shadowSize, 1024);
+      const maxTex = this._maxTex || 4096;
+      let wantSize = Math.min(clamp(Math.floor(rawSize > 0 ? rawSize : 1024), 128, 4096), maxTex);
+      if (wantSize * wantCascades > maxTex) wantSize = Math.max(128, Math.floor(maxTex / wantCascades));
+      // A scale drop must resize the map on this frame. Waiting for
+      // shadowEvery left a 2048 map alive after DRS had already shed.
+      if (!this._shadowValid || every === 1 || this._shadowFrame % every === 0
+        || wantSize !== this._shadowSize || wantCascades !== this._cascadeCount) {
+        this._renderShadow(scene, state, sun, cam);
       }
     }
 
@@ -1732,14 +1975,21 @@ export class Renderer {
 
     const progFull = this._meshIsFallback ? this.pFallback : this.pMesh;
     const envSource = scene.environment || null;
-    const envTexture = envSource ? this._texture(envSource) : null;
-    const envImage = envSource?.image;
-    const envMaxLod = envImage
+    const ibl = envSource ? this._ensureIBL(scene) : null;
+    const envTexture = ibl?.prefilter || (envSource ? this._texture(envSource) : null);
+    const envImage = envSource?.image || envSource?.pixels;
+    const envMaxLod = ibl ? ibl.maxLod : (envImage
       ? Math.floor(Math.log2(Math.max(1, envImage.width || envImage.videoWidth || 1, envImage.height || envImage.videoHeight || 1)))
-      : 0;
+      : 0);
     const envIntensity = num(scene.environmentIntensity, 1, 0, 16);
     gl.activeTexture(gl.TEXTURE3);
     gl.bindTexture(gl.TEXTURE_2D, envTexture);
+    if (ibl) {
+      gl.activeTexture(gl.TEXTURE7);
+      gl.bindTexture(gl.TEXTURE_2D, ibl.irradiance);
+      gl.activeTexture(gl.TEXTURE8);
+      gl.bindTexture(gl.TEXTURE_2D, ibl.brdf);
+    }
     gl.activeTexture(gl.TEXTURE0);
     let progFast = null, fastResolved = false;
     let currentProg = null;
@@ -1765,9 +2015,11 @@ export class Renderer {
       this._u1(prog, 'uEnvironmentEnabled', envTexture ? 1 : 0);
       this._u1(prog, 'uEnvironmentIntensity', envIntensity);
       this._u1(prog, 'uEnvironmentMaxLod', envMaxLod);
+      this._ui(prog, 'uIrradiance', 7);
+      this._ui(prog, 'uBrdfLUT', 8);
+      this._u1(prog, 'uIBLEnabled', ibl ? 1 : 0);
       if (kind === 'full') { this._ui(prog, 'uTex', 1); this._ui(prog, 'uNormalMap', 2); }
-      this._um4(prog, 'uShadowVP', this.shadowVP);
-      this._u1(prog, 'uShadowTexel', 1 / (this._shadowSize || 1024));
+      this._uploadShadowUniforms(prog);
       this._u1(prog, 'uShadowQuality', (state.resolutionScale ?? 1) <= 0.62 ? 1 : 0);
       this._u1(prog, 'uShadeQuality', (state.resolutionScale ?? 1) <= 0.45 ? 1 : 0);
       this._u1(prog, 'uTime', shaderTime(state.time));
@@ -1842,17 +2094,7 @@ export class Renderer {
         }
         this._uploadProcedural(prog, mat);
         this._uploadExtendedMaterial(prog, mat);
-        // Activate the target unit before _texture(): a first-time upload
-        // binds to the active unit, and must not clobber the other map.
-        gl.activeTexture(gl.TEXTURE1);
-        const tex = this._texture(mat.tex);
-        this._u1(prog, 'uTexEnabled', tex ? 1 : 0);
-        if (tex !== boundTex) { gl.bindTexture(gl.TEXTURE_2D, tex); boundTex = tex; }
-        gl.activeTexture(gl.TEXTURE2);
-        const nmap = this._texture(mat.normalMap);
-        this._u1(prog, 'uNormalEnabled', nmap ? 1 : 0);
-        this._u1(prog, 'uNormalScale', num(mat.normalScale, 1, 0, 8));
-        if (nmap !== boundNmap) { gl.bindTexture(gl.TEXTURE_2D, nmap); boundNmap = nmap; }
+        this._bindMaterialMaps(prog, mat);
         gl.bindVertexArray(entry.vao);
         gl.drawElements(gl.TRIANGLES, entry.count, this._indexType(g), 0);
         this.stats.drawCalls++;
@@ -1904,6 +2146,22 @@ export class Renderer {
   _drawBatches(batchMap, scene, cam, sun, lights, state) {
     const gl = this.gl;
     if (!batchMap.size) return;
+    const envSource = scene.environment || null;
+    const ibl = envSource ? this._ensureIBL(scene) : null;
+    const envTexture = ibl?.prefilter || (envSource ? this._texture(envSource) : null);
+    const envImage = envSource?.image || envSource?.pixels;
+    const envMaxLod = ibl ? ibl.maxLod : (envImage
+      ? Math.floor(Math.log2(Math.max(1, envImage.width || envImage.videoWidth || 1, envImage.height || envImage.videoHeight || 1)))
+      : 0);
+    const envIntensity = num(scene.environmentIntensity, 1, 0, 16);
+    gl.activeTexture(gl.TEXTURE3);
+    gl.bindTexture(gl.TEXTURE_2D, envTexture);
+    if (ibl) {
+      gl.activeTexture(gl.TEXTURE7);
+      gl.bindTexture(gl.TEXTURE_2D, ibl.irradiance);
+      gl.activeTexture(gl.TEXTURE8);
+      gl.bindTexture(gl.TEXTURE_2D, ibl.brdf);
+    }
     // Batches carry their own program (lean legacy for simple materials,
     // full-PBR twin for extended ones); shared uniforms upload once per
     // program per frame.
@@ -1917,11 +2175,17 @@ export class Renderer {
       this._um4(prog, 'uProj', cam.proj);
       this._u3(prog, 'uCamPos', cam.pos);
       this._u1(prog, 'uShadowEnabled', state.shadows ? 1 : 0);
-      this._um4(prog, 'uShadowVP', this.shadowVP);
-      this._u1(prog, 'uShadowTexel', 1 / (this._shadowSize || 1024));
+      this._uploadShadowUniforms(prog);
       this._u1(prog, 'uShadowQuality', (state.resolutionScale ?? 1) <= 0.62 ? 1 : 0);
       this._u1(prog, 'uShadeQuality', (state.resolutionScale ?? 1) <= 0.45 ? 1 : 0);
       this._ui(prog, 'uShadowMap', 0);
+      this._ui(prog, 'uEnvironment', 3);
+      this._ui(prog, 'uIrradiance', 7);
+      this._ui(prog, 'uBrdfLUT', 8);
+      this._u1(prog, 'uEnvironmentEnabled', envTexture ? 1 : 0);
+      this._u1(prog, 'uEnvironmentIntensity', envIntensity);
+      this._u1(prog, 'uEnvironmentMaxLod', envMaxLod);
+      this._u1(prog, 'uIBLEnabled', ibl ? 1 : 0);
       if (full) {
         this._ui(prog, 'uTex', 1);
         this._ui(prog, 'uNormalMap', 2);
@@ -1962,15 +2226,7 @@ export class Renderer {
       this._uploadProcedural(prog, mat);
       if (full) {
         this._uploadExtendedMaterial(prog, mat);
-        gl.activeTexture(gl.TEXTURE1);
-        const tex = this._texture(mat.tex);
-        this._u1(prog, 'uTexEnabled', tex ? 1 : 0);
-        gl.bindTexture(gl.TEXTURE_2D, tex);
-        gl.activeTexture(gl.TEXTURE2);
-        const nmap = this._texture(mat.normalMap);
-        this._u1(prog, 'uNormalEnabled', nmap ? 1 : 0);
-        this._u1(prog, 'uNormalScale', num(mat.normalScale, 1, 0, 8));
-        gl.bindTexture(gl.TEXTURE_2D, nmap);
+        this._bindMaterialMaps(prog, mat);
       }
       const wantCullOff = isDoubleSided(mat);
       if (wantCullOff !== cullOff) {
@@ -2275,6 +2531,9 @@ export class Renderer {
     this._u1(this.pComposite, 'uGrain', num(state.grain, 0.015, 0, 0.2));
     this._u1(this.pComposite, 'uChromatic', num(state.chromatic, 0, 0, 0.02));
     this._u1(this.pComposite, 'uExposure', num(state.exposure, 1.0, 0.1, 4));
+    this._u1(this.pComposite, 'uSaturation', num(state.saturation, 1.1, 0, 2));
+    this._u1(this.pComposite, 'uContrast', num(state.contrast, 0.32, 0, 1));
+    this._u1(this.pComposite, 'uTemperature', num(state.temperature, 0, -1, 1));
     this._u1(this.pComposite, 'uTime', shaderTime(state.time));
     this._u1(this.pComposite, 'uCompositeQuality', scale <= 0.62 ? 1 : 0);
     quad();
@@ -2341,6 +2600,10 @@ export class Renderer {
     if (this._targets) for (const k of Object.keys(this._targets)) this._freeTarget(this._targets[k]);
     if (this.shadowTex) gl.deleteTexture(this.shadowTex);
     if (this.shadowFbo) gl.deleteFramebuffer(this.shadowFbo);
+    if (this._ibl?.irradiance) gl.deleteTexture(this._ibl.irradiance);
+    if (this._ibl?.prefilter) gl.deleteTexture(this._ibl.prefilter);
+    if (this._ibl?.brdf) gl.deleteTexture(this._ibl.brdf);
+    this._ibl = null;
     if (this._postVAO) gl.deleteVertexArray(this._postVAO);
     if (this._corners) gl.deleteBuffer(this._corners);
     if (this._lineVAO) gl.deleteVertexArray(this._lineVAO);

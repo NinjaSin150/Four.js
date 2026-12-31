@@ -919,6 +919,90 @@ mat4 skinMatrix(){
   return uBones[idx.x] * w.x + uBones[idx.y] * w.y
        + uBones[idx.z] * w.z + uBones[idx.w] * w.w;
 }`;
+var SHADOW_GLSL = `
+uniform int uCascadeCount;
+uniform mat4 uShadowVP1, uShadowVP2;
+uniform vec3 uCascadeSplits;
+vec2 shadowPoisson(int i){
+  // 16-tap Poisson disk. Rotated per pixel so the penumbra does not
+  // read as a repeating 3x3 stamp.
+  if(i==0) return vec2(-0.94201624, -0.39906216);
+  if(i==1) return vec2(0.94558609, -0.76890725);
+  if(i==2) return vec2(-0.09418410, -0.92938870);
+  if(i==3) return vec2(0.34495938, 0.29387760);
+  if(i==4) return vec2(-0.91588581, 0.45771432);
+  if(i==5) return vec2(-0.81544232, -0.87912464);
+  if(i==6) return vec2(-0.38277543, 0.27676845);
+  if(i==7) return vec2(0.97484398, 0.75648379);
+  if(i==8) return vec2(0.44323325, -0.97511554);
+  if(i==9) return vec2(0.53742981, -0.47373420);
+  if(i==10) return vec2(-0.26496911, -0.41893023);
+  if(i==11) return vec2(0.79197514, 0.19090188);
+  if(i==12) return vec2(-0.24188840, 0.99706507);
+  if(i==13) return vec2(-0.81409955, 0.91437590);
+  if(i==14) return vec2(0.19984126, 0.78641367);
+  return vec2(0.14383161, -0.14100790);
+}
+float sampleShadowMap(highp sampler2DShadow map, mat4 vp, vec3 n, float cascade){
+  float ndl = clamp(dot(n, normalize(uSunDir)), 0.0, 1.0);
+  // Receiver offset grows at grazing angles so sphere caps and curved
+  // silhouettes do not self-shadow. Bias stays large enough for 24-bit
+  // depth without peter-panning contact shadows off the floor.
+  float normalOff = 0.018 + 0.055 * (1.0 - ndl);
+  vec4 lp = vp * vec4(vWorld + n * normalOff, 1.0);
+  vec3 p = lp.xyz / lp.w * 0.5 + 0.5;
+  if(p.z > 1.0 || p.x < 0.0 || p.x > 1.0 || p.y < 0.0 || p.y > 1.0) return 1.0;
+  float bias = 0.0016 + 0.0048 * (1.0 - ndl) + uShadowTexel * 1.8;
+  float count = max(float(uCascadeCount), 1.0);
+  vec2 atlas = vec2((p.x + cascade) / count, p.y);
+  vec2 texel = vec2(uShadowTexel / count, uShadowTexel);
+  float u0 = cascade / count;
+  float u1 = (cascade + 1.0) / count;
+  vec2 edge = smoothstep(vec2(0.0), vec2(0.05), p.xy)
+            * smoothstep(vec2(0.0), vec2(0.05), 1.0 - p.xy);
+  float ref = p.z - bias;
+  if(uShadowQuality > 0.5 && uShadowQuality < 1.5){
+    float one = texture(map, vec3(atlas, ref));
+    return mix(1.0, one, edge.x * edge.y);
+  }
+  float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+  float ang = ign * 6.2831853;
+  float cs = cos(ang), sn = sin(ang);
+  // Hardware compare + rotated Poisson disk. Each tap is already a
+  // bilinear depth compare, so the penumbra stays smooth instead of
+  // stair-stepping across shadow texels.
+  float s = 0.0;
+  for(int i = 0; i < 16; i++){
+    vec2 o = shadowPoisson(i);
+    vec2 rot = vec2(o.x * cs - o.y * sn, o.x * sn + o.y * cs);
+    vec2 uv = atlas + rot * texel * 11.0;
+    uv.x = clamp(uv.x, u0 + texel.x, u1 - texel.x);
+    uv.y = clamp(uv.y, texel.y, 1.0 - texel.y);
+    s += texture(map, vec3(uv, ref));
+  }
+  return mix(1.0, s / 16.0, edge.x * edge.y);
+}
+float shadowFactor(vec3 n){
+  if(uShadowEnabled < 0.5) return 1.0;
+  // Single-cascade path keeps the previous per-fragment cost for low
+  // quality, software GPUs, and dynamic-resolution shed.
+  if(uCascadeCount <= 1) return sampleShadowMap(uShadowMap, uShadowVP, n, 0.0);
+  float viewZ = -(uView * vec4(vWorld, 1.0)).z;
+  float cascade = 0.0;
+  mat4 vp = uShadowVP;
+  if(viewZ > uCascadeSplits.x){ cascade = 1.0; vp = uShadowVP1; }
+  if(uCascadeCount > 2 && viewZ > uCascadeSplits.y){ cascade = 2.0; vp = uShadowVP2; }
+  float sh = sampleShadowMap(uShadowMap, vp, n, cascade);
+  // Soft blend into the next cascade so split lines do not pop.
+  if(cascade < 0.5 && viewZ > uCascadeSplits.x * 0.85){
+    float next = sampleShadowMap(uShadowMap, uShadowVP1, n, 1.0);
+    sh = mix(sh, next, smoothstep(uCascadeSplits.x * 0.85, uCascadeSplits.x, viewZ));
+  } else if(uCascadeCount > 2 && cascade > 0.5 && cascade < 1.5 && viewZ > uCascadeSplits.y * 0.85){
+    float next = sampleShadowMap(uShadowMap, uShadowVP2, n, 2.0);
+    sh = mix(sh, next, smoothstep(uCascadeSplits.y * 0.85, uCascadeSplits.y, viewZ));
+  }
+  return sh;
+}`;
 var VS_MESH = `#version 300 es
 layout(location=0) in vec3 aPos;
 layout(location=1) in vec3 aNormal;
@@ -974,7 +1058,7 @@ uniform float uNormalEnabled, uNormalScale;
 uniform vec3 uSunDir, uSunColor;
 uniform float uSunIntensity;
 uniform float uShadowEnabled;
-uniform sampler2D uShadowMap;
+uniform highp sampler2DShadow uShadowMap;
 uniform mat4 uShadowVP;
 uniform float uShadowTexel;
 uniform float uShadowQuality;
@@ -989,11 +1073,25 @@ uniform float uProbeRadius[8];
 uniform vec3 uSkyCol, uGroundCol;
 uniform sampler2D uEnvironment;
 uniform float uEnvironmentEnabled, uEnvironmentIntensity, uEnvironmentMaxLod;
+uniform sampler2D uIrradiance;
+uniform sampler2D uBrdfLUT;
+uniform float uIBLEnabled;
+uniform sampler2D uMetalRoughMap;
+uniform float uMetalRoughEnabled;
+uniform sampler2D uRoughnessMap;
+uniform sampler2D uMetallicMap;
+uniform float uRoughnessMapEnabled, uMetallicMapEnabled;
+uniform float uAlphaCutoff, uAlphaMask;
+uniform sampler2D uEmissiveMap;
+uniform float uEmissiveMapEnabled;
+uniform sampler2D uOcclusionMap;
+uniform float uOcclusionEnabled, uOcclusionStrength;
 uniform float uFogDensity;
 uniform vec3 uFogColor;
 uniform float uGIStrength;
 uniform float uShadeQuality; // 1 = shed (skip env/rim), 0/unset = full
 uniform float uTime;
+${SHADOW_GLSL}
 // --- Principled-style extended material uniforms ---------------------------
 // Every one is safe unset (GLSL default 0 = legacy look exactly):
 //   uSpecular 0 -> 0.5 level, uIOR < 1.01 -> 1.5, uOpacity <= 0 -> legacy alpha,
@@ -1136,38 +1234,6 @@ vec4 proceduralAlbedo(vec3 base){
   return vec4(mix(base, col, strength), t);
 }
 
-float shadowFactor(vec3 n){
-  if(uShadowEnabled < 0.5) return 1.0;
-  vec4 lp = uShadowVP * vec4(vWorld + n * 0.04, 1.0);
-  vec3 p = lp.xyz / lp.w * 0.5 + 0.5;
-  if(p.z > 1.0 || p.x < 0.0 || p.x > 1.0 || p.y < 0.0 || p.y > 1.0) return 1.0;
-  // Slope-scaled bias: grazing surfaces need more, facing surfaces keep
-  // their contact shadow instead of peter-panning away from the caster.
-  float ndl = clamp(dot(n, normalize(uSunDir)), 0.0, 1.0);
-  float bias = 0.0009 + 0.0032 * (1.0 - ndl);
-  // Under dynamic-resolution shed the renderer sets uShadowQuality=1:
-  // one centre tap instead of 9 (texture taps dominate fragment cost on
-  // software GPUs). Unset/0 keeps the full 9-tap PCF.
-  if(uShadowQuality > 0.5 && uShadowQuality < 1.5){
-    float d = texture(uShadowMap, p.xy).r;
-    float one = (p.z - bias) > d ? 0.0 : 1.0;
-    vec2 edge1 = smoothstep(vec2(0.0), vec2(0.07), p.xy)
-               * smoothstep(vec2(0.0), vec2(0.07), 1.0 - p.xy);
-    return mix(1.0, one, edge1.x * edge1.y);
-  }
-  float s = 0.0, weightSum = 0.0;
-  // Same 9 taps, spread 1.4 texels: softer penumbra, no extra cost.
-  for(int x=-1;x<=1;x++) for(int y=-1;y<=1;y++){
-    float d = texture(uShadowMap, p.xy + vec2(float(x),float(y)) * uShadowTexel * 1.4).r;
-    float weight = (x == 0 ? 2.0 : 1.0) * (y == 0 ? 2.0 : 1.0);
-    s += ((p.z - bias) > d ? 0.0 : 1.0) * weight;
-    weightSum += weight;
-  }
-  // Fade to lit at the shadow-map border instead of a hard cut line.
-  vec2 edge = smoothstep(vec2(0.0), vec2(0.07), p.xy)
-            * smoothstep(vec2(0.0), vec2(0.07), 1.0 - p.xy);
-  return mix(1.0, s / max(weightSum, 1.0), edge.x * edge.y);
-}
 vec3 fresnelSchlick(float c, vec3 f0){ float x = clamp(1.0 - c, 0.0, 1.0); float x2 = x * x; return f0 + (1.0 - f0) * (x2 * x2 * x); }
 float distributionGGX(float ndoth, float a){
   float a2 = a * a;
@@ -1250,9 +1316,25 @@ vec3 brdf(vec3 N, vec3 V, vec3 L, Surf s){
 }
 void main(){
   vec3 albedo = uMatColor;
-  if(uTexEnabled > 0.5) albedo *= texture(uTex, vUV).rgb;
+  float texAlpha = 1.0;
+  if(uTexEnabled > 0.5){
+    vec4 baseTex = texture(uTex, vUV);
+    albedo *= baseTex.rgb;
+    texAlpha = baseTex.a;
+  }
+  if(uAlphaMask > 0.5 && texAlpha < uAlphaCutoff) discard;
   vec4 proc = proceduralAlbedo(albedo);
   albedo = proc.rgb;
+  float metallic = clamp(uMetallic, 0.0, 1.0);
+  float roughSample = clamp(uRoughness, 0.04, 1.0);
+  if(uMetalRoughEnabled > 0.5){
+    vec3 mr = texture(uMetalRoughMap, vUV).rgb;
+    roughSample = clamp(uRoughness * mr.g, 0.04, 1.0);
+    metallic = clamp(uMetallic * mr.b, 0.0, 1.0);
+  } else {
+    if(uRoughnessMapEnabled > 0.5) roughSample = clamp(uRoughness * texture(uRoughnessMap, vUV).g, 0.04, 1.0);
+    if(uMetallicMapEnabled > 0.5) metallic = clamp(uMetallic * texture(uMetallicMap, vUV).b, 0.0, 1.0);
+  }
   vec3 N = normalize(vNormal);
   if(uNormalEnabled > 0.5){
     vec3 dpdx = dFdx(vWorld), dpdy = dFdy(vWorld);
@@ -1314,7 +1396,7 @@ void main(){
     albedo = mix(albedo, haze, fade);
   }
   vec3 V = normalize(uCamPos - vWorld);
-  float rough = clamp(uRoughness, 0.04, 1.0);
+  float rough = roughSample;
   // Specular anti-aliasing: widen the GGX lobe where the normal field varies
   // fast across a pixel (distant / grazing geometry) instead of sparkling.
   float nVar = length(fwidth(N));
@@ -1327,7 +1409,7 @@ void main(){
   float f0d = pow((ior - 1.0) / (ior + 1.0), 2.0) * (specLevel / 0.5);
   Surf surf;
   surf.albedo = albedo;
-  surf.metallic = clamp(uMetallic, 0.0, 1.0);
+  surf.metallic = metallic;
   surf.rough = rough;
   surf.f0 = mix(vec3(clamp(f0d, 0.0, 1.0)), albedo, surf.metallic);
   surf.clearcoat = clamp(uClearcoat, 0.0, 1.0);
@@ -1381,13 +1463,19 @@ void main(){
   // blue-grey decals and objects float. sh is 1 when shadows are off or
   // outside the map, so this is inert there.
   float skyOcc = mix(0.58, 1.0, sh);
-  color += gi * albedo * (1.0 - uMetallic) * uGIStrength * skyOcc;
+  float occlusion = 1.0;
+  if(uOcclusionEnabled > 0.5){
+    occlusion = mix(1.0, texture(uOcclusionMap, vUV).r, clamp(uOcclusionStrength, 0.0, 1.0));
+  }
+  color += gi * albedo * (1.0 - metallic) * uGIStrength * skyOcc * occlusion;
   vec3 envDiffuse = mix(uGroundCol, uSkyCol, N.y * 0.5 + 0.5);
-  if(uEnvironmentEnabled > 0.5){
+  if(uIBLEnabled > 0.5){
+    envDiffuse = texture(uIrradiance, environmentUV(N)).rgb * uEnvironmentIntensity;
+  } else if(uEnvironmentEnabled > 0.5){
     vec3 sampledDiffuse = textureLod(uEnvironment, environmentUV(N), uEnvironmentMaxLod).rgb;
     envDiffuse = mix(envDiffuse, sampledDiffuse * uEnvironmentIntensity, 0.78);
   }
-  color += envDiffuse * albedo * (1.0 - uMetallic * 0.75) * 0.36 * skyOcc;
+  color += envDiffuse * albedo * (1.0 - metallic * 0.75) * (uIBLEnabled > 0.5 ? 0.62 : 0.36) * skyOcc * occlusion;
   // Environment reflection with roughness-aware Schlick fresnel (Lagarde):
   // grazing angles pick up the sky/ground gradient, metals tint it by albedo.
   float ndotv = clamp(dot(N, V), 0.0, 1.0);
@@ -1399,9 +1487,15 @@ void main(){
     envCol = mix(envCol, sampledSpecular * uEnvironmentIntensity, 0.92);
   }
   if(uShadeQuality < 0.5){
-    vec3 envF = surf.f0 + (max(vec3(1.0 - rough), surf.f0) - surf.f0) * fres;
-    color += envCol * envF * (1.0 - rough * 0.75) * 0.3 * mix(0.72, 1.0, sh)
-           * mix(1.0, 0.55, clamp(waveAmt, 0.0, 1.0));
+    if(uIBLEnabled > 0.5){
+      vec2 brdf = texture(uBrdfLUT, vec2(ndotv, rough)).rg;
+      color += envCol * (surf.f0 * brdf.x + brdf.y) * mix(0.72, 1.0, sh) * occlusion
+             * mix(1.0, 0.55, clamp(waveAmt, 0.0, 1.0));
+    } else {
+      vec3 envF = surf.f0 + (max(vec3(1.0 - rough), surf.f0) - surf.f0) * fres;
+      color += envCol * envF * (1.0 - rough * 0.75) * 0.3 * mix(0.72, 1.0, sh)
+             * mix(1.0, 0.55, clamp(waveAmt, 0.0, 1.0));
+    }
   }
   // Clearcoat picks up its own sharp sky reflection.
   if(surf.clearcoat > 0.001){
@@ -1425,17 +1519,20 @@ void main(){
            * (0.10 + 0.25 * uMetallic) * (1.0 - rough * 0.5);
   }
   // Barely-there emissive breathing so glowing materials feel alive, not flat.
-  color += uEmissive * uEmissiveI * (0.95 + 0.05 * sin(uTime * 2.4));
+  vec3 emissive = uEmissive;
+  if(uEmissiveMapEnabled > 0.5) emissive *= texture(uEmissiveMap, vUV).rgb;
+  color += emissive * uEmissiveI * (0.95 + 0.05 * sin(uTime * 2.4));
   // Real alpha for the transparent pass (blend is SRC_ALPHA; post passes
   // read scene rgb only). Unset uOpacity (0) keeps the exact legacy alpha
   // (metallic) so nothing changes until the renderer forwards opacity.
   // Transmission thins face-on alpha; grazing angles stay reflective.
   float opacity = uOpacity <= 0.0 ? clamp(uMetallic, 0.0, 1.0)
                                   : clamp(uOpacity, 0.0, 1.0);
+  opacity *= texAlpha;
   float alpha = clamp(opacity - transmission * 0.45 * (1.0 - fres), 0.04, 1.0);
   outColor = vec4(max(color, vec3(0.0)), alpha);
   vec3 vn = normalize(mat3(uView) * N);
-  outNormal = vec4(vn * 0.5 + 0.5, clamp(uRoughness, 0.0, 1.0));
+  outNormal = vec4(vn * 0.5 + 0.5, clamp(rough, 0.0, 1.0));
 }`;
 var VS_INST = `#version 300 es
 layout(location=0) in vec3 aPos;
@@ -1471,7 +1568,7 @@ uniform float uEmissiveI;
 uniform vec3 uSunDir, uSunColor;
 uniform float uSunIntensity;
 uniform float uShadowEnabled;
-uniform sampler2D uShadowMap;
+uniform highp sampler2DShadow uShadowMap;
 uniform mat4 uShadowVP;
 uniform float uShadowTexel;
 uniform float uShadowQuality;
@@ -1486,6 +1583,9 @@ uniform float uProbeRadius[8];
 uniform vec3 uSkyCol, uGroundCol;
 uniform sampler2D uEnvironment;
 uniform float uEnvironmentEnabled, uEnvironmentIntensity, uEnvironmentMaxLod;
+uniform sampler2D uIrradiance;
+uniform sampler2D uBrdfLUT;
+uniform float uIBLEnabled;
 uniform float uGIStrength;
 uniform float uShadeQuality; // 1 = shed (skip env/rim), 0/unset = full
 vec2 environmentUV(vec3 d){
@@ -1493,31 +1593,7 @@ vec2 environmentUV(vec3 d){
   return vec2(atan(d.z, d.x) * 0.15915494 + 0.5,
               asin(clamp(d.y, -1.0, 1.0)) * 0.31830989 + 0.5);
 }
-float shadowFactor(vec3 n){
-  if(uShadowEnabled < 0.5) return 1.0;
-  vec4 lp = uShadowVP * vec4(vWorld + n * 0.04, 1.0);
-  vec3 p = lp.xyz / lp.w * 0.5 + 0.5;
-  if(p.z > 1.0 || p.x < 0.0 || p.x > 1.0 || p.y < 0.0 || p.y > 1.0) return 1.0;
-  float ndl = clamp(dot(n, normalize(uSunDir)), 0.0, 1.0);
-  float bias = 0.0009 + 0.0032 * (1.0 - ndl);
-  if(uShadowQuality > 0.5 && uShadowQuality < 1.5){
-    float d = texture(uShadowMap, p.xy).r;
-    float one = (p.z - bias) > d ? 0.0 : 1.0;
-    vec2 edge1 = smoothstep(vec2(0.0), vec2(0.07), p.xy)
-               * smoothstep(vec2(0.0), vec2(0.07), 1.0 - p.xy);
-    return mix(1.0, one, edge1.x * edge1.y);
-  }
-  float s = 0.0, weightSum = 0.0;
-  for(int x=-1;x<=1;x++) for(int y=-1;y<=1;y++){
-    float d = texture(uShadowMap, p.xy + vec2(float(x),float(y)) * uShadowTexel * 1.4).r;
-    float weight = (x == 0 ? 2.0 : 1.0) * (y == 0 ? 2.0 : 1.0);
-    s += ((p.z - bias) > d ? 0.0 : 1.0) * weight;
-    weightSum += weight;
-  }
-  vec2 edge = smoothstep(vec2(0.0), vec2(0.07), p.xy)
-            * smoothstep(vec2(0.0), vec2(0.07), 1.0 - p.xy);
-  return mix(1.0, s / max(weightSum, 1.0), edge.x * edge.y);
-}
+${SHADOW_GLSL}
 vec3 fresnelSchlick(float c, vec3 f0){ float x = clamp(1.0 - c, 0.0, 1.0); float x2 = x * x; return f0 + (1.0 - f0) * (x2 * x2 * x); }
 float distributionGGX(float ndoth, float a){
   float a2 = a * a;
@@ -1572,11 +1648,13 @@ void main(){
   float skyOcc = mix(0.58, 1.0, sh); // contact grounding, as FS_MESH
   color += gi * albedo * (1.0 - uMetallic) * uGIStrength * skyOcc;
   vec3 envDiffuse = mix(uGroundCol, uSkyCol, N.y * 0.5 + 0.5);
-  if(uEnvironmentEnabled > 0.5){
+  if(uIBLEnabled > 0.5){
+    envDiffuse = texture(uIrradiance, environmentUV(N)).rgb * uEnvironmentIntensity;
+  } else if(uEnvironmentEnabled > 0.5){
     vec3 sampledDiffuse = textureLod(uEnvironment, environmentUV(N), uEnvironmentMaxLod).rgb;
     envDiffuse = mix(envDiffuse, sampledDiffuse * uEnvironmentIntensity, 0.78);
   }
-  color += envDiffuse * albedo * (1.0 - uMetallic * 0.75) * 0.36 * skyOcc;
+  color += envDiffuse * albedo * (1.0 - uMetallic * 0.75) * (uIBLEnabled > 0.5 ? 0.62 : 0.36) * skyOcc;
   float ndotv = clamp(dot(N, V), 0.0, 1.0);
   float fresX = 1.0 - ndotv; float fresX2 = fresX * fresX; float fres = fresX2 * fresX2 * fresX;
   vec3 refl = reflect(-V, N);
@@ -1587,8 +1665,13 @@ void main(){
     envCol = mix(envCol, sampledSpecular * uEnvironmentIntensity, 0.92);
   }
     vec3 f0 = mix(vec3(0.04), albedo, uMetallic);
-    vec3 envF = f0 + (max(vec3(1.0 - rough), f0) - f0) * fres;
-    color += envCol * envF * (1.0 - rough * 0.75) * 0.3 * mix(0.72, 1.0, sh);
+    if(uIBLEnabled > 0.5){
+      vec2 brdf = texture(uBrdfLUT, vec2(ndotv, rough)).rg;
+      color += envCol * (f0 * brdf.x + brdf.y) * mix(0.72, 1.0, sh);
+    } else {
+      vec3 envF = f0 + (max(vec3(1.0 - rough), f0) - f0) * fres;
+      color += envCol * envF * (1.0 - rough * 0.75) * 0.3 * mix(0.72, 1.0, sh);
+    }
   }
   if(uShadeQuality < 0.5){
     float rimX = 1.0 - ndotv;
@@ -1873,6 +1956,7 @@ uniform vec3 uCamPos, uSunDir, uSunColor, uFogColor;
 uniform float uBloomStrength, uSSAOStrength, uSSRStrength, uVolumetric;
 uniform float uFogDensity, uVignette, uGrain, uTime, uExposure, uChromatic;
 uniform float uCompositeQuality; // 1 = shed, 0/unset = full
+uniform float uSaturation, uContrast, uTemperature;
 vec3 aces(vec3 x){ return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0); }
 void main(){
   vec2 uv = vUV;
@@ -1909,20 +1993,29 @@ void main(){
     // geometry still melts into it.
     float isSky = step(0.9999, d);
     float fogF = 1.0 - exp(-dist * uFogDensity * (0.35 + 0.65 * height));
-    float haze = pow(1.0 - abs(vd.y), 5.0) * 0.2;
+    float haze = pow(1.0 - abs(vd.y), 6.0) * 0.07;
     float amt = mix(clamp(fogF * uVolumetric, 0.0, 0.96),
                     clamp(haze * uVolumetric, 0.0, 0.5), isSky);
     c = mix(c, fogCol, amt);
   }
   c *= uExposure;
-  // Gentle saturation lift in linear HDR so ACES keeps its filmic rolloff
-  // without the slightly washed-out look.
+  // Color grade in linear HDR: temperature shifts warm/cool, saturation
+  // defaults to the previous 1.1 lift, contrast defaults to the previous
+  // 0.32 S-curve so existing scenes keep their look.
+  float temp = clamp(uTemperature, -1.0, 1.0);
+  c.r *= 1.0 + temp * 0.12;
+  c.b *= 1.0 - temp * 0.12;
   float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
-  c = max(mix(vec3(lum), c, 1.1), vec3(0.0));
+  float sat = uSaturation <= 0.0 ? 1.1 : uSaturation;
+  c = max(mix(vec3(lum), c, sat), vec3(0.0));
   c = aces(c);
   // Gentle filmic contrast: blend toward a smoothstep S-curve so midtones
   // keep detail while blacks/whites gain a little punch (pre-gamma).
-  c = clamp(mix(c, c * c * (3.0 - 2.0 * c), 0.32), 0.0, 1.0);
+  float contrast = uContrast <= 0.0 ? 0.32 : uContrast;
+  c = clamp(mix(c, c * c * (3.0 - 2.0 * c), contrast), 0.0, 1.0);
+  // A second, milder toe keeps blacks from lifting into the fogged grey
+  // that made outdoor scenes read as haze rather than shade.
+  c = mix(c, c * (c * 0.35 + 0.65), 0.18);
   c = pow(c, vec3(1.0 / 2.2));
   float dd = distance(uv, vec2(0.5));
   c *= 1.0 - uVignette * smoothstep(0.42, 0.98, dd);
@@ -2977,6 +3070,16 @@ var KEYMAP = {
   // core / legacy aliases
   metalness: "metallic",
   metalnessmap: "metallicMap",
+  metallicmap: "metallicMap",
+  roughnessmap: "roughnessMap",
+  metallicroughnessmap: "metallicRoughnessMap",
+  metalroughmap: "metallicRoughnessMap",
+  emissivemap: "emissiveMap",
+  emissionmap: "emissiveMap",
+  occlusionmap: "occlusionMap",
+  aomap: "occlusionMap",
+  aomapintensity: "occlusionStrength",
+  occlusionstrength: "occlusionStrength",
   emissivei: "emissiveIntensity",
   emissiveintensity: "emissiveIntensity",
   colorhex: "color",
@@ -3084,6 +3187,12 @@ var Material = class {
     this.normalMap = null;
     this.normalScale = 1;
     this.texEnabled = false;
+    this.metallicRoughnessMap = null;
+    this.metallicMap = null;
+    this.roughnessMap = null;
+    this.emissiveMap = null;
+    this.occlusionMap = null;
+    this.occlusionStrength = 1;
     this.specular = 0.5;
     this.ior = 1.5;
     this.transmission = 0;
@@ -3115,8 +3224,18 @@ var Material = class {
   dispose() {
     if (this.tex && this.tex.dispose) this.tex.dispose();
     if (this.normalMap && this.normalMap.dispose) this.normalMap.dispose();
+    if (this.metallicRoughnessMap && this.metallicRoughnessMap.dispose) this.metallicRoughnessMap.dispose();
+    if (this.metallicMap && this.metallicMap.dispose) this.metallicMap.dispose();
+    if (this.roughnessMap && this.roughnessMap.dispose) this.roughnessMap.dispose();
+    if (this.emissiveMap && this.emissiveMap.dispose) this.emissiveMap.dispose();
+    if (this.occlusionMap && this.occlusionMap.dispose) this.occlusionMap.dispose();
     this.tex = null;
     this.normalMap = null;
+    this.metallicRoughnessMap = null;
+    this.metallicMap = null;
+    this.roughnessMap = null;
+    this.emissiveMap = null;
+    this.occlusionMap = null;
   }
 };
 function assign(target, key, value) {
@@ -3149,6 +3268,9 @@ function assign(target, key, value) {
       break;
     case "normalScale":
       target.normalScale = num(value, target.normalScale, 0, 8);
+      break;
+    case "occlusionStrength":
+      target.occlusionStrength = num(value, target.occlusionStrength, 0, 1);
       break;
     case "specular":
       target.specular = num(value, target.specular, 0, 1);
@@ -3197,6 +3319,11 @@ function assign(target, key, value) {
       break;
     case "tex":
     case "normalMap":
+    case "metallicRoughnessMap":
+    case "metallicMap":
+    case "roughnessMap":
+    case "emissiveMap":
+    case "occlusionMap":
       target[key] = value || null;
       if (key === "tex") target.texEnabled = !!value;
       break;
@@ -3256,17 +3383,19 @@ function fallbackTexture(kind = "missing") {
   ctx.fillText(kind === "missing" ? "NO TEX" : "FOUR.JS", 32, 36);
   return c;
 }
-var Texture = class {
+var Texture = class _Texture {
   constructor(src, opts = {}) {
     opts = asProps(opts);
     this.src = src;
     this.wrap = opts.wrap || "repeat";
     this.filter = opts.filter || "linear";
     this.image = null;
+    this.pixels = null;
     this.ready = false;
     this.version = 0;
     this.onerror = null;
     this._img = null;
+    this.colorSpace = opts.colorSpace || opts.encoding || "srgb";
     if (typeof src === "string" && typeof Image !== "undefined") {
       const img = new Image();
       img.crossOrigin = "anonymous";
@@ -3284,15 +3413,25 @@ var Texture = class {
       };
       img.src = src;
       this._img = img;
+    } else if (src && src.data && src.width && src.height) {
+      this.pixels = { width: src.width, height: src.height, data: src.data };
+      this.image = { width: src.width, height: src.height, data: src.data };
+      this.ready = true;
+      this.version++;
     } else if (src) {
       this.image = src;
       this.ready = true;
       this.version++;
     }
   }
+  /** Build a texture from raw RGBA pixels. */
+  static fromPixels(width, height, data, opts = {}) {
+    return new _Texture({ width, height, data }, opts);
+  }
   dispose() {
     this._img = null;
     this.image = null;
+    this.pixels = null;
     this.ready = false;
   }
 };
@@ -3612,6 +3751,536 @@ var MAT = {
   }
 };
 
+// src/image.js
+var PNG_SIG = [137, 80, 78, 71, 13, 10, 26, 10];
+function crc32(bytes, start, end) {
+  let c = 4294967295;
+  for (let i = start; i < end; i++) {
+    c ^= bytes[i];
+    for (let k = 0; k < 8; k++) c = c >>> 1 ^ 3988292384 & -(c & 1);
+  }
+  return (c ^ 4294967295) >>> 0;
+}
+async function inflateZlib(bytes) {
+  if (typeof DecompressionStream === "function") {
+    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("deflate"));
+    return new Uint8Array(await new Response(stream).arrayBuffer());
+  }
+  throw new Error("PNG decode needs DecompressionStream");
+}
+function paeth(a, b, c) {
+  const p = a + b - c;
+  const pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
+  if (pa <= pb && pa <= pc) return a;
+  if (pb <= pc) return b;
+  return c;
+}
+function unfilter(raw, width, height, bpp) {
+  const stride = width * bpp;
+  const out = new Uint8Array(stride * height);
+  let src = 0;
+  for (let y = 0; y < height; y++) {
+    const filter = raw[src++];
+    const row = y * stride;
+    const prev = (y - 1) * stride;
+    for (let x = 0; x < stride; x++) {
+      const v = raw[src++];
+      const a = x >= bpp ? out[row + x - bpp] : 0;
+      const b = y > 0 ? out[prev + x] : 0;
+      const c = y > 0 && x >= bpp ? out[prev + x - bpp] : 0;
+      let recon = v;
+      if (filter === 1) recon = v + a & 255;
+      else if (filter === 2) recon = v + b & 255;
+      else if (filter === 3) recon = v + (a + b >> 1) & 255;
+      else if (filter === 4) recon = v + paeth(a, b, c) & 255;
+      else if (filter !== 0) throw new Error(`PNG filter ${filter} is not supported`);
+      out[row + x] = recon;
+    }
+  }
+  return out;
+}
+function expandToRGBA(src, width, height, colorType) {
+  const out = new Uint8Array(width * height * 4);
+  if (colorType === 6) {
+    out.set(src);
+    return out;
+  }
+  let si = 0;
+  for (let i = 0; i < width * height; i++) {
+    const di = i * 4;
+    if (colorType === 2) {
+      out[di] = src[si++];
+      out[di + 1] = src[si++];
+      out[di + 2] = src[si++];
+      out[di + 3] = 255;
+    } else if (colorType === 0) {
+      const g = src[si++];
+      out[di] = g;
+      out[di + 1] = g;
+      out[di + 2] = g;
+      out[di + 3] = 255;
+    } else if (colorType === 4) {
+      const g = src[si++];
+      out[di] = g;
+      out[di + 1] = g;
+      out[di + 2] = g;
+      out[di + 3] = src[si++];
+    } else {
+      throw new Error(`PNG color type ${colorType} is not supported`);
+    }
+  }
+  return out;
+}
+async function decodePNG(bytes) {
+  const src = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  if (src.length < 24) throw new Error("PNG too small");
+  for (let i = 0; i < 8; i++) if (src[i] !== PNG_SIG[i]) throw new Error("not a PNG");
+  let offset = 8;
+  let width = 0, height = 0, bitDepth = 0, colorType = 0, interlace = 0;
+  const idat = [];
+  while (offset + 12 <= src.length) {
+    const len = src[offset] << 24 | src[offset + 1] << 16 | src[offset + 2] << 8 | src[offset + 3];
+    const type = String.fromCharCode(src[offset + 4], src[offset + 5], src[offset + 6], src[offset + 7]);
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + len;
+    if (dataEnd + 4 > src.length) throw new Error("PNG chunk truncated");
+    if (type === "IHDR") {
+      width = src[dataStart] << 24 | src[dataStart + 1] << 16 | src[dataStart + 2] << 8 | src[dataStart + 3];
+      height = src[dataStart + 4] << 24 | src[dataStart + 5] << 16 | src[dataStart + 6] << 8 | src[dataStart + 7];
+      bitDepth = src[dataStart + 8];
+      colorType = src[dataStart + 9];
+      interlace = src[dataStart + 12];
+    } else if (type === "IDAT") {
+      idat.push(src.subarray(dataStart, dataEnd));
+    } else if (type === "IEND") {
+      break;
+    }
+    offset = dataEnd + 4;
+  }
+  if (!(width > 0 && height > 0) || width > 8192 || height > 8192) throw new Error("PNG size out of range");
+  if (bitDepth !== 8) throw new Error("only 8-bit PNG is supported");
+  if (interlace) throw new Error("interlaced PNG is not supported");
+  if (![0, 2, 4, 6].includes(colorType)) throw new Error(`PNG color type ${colorType} is not supported`);
+  let packedLen = 0;
+  for (const part of idat) packedLen += part.length;
+  const packed = new Uint8Array(packedLen);
+  let p = 0;
+  for (const part of idat) {
+    packed.set(part, p);
+    p += part.length;
+  }
+  const inflated = await inflateZlib(packed);
+  const bpp = colorType === 6 ? 4 : colorType === 2 ? 3 : colorType === 4 ? 2 : 1;
+  const expected = (width * bpp + 1) * height;
+  if (inflated.length < expected) throw new Error("PNG pixel data truncated");
+  const recon = unfilter(inflated, width, height, bpp);
+  return { width, height, data: expandToRGBA(recon, width, height, colorType) };
+}
+function adler32(bytes) {
+  let a = 1, b = 0;
+  for (let i = 0; i < bytes.length; i++) {
+    a = (a + bytes[i]) % 65521;
+    b = (b + a) % 65521;
+  }
+  return (b << 16 | a) >>> 0;
+}
+async function deflateZlib(bytes) {
+  if (typeof CompressionStream === "function") {
+    const stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream("deflate"));
+    return new Uint8Array(await new Response(stream).arrayBuffer());
+  }
+  const out = new Uint8Array(2 + 5 + bytes.length + 4);
+  out[0] = 120;
+  out[1] = 1;
+  out[2] = 1;
+  out[3] = bytes.length & 255;
+  out[4] = bytes.length >> 8 & 255;
+  out[5] = ~bytes.length & 255;
+  out[6] = ~bytes.length >> 8 & 255;
+  out.set(bytes, 7);
+  const ad = adler32(bytes);
+  const end = 7 + bytes.length;
+  out[end] = ad >>> 24 & 255;
+  out[end + 1] = ad >>> 16 & 255;
+  out[end + 2] = ad >>> 8 & 255;
+  out[end + 3] = ad & 255;
+  return out;
+}
+function writeChunk(type, data) {
+  const out = new Uint8Array(12 + data.length);
+  const n2 = data.length;
+  out[0] = n2 >>> 24 & 255;
+  out[1] = n2 >>> 16 & 255;
+  out[2] = n2 >>> 8 & 255;
+  out[3] = n2 & 255;
+  out[4] = type.charCodeAt(0);
+  out[5] = type.charCodeAt(1);
+  out[6] = type.charCodeAt(2);
+  out[7] = type.charCodeAt(3);
+  out.set(data, 8);
+  const crc = crc32(out, 4, 8 + n2);
+  out[8 + n2] = crc >>> 24 & 255;
+  out[9 + n2] = crc >>> 16 & 255;
+  out[10 + n2] = crc >>> 8 & 255;
+  out[11 + n2] = crc & 255;
+  return out;
+}
+async function encodePNG(width, height, rgba) {
+  const w = Math.max(1, width | 0), h = Math.max(1, height | 0);
+  const raw = new Uint8Array((w * 4 + 1) * h);
+  for (let y = 0; y < h; y++) {
+    raw[y * (w * 4 + 1)] = 0;
+    raw.set(rgba.subarray(y * w * 4, (y + 1) * w * 4), y * (w * 4 + 1) + 1);
+  }
+  const ihdr = new Uint8Array(13);
+  ihdr[0] = w >>> 24 & 255;
+  ihdr[1] = w >>> 16 & 255;
+  ihdr[2] = w >>> 8 & 255;
+  ihdr[3] = w & 255;
+  ihdr[4] = h >>> 24 & 255;
+  ihdr[5] = h >>> 16 & 255;
+  ihdr[6] = h >>> 8 & 255;
+  ihdr[7] = h & 255;
+  ihdr[8] = 8;
+  ihdr[9] = 6;
+  const idat = await deflateZlib(raw);
+  const parts = [
+    new Uint8Array(PNG_SIG),
+    writeChunk("IHDR", ihdr),
+    writeChunk("IDAT", idat),
+    writeChunk("IEND", new Uint8Array(0))
+  ];
+  let total = 0;
+  for (const p of parts) total += p.length;
+  const out = new Uint8Array(total);
+  let o = 0;
+  for (const p of parts) {
+    out.set(p, o);
+    o += p.length;
+  }
+  return out;
+}
+function isPNG(bytes) {
+  const src = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || []);
+  if (src.length < 8) return false;
+  for (let i = 0; i < 8; i++) if (src[i] !== PNG_SIG[i]) return false;
+  return true;
+}
+function pixelsFromSource(src) {
+  if (!src) return null;
+  if (src.pixels?.data && src.pixels.width && src.pixels.height) return src.pixels;
+  if (src.data && src.width && src.height && src.data.length >= src.width * src.height * 4) {
+    return { width: src.width, height: src.height, data: src.data };
+  }
+  const image = src.image || src;
+  if (image?.data && image.width && image.height) {
+    return { width: image.width, height: image.height, data: image.data };
+  }
+  const w = image?.width || image?.videoWidth || 0;
+  const h = image?.height || image?.videoHeight || 0;
+  if (!(w > 0 && h > 0) || typeof document === "undefined") return null;
+  try {
+    const canvas = document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    if (!ctx) return null;
+    ctx.drawImage(image, 0, 0);
+    const img = ctx.getImageData(0, 0, w, h);
+    return { width: w, height: h, data: img.data };
+  } catch {
+    return null;
+  }
+}
+async function decodeImageBytes(bytes, mimeType = "image/png") {
+  const src = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  if (isPNG(src) || /png/i.test(mimeType || "")) {
+    try {
+      return await decodePNG(src);
+    } catch (err) {
+      if (!/jpeg|webp|gif/i.test(mimeType || "")) throw err;
+    }
+  }
+  if (typeof createImageBitmap === "function") {
+    const blob = new Blob([src], { type: mimeType || "image/png" });
+    const bitmap = await createImageBitmap(blob);
+    const pixels = pixelsFromSource(bitmap);
+    if (pixels) return pixels;
+    return { width: bitmap.width, height: bitmap.height, image: bitmap };
+  }
+  if (typeof Image !== "undefined") {
+    const url = URL.createObjectURL(new Blob([src], { type: mimeType || "image/png" }));
+    try {
+      const img = await new Promise((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error("image decode failed"));
+        el.src = url;
+      });
+      const pixels = pixelsFromSource(img);
+      if (pixels) return pixels;
+      return { width: img.width, height: img.height, image: img };
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+  throw new Error(`cannot decode ${mimeType || "image"} in this environment`);
+}
+
+// src/ibl.js
+var PI = Math.PI;
+function clamp2(v, a, b) {
+  return v < a ? a : v > b ? b : v;
+}
+function equirectUV(dir) {
+  const x = dir[0], y = dir[1], z = dir[2];
+  const len = Math.hypot(x, y, z) || 1;
+  const nx = x / len, ny = y / len, nz = z / len;
+  return [
+    Math.atan2(nz, nx) * 0.15915494309189535 + 0.5,
+    Math.asin(clamp2(ny, -1, 1)) * 0.3183098861837907 + 0.5
+  ];
+}
+function directionFromUV(u, v) {
+  const phi = (u - 0.5) * PI * 2;
+  const theta = (v - 0.5) * PI;
+  const cy = Math.sin(theta);
+  return [Math.cos(theta) * Math.cos(phi), cy, Math.cos(theta) * Math.sin(phi)];
+}
+function sampleEquirect(src, u, v) {
+  const w = src.width, h = src.height, data = src.data;
+  let x = u * w - 0.5;
+  let y = (1 - v) * h - 0.5;
+  x = (x % w + w) % w;
+  y = clamp2(y, 0, h - 1);
+  const x0 = Math.floor(x), y0 = Math.floor(y);
+  const x1 = (x0 + 1) % w, y1 = Math.min(h - 1, y0 + 1);
+  const tx = x - x0, ty = y - y0;
+  const idx = (xx, yy) => (yy * w + xx) * 4;
+  const out = [0, 0, 0];
+  for (let c = 0; c < 3; c++) {
+    const a = data[idx(x0, y0) + c] / 255;
+    const b = data[idx(x1, y0) + c] / 255;
+    const d = data[idx(x0, y1) + c] / 255;
+    const e = data[idx(x1, y1) + c] / 255;
+    out[c] = (a * (1 - tx) + b * tx) * (1 - ty) + (d * (1 - tx) + e * tx) * ty;
+  }
+  return out;
+}
+function downsampleEquirect(src, maxW = 256) {
+  const w = src.width, h = src.height;
+  if (w <= maxW) return src;
+  const dw = maxW, dh = Math.max(1, Math.round(h * (maxW / w)));
+  const data = new Uint8Array(dw * dh * 4);
+  for (let y = 0; y < dh; y++) {
+    for (let x = 0; x < dw; x++) {
+      const u = (x + 0.5) / dw, v = (y + 0.5) / dh;
+      const c = sampleEquirect(src, u, 1 - v);
+      const i = (y * dw + x) * 4;
+      data[i] = Math.round(c[0] * 255);
+      data[i + 1] = Math.round(c[1] * 255);
+      data[i + 2] = Math.round(c[2] * 255);
+      data[i + 3] = 255;
+    }
+  }
+  return { width: dw, height: dh, data };
+}
+function orthonormalBasis(n2) {
+  const up = Math.abs(n2[1]) < 0.999 ? [0, 1, 0] : [1, 0, 0];
+  let tx = up[1] * n2[2] - up[2] * n2[1];
+  let ty = up[2] * n2[0] - up[0] * n2[2];
+  let tz = up[0] * n2[1] - up[1] * n2[0];
+  const tl = Math.hypot(tx, ty, tz) || 1;
+  tx /= tl;
+  ty /= tl;
+  tz /= tl;
+  const bx = n2[1] * tz - n2[2] * ty;
+  const by = n2[2] * tx - n2[0] * tz;
+  const bz = n2[0] * ty - n2[1] * tx;
+  return [[tx, ty, tz], [bx, by, bz]];
+}
+function hammersley(i, n2) {
+  let bits = i >>> 0;
+  bits = (bits << 16 | bits >>> 16) >>> 0;
+  bits = ((bits & 1431655765) << 1 | (bits & 2863311530) >>> 1) >>> 0;
+  bits = ((bits & 858993459) << 2 | (bits & 3435973836) >>> 2) >>> 0;
+  bits = ((bits & 252645135) << 4 | (bits & 4042322160) >>> 4) >>> 0;
+  bits = ((bits & 16711935) << 8 | (bits & 4278255360) >>> 8) >>> 0;
+  return [i / n2, bits * 23283064365386963e-26];
+}
+function importanceGGX(xi, roughness, n2) {
+  const a = Math.max(roughness * roughness, 1e-3);
+  const phi = 2 * PI * xi[0];
+  const cosT = Math.sqrt((1 - xi[1]) / (1 + (a * a - 1) * xi[1]));
+  const sinT = Math.sqrt(Math.max(0, 1 - cosT * cosT));
+  const hx = Math.cos(phi) * sinT, hy = Math.sin(phi) * sinT, hz = cosT;
+  const [t, b] = orthonormalBasis(n2);
+  return [
+    t[0] * hx + b[0] * hy + n2[0] * hz,
+    t[1] * hx + b[1] * hy + n2[1] * hz,
+    t[2] * hx + b[2] * hy + n2[2] * hz
+  ];
+}
+function buildIrradiance(src, outW = 32, outH = 16, samples = 24) {
+  const env = downsampleEquirect(src, 128);
+  const data = new Float32Array(outW * outH * 4);
+  for (let y = 0; y < outH; y++) {
+    for (let x = 0; x < outW; x++) {
+      const n2 = directionFromUV((x + 0.5) / outW, 1 - (y + 0.5) / outH);
+      const [t, b] = orthonormalBasis(n2);
+      let r = 0, g = 0, bl = 0, wsum = 0;
+      for (let i2 = 0; i2 < samples; i2++) {
+        const xi = hammersley(i2, samples);
+        const phi = 2 * PI * xi[0];
+        const cosT = Math.sqrt(1 - xi[1]);
+        const sinT = Math.sqrt(xi[1]);
+        const lx = Math.cos(phi) * sinT, ly = Math.sin(phi) * sinT, lz = cosT;
+        const dir = [
+          t[0] * lx + b[0] * ly + n2[0] * lz,
+          t[1] * lx + b[1] * ly + n2[1] * lz,
+          t[2] * lx + b[2] * ly + n2[2] * lz
+        ];
+        const uv = equirectUV(dir);
+        const c = sampleEquirect(env, uv[0], uv[1]);
+        r += c[0];
+        g += c[1];
+        bl += c[2];
+        wsum += 1;
+      }
+      const i = (y * outW + x) * 4;
+      data[i] = r / wsum;
+      data[i + 1] = g / wsum;
+      data[i + 2] = bl / wsum;
+      data[i + 3] = 1;
+    }
+  }
+  return { width: outW, height: outH, data, float: true };
+}
+function prefilterLevel(env, width, height, roughness, samples) {
+  const data = new Float32Array(width * height * 4);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const n2 = directionFromUV((x + 0.5) / width, 1 - (y + 0.5) / height);
+      let r = 0, g = 0, b = 0, wsum = 0;
+      if (roughness < 0.04) {
+        const uv = equirectUV(n2);
+        const c = sampleEquirect(env, uv[0], uv[1]);
+        r = c[0];
+        g = c[1];
+        b = c[2];
+        wsum = 1;
+      } else {
+        for (let i2 = 0; i2 < samples; i2++) {
+          const h = importanceGGX(hammersley(i2, samples), roughness, n2);
+          const ndoth = Math.max(0, n2[0] * h[0] + n2[1] * h[1] + n2[2] * h[2]);
+          const l = [
+            2 * ndoth * h[0] - n2[0],
+            2 * ndoth * h[1] - n2[1],
+            2 * ndoth * h[2] - n2[2]
+          ];
+          const ndotl = n2[0] * l[0] + n2[1] * l[1] + n2[2] * l[2];
+          if (ndotl <= 0) continue;
+          const uv = equirectUV(l);
+          const c = sampleEquirect(env, uv[0], uv[1]);
+          r += c[0] * ndotl;
+          g += c[1] * ndotl;
+          b += c[2] * ndotl;
+          wsum += ndotl;
+        }
+      }
+      const i = (y * width + x) * 4;
+      const inv = wsum > 0 ? 1 / wsum : 0;
+      data[i] = r * inv;
+      data[i + 1] = g * inv;
+      data[i + 2] = b * inv;
+      data[i + 3] = 1;
+    }
+  }
+  return { width, height, data, float: true };
+}
+function buildPrefilter(src, maxSize = 128, samples = 16) {
+  const env = downsampleEquirect(src, maxSize);
+  const levels = [];
+  let w = env.width, h = env.height;
+  const maxLod = Math.max(1, Math.floor(Math.log2(Math.max(w, h))));
+  for (let lod = 0; lod <= maxLod; lod++) {
+    const roughness = lod / maxLod;
+    if (lod === 0) {
+      const data = new Float32Array(w * h * 4);
+      for (let i = 0; i < w * h; i++) {
+        data[i * 4] = env.data[i * 4] / 255;
+        data[i * 4 + 1] = env.data[i * 4 + 1] / 255;
+        data[i * 4 + 2] = env.data[i * 4 + 2] / 255;
+        data[i * 4 + 3] = 1;
+      }
+      levels.push({ width: w, height: h, data, float: true });
+    } else {
+      levels.push(prefilterLevel(env, w, h, roughness, samples));
+    }
+    w = Math.max(1, w >> 1);
+    h = Math.max(1, h >> 1);
+  }
+  return levels;
+}
+function geometrySchlickGGX(ndotv, roughness) {
+  const k = roughness * roughness / 2;
+  return ndotv / (ndotv * (1 - k) + k);
+}
+function buildBrdfLut(size = 128, samples = 32) {
+  const data = new Uint8Array(size * size * 4);
+  for (let y = 0; y < size; y++) {
+    const roughness = (y + 0.5) / size;
+    for (let x = 0; x < size; x++) {
+      const ndotv = Math.max((x + 0.5) / size, 1e-3);
+      const v = [Math.sqrt(1 - ndotv * ndotv), 0, ndotv];
+      const n2 = [0, 0, 1];
+      let a = 0, b = 0;
+      for (let i2 = 0; i2 < samples; i2++) {
+        const h = importanceGGX(hammersley(i2, samples), roughness, n2);
+        const vdoth = Math.max(0, v[0] * h[0] + v[1] * h[1] + v[2] * h[2]);
+        const l = [2 * vdoth * h[0] - v[0], 2 * vdoth * h[1] - v[1], 2 * vdoth * h[2] - v[2]];
+        const ndotl = Math.max(l[2], 0);
+        const ndoth = Math.max(h[2], 0);
+        if (ndotl <= 0) continue;
+        const g = geometrySchlickGGX(ndotv, roughness) * geometrySchlickGGX(ndotl, roughness);
+        const gvis = g * vdoth / Math.max(ndoth * ndotv, 1e-5);
+        const fc = Math.pow(1 - vdoth, 5);
+        a += (1 - fc) * gvis;
+        b += fc * gvis;
+      }
+      const i = (y * size + x) * 4;
+      data[i] = Math.round(clamp2(a / samples, 0, 1) * 255);
+      data[i + 1] = Math.round(clamp2(b / samples, 0, 1) * 255);
+      data[i + 2] = 0;
+      data[i + 3] = 255;
+    }
+  }
+  return { width: size, height: size, data };
+}
+function cascadeSplits(near, far, count, lambda = 0.65) {
+  const n2 = Math.max(0.05, near);
+  const f = Math.max(n2 + 0.1, far);
+  const c = Math.max(1, Math.min(4, count | 0));
+  const splits = [];
+  for (let i = 1; i <= c; i++) {
+    const p = i / c;
+    const log = n2 * Math.pow(f / n2, p);
+    const uni = n2 + (f - n2) * p;
+    splits.push(lambda * log + (1 - lambda) * uni);
+  }
+  return splits;
+}
+function floatToRGBA16(level) {
+  const data = new Uint8Array(level.width * level.height * 4);
+  for (let i = 0; i < level.width * level.height; i++) {
+    data[i * 4] = Math.round(clamp2(level.data[i * 4], 0, 1) * 255);
+    data[i * 4 + 1] = Math.round(clamp2(level.data[i * 4 + 1], 0, 1) * 255);
+    data[i * 4 + 2] = Math.round(clamp2(level.data[i * 4 + 2], 0, 1) * 255);
+    data[i * 4 + 3] = 255;
+  }
+  return { width: level.width, height: level.height, data };
+}
+
 // src/renderer.js
 var MAX_LIGHTS = 8;
 var IDENTITY_MAT4 = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
@@ -3782,6 +4451,11 @@ var Renderer = class {
     if (!this._shedGeoCache) this._shedGeoCache = /* @__PURE__ */ new WeakMap();
     this.shadowTex = null;
     this.shadowFbo = null;
+    this.shadowVP1 = new Float32Array(16);
+    this.shadowVP2 = new Float32Array(16);
+    this._cascadeCount = 1;
+    this._cascadeSplits = [40, 80, 120];
+    this._ibl = null;
     this._postVAO = null;
     this._corners = null;
     this._lineVAO = null;
@@ -4007,14 +4681,20 @@ var Renderer = class {
       gl.deleteFramebuffer(this.shadowFbo);
     }
     const rawSize = num(this._shadowSize, 1024);
-    const size = Math.min(clamp(Math.floor(rawSize > 0 ? rawSize : 1024), 128, 4096), this._maxTex || 4096);
+    const cascades = Math.max(1, Math.min(3, this._cascadeCount || 1));
+    const maxTex = this._maxTex || 4096;
+    let size = Math.min(clamp(Math.floor(rawSize > 0 ? rawSize : 1024), 128, 4096), maxTex);
+    if (size * cascades > maxTex) size = Math.max(128, Math.floor(maxTex / cascades));
+    const atlasW = size * cascades;
     const tex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT24, size, size, 0, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT24, atlasW, size, 0, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_MODE, gl.COMPARE_REF_TO_TEXTURE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_FUNC, gl.LEQUAL);
     const fbo = gl.createFramebuffer();
     gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, tex, 0);
@@ -4026,7 +4706,11 @@ var Renderer = class {
     this.shadowFbo = fbo;
     this._shadowValid = false;
     this.shadowVP = new Float32Array(16);
+    this.shadowVP1 = this.shadowVP1 || new Float32Array(16);
+    this.shadowVP2 = this.shadowVP2 || new Float32Array(16);
     this._shadowSize = size;
+    this._shadowAtlasW = atlasW;
+    this._cascadeCount = cascades;
   }
   _buildCorners() {
     const gl = this.gl;
@@ -4443,6 +5127,12 @@ var Renderer = class {
       mat.normalScale,
       mat.tex || null,
       mat.normalMap || null,
+      mat.metallicRoughnessMap || null,
+      mat.emissiveMap || null,
+      mat.occlusionMap || null,
+      mat.roughnessMap || null,
+      mat.metallicMap || null,
+      mat.occlusionStrength,
       p ? 1 : 0,
       p?.type,
       p?.scale,
@@ -4479,6 +5169,11 @@ var Renderer = class {
       ss?.[2],
       mat.tex || null,
       mat.normalMap || null,
+      mat.metallicRoughnessMap || null,
+      mat.emissiveMap || null,
+      mat.occlusionMap || null,
+      mat.roughnessMap || null,
+      mat.metallicMap || null,
       p,
       p?.type,
       p?.scale,
@@ -4503,13 +5198,13 @@ var Renderer = class {
     const e = mat.emissive, sc = mat.sheenColor, ss = mat.subsurfaceColor;
     const pa = p?.colorA, pb = p?.colorB;
     const eq = (a, b) => a === b || a !== a && b !== b;
-    return eq(e || null, n2[0]) && eq(e?.[0], n2[1]) && eq(e?.[1], n2[2]) && eq(e?.[2], n2[3]) && eq(sc || null, n2[4]) && eq(sc?.[0], n2[5]) && eq(sc?.[1], n2[6]) && eq(sc?.[2], n2[7]) && eq(ss || null, n2[8]) && eq(ss?.[0], n2[9]) && eq(ss?.[1], n2[10]) && eq(ss?.[2], n2[11]) && eq(mat.tex || null, n2[12]) && eq(mat.normalMap || null, n2[13]) && eq(p, n2[14]) && eq(p?.type, n2[15]) && eq(p?.scale, n2[16]) && eq(p?.strength, n2[17]) && eq(p?.detail, n2[18]) && eq(p?.seed, n2[19]) && eq(p?.contrast, n2[20]) && eq(pa || null, n2[21]) && eq(pa?.[0], n2[22]) && eq(pa?.[1], n2[23]) && eq(pa?.[2], n2[24]) && eq(pb || null, n2[25]) && eq(pb?.[0], n2[26]) && eq(pb?.[1], n2[27]) && eq(pb?.[2], n2[28]);
+    return eq(e || null, n2[0]) && eq(e?.[0], n2[1]) && eq(e?.[1], n2[2]) && eq(e?.[2], n2[3]) && eq(sc || null, n2[4]) && eq(sc?.[0], n2[5]) && eq(sc?.[1], n2[6]) && eq(sc?.[2], n2[7]) && eq(ss || null, n2[8]) && eq(ss?.[0], n2[9]) && eq(ss?.[1], n2[10]) && eq(ss?.[2], n2[11]) && eq(mat.tex || null, n2[12]) && eq(mat.normalMap || null, n2[13]) && eq(mat.metallicRoughnessMap || null, n2[14]) && eq(mat.emissiveMap || null, n2[15]) && eq(mat.occlusionMap || null, n2[16]) && eq(mat.roughnessMap || null, n2[17]) && eq(mat.metallicMap || null, n2[18]) && eq(p, n2[19]) && eq(p?.type, n2[20]) && eq(p?.scale, n2[21]) && eq(p?.strength, n2[22]) && eq(p?.detail, n2[23]) && eq(p?.seed, n2[24]) && eq(p?.contrast, n2[25]) && eq(pa || null, n2[26]) && eq(pa?.[0], n2[27]) && eq(pa?.[1], n2[28]) && eq(pa?.[2], n2[29]) && eq(pb || null, n2[30]) && eq(pb?.[0], n2[31]) && eq(pb?.[1], n2[32]) && eq(pb?.[2], n2[33]);
   }
   /** True when FS_FAST shades this material identically to FS_MESH:
    *  no texture/normal-map/procedural and every extended Principled
    *  field at its default (specular 0.5 / ior 1.5 give F0 = 0.04). */
   _isSimpleMaterial(mat) {
-    return !mat.tex && !mat.normalMap && !mat.procedural && (mat.clearcoat ?? 0) <= 1e-3 && (mat.sheen ?? 0) <= 1e-3 && (mat.subsurface ?? 0) <= 1e-3 && (mat.transmission ?? 0) <= 1e-3 && (mat.anisotropy ?? 0) <= 1e-3 && Math.abs((mat.specular ?? 0.5) - 0.5) <= 1e-3 && Math.abs((mat.ior ?? 1.5) - 1.5) <= 1e-3;
+    return !mat.tex && !mat.normalMap && !mat.procedural && !mat.metallicRoughnessMap && !mat.roughnessMap && !mat.metallicMap && !mat.emissiveMap && !mat.occlusionMap && (mat.clearcoat ?? 0) <= 1e-3 && (mat.sheen ?? 0) <= 1e-3 && (mat.subsurface ?? 0) <= 1e-3 && (mat.transmission ?? 0) <= 1e-3 && (mat.anisotropy ?? 0) <= 1e-3 && Math.abs((mat.specular ?? 0.5) - 0.5) <= 1e-3 && Math.abs((mat.ior ?? 1.5) - 1.5) <= 1e-3;
   }
   /** Lazily compile the fast simple-material program (once). */
   _fastProgram() {
@@ -4896,14 +5591,19 @@ var Renderer = class {
     const gl = this.gl;
     let e = this.texCache.get(tex);
     if (e && e.version === tex.version && e.tex) return e.tex;
-    if (!tex.ready || !tex.image) return null;
+    if (!tex.ready || !tex.image && !tex.pixels) return null;
     if (e) {
       gl.deleteTexture(e.tex);
     }
     const t = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, t);
-    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, tex.image);
+    const pixels = tex.pixels;
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, tex.flipY === false ? false : true);
+    if (pixels?.data && pixels.width && pixels.height) {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, pixels.width, pixels.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels.data);
+    } else {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, tex.image);
+    }
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
     gl.generateMipmap(gl.TEXTURE_2D);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
@@ -5027,26 +5727,7 @@ var Renderer = class {
     this._u3c(prog, "uSkyCol", skyC);
     this._u3c(prog, "uGroundCol", gndC);
   }
-  // ---------- shadow ----------
-  _renderShadow(scene, state, sun, camPos = [0, 0, 0]) {
-    const gl = this.gl;
-    if (!this.pDepth) return;
-    const rawSize = num(state.shadowSize, 1024);
-    const size = Math.min(clamp(Math.floor(rawSize > 0 ? rawSize : 1024), 128, 4096), this._maxTex || 4096);
-    if (size !== this._shadowSize) {
-      this._shadowSize = size;
-      this._initShadow();
-    }
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.shadowFbo);
-    gl.viewport(0, 0, size, size);
-    gl.clear(gl.DEPTH_BUFFER_BIT);
-    gl.enable(gl.DEPTH_TEST);
-    gl.depthFunc(gl.LEQUAL);
-    gl.enable(gl.CULL_FACE);
-    gl.cullFace(gl.FRONT);
-    gl.useProgram(this.pDepth);
-    const rawExt = num(state.shadowExtent, 40);
-    const ext = clamp(rawExt > 0 ? rawExt : 40, 1, 1e3);
+  _legacyShadowVP(sun, camPos, ext, size, out) {
     const center = [0, 1, 2].map((k) => Number.isFinite(camPos?.[k]) ? camPos[k] : 0);
     const eye = [center[0] + sun.dir[0] * 70, center[1] + sun.dir[1] * 70, center[2] + sun.dir[2] * 70];
     const view = M4(), proj = M4();
@@ -5061,10 +5742,73 @@ var Renderer = class {
     const snappedEye = eye.map((v, k) => v + right[k] * dx + up[k] * dy);
     m4.lookAt(view, snappedEye, snappedCenter, [0, 1, 0]);
     m4.ortho(proj, -ext, ext, -ext, ext, 1, 160);
-    m4.mul(this.shadowVP, proj, view);
-    this._um4(this.pDepth, "uLightVP", this.shadowVP);
-    const planes = frustumPlanes(this.shadowVP);
-    const instDepth = state.batching !== false ? this._instDepthProgram() : null;
+    return m4.mul(out, proj, view);
+  }
+  _cascadeVP(cam, sun, near, far, size, out) {
+    const aspect = (this.canvas?.width || 1) / Math.max(1, this.canvas?.height || 1);
+    const fov = num(cam?.fov, 52, 8, 150) * Math.PI / 180;
+    const tan = Math.tan(fov * 0.5);
+    const eye = Array.isArray(cam?.pos) ? cam.pos : [0, 2, 10];
+    const view = cam?.view;
+    const right = view ? [view[0], view[4], view[8]] : [1, 0, 0];
+    const up = view ? [view[1], view[5], view[9]] : [0, 1, 0];
+    const fwd = view ? [-view[2], -view[6], -view[10]] : [0, 0, -1];
+    const corners = [];
+    for (const dist of [near, far]) {
+      const hh = tan * dist, hw = hh * aspect;
+      const cx = eye[0] + fwd[0] * dist, cy = eye[1] + fwd[1] * dist, cz = eye[2] + fwd[2] * dist;
+      for (const sy of [-1, 1]) for (const sx of [-1, 1]) {
+        corners.push([
+          cx + right[0] * hw * sx + up[0] * hh * sy,
+          cy + right[1] * hw * sx + up[1] * hh * sy,
+          cz + right[2] * hw * sx + up[2] * hh * sy
+        ]);
+      }
+    }
+    const center = [0, 0, 0];
+    for (const c of corners) {
+      center[0] += c[0];
+      center[1] += c[1];
+      center[2] += c[2];
+    }
+    center[0] /= 8;
+    center[1] /= 8;
+    center[2] /= 8;
+    const lightEye = [center[0] + sun.dir[0] * 90, center[1] + sun.dir[1] * 90, center[2] + sun.dir[2] * 90];
+    const lightView = M4(), proj = M4();
+    m4.lookAt(lightView, lightEye, center, [0, 1, 0]);
+    let minX = Infinity, minY = Infinity, minZ = Infinity;
+    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+    for (const c of corners) {
+      const x = lightView[0] * c[0] + lightView[4] * c[1] + lightView[8] * c[2] + lightView[12];
+      const y = lightView[1] * c[0] + lightView[5] * c[1] + lightView[9] * c[2] + lightView[13];
+      const z = lightView[2] * c[0] + lightView[6] * c[1] + lightView[10] * c[2] + lightView[14];
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+      if (z < minZ) minZ = z;
+      if (z > maxZ) maxZ = z;
+    }
+    const pad = Math.max(1.5, (far - near) * 0.08);
+    minX -= pad;
+    maxX += pad;
+    minY -= pad;
+    maxY += pad;
+    const texelX = (maxX - minX) / Math.max(1, size);
+    const texelY = (maxY - minY) / Math.max(1, size);
+    minX = Math.floor(minX / texelX) * texelX;
+    maxX = Math.ceil(maxX / texelX) * texelX;
+    minY = Math.floor(minY / texelY) * texelY;
+    maxY = Math.ceil(maxY / texelY) * texelY;
+    const zNear = Math.max(0.5, -maxZ - 40);
+    const zFar = Math.max(zNear + 1, -minZ + 40);
+    m4.ortho(proj, minX, maxX, minY, maxY, zNear, zFar);
+    return m4.mul(out, proj, lightView);
+  }
+  _drawShadowCasters(scene, state, camPos, lightVP, instDepth) {
+    const gl = this.gl;
+    const planes = frustumPlanes(lightVP);
     const singles = [], groups = /* @__PURE__ */ new Map();
     const canonMemo = /* @__PURE__ */ new Map();
     for (const e of scene.entities.values()) {
@@ -5098,6 +5842,8 @@ var Renderer = class {
         groups.delete(key);
       }
     }
+    gl.useProgram(this.pDepth);
+    this._um4(this.pDepth, "uLightVP", lightVP);
     let frontCW = false;
     for (const e of singles) {
       const worldSpaceSkin = hasSkin(e.mesh.geo) && this._rigOf(e)?.gltfWorldSpace === true;
@@ -5116,7 +5862,7 @@ var Renderer = class {
     }
     if (groups.size) {
       gl.useProgram(instDepth);
-      this._um4(instDepth, "uLightVP", this.shadowVP);
+      this._um4(instDepth, "uLightVP", lightVP);
       for (const group of groups.values()) {
         const entry = this._geo(group.geo);
         const cached = entry && this._batchVAO(group.geo);
@@ -5133,17 +5879,183 @@ var Renderer = class {
         this.stats.instances += group.items.length;
       }
     }
+  }
+  // ---------- shadow ----------
+  _renderShadow(scene, state, sun, cam = {}) {
+    const gl = this.gl;
+    if (!this.pDepth) return;
+    const camPos = Array.isArray(cam?.pos) ? cam.pos : Array.isArray(cam) ? cam : [0, 0, 0];
+    const rawSize = num(state.shadowSize, 1024);
+    const cascades = Math.max(1, Math.min(3, Math.floor(state.shadowCascades || 1)));
+    const maxTex = this._maxTex || 4096;
+    let size = Math.min(clamp(Math.floor(rawSize > 0 ? rawSize : 1024), 128, 4096), maxTex);
+    if (size * cascades > maxTex) size = Math.max(128, Math.floor(maxTex / cascades));
+    if (size !== this._shadowSize || cascades !== this._cascadeCount) {
+      this._shadowSize = size;
+      this._cascadeCount = cascades;
+      this._initShadow();
+    }
+    size = this._shadowSize || size;
+    const atlasW = this._shadowAtlasW || size;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.shadowFbo);
+    gl.viewport(0, 0, atlasW, size);
+    gl.clear(gl.DEPTH_BUFFER_BIT);
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.LEQUAL);
+    gl.enable(gl.CULL_FACE);
+    gl.cullFace(gl.FRONT);
+    gl.enable(gl.POLYGON_OFFSET_FILL);
+    gl.polygonOffset(1.75, 3);
+    const instDepth = state.batching !== false ? this._instDepthProgram() : null;
+    const rawExt = num(state.shadowExtent, 40);
+    const ext = clamp(rawExt > 0 ? rawExt : 40, 1, 1e3);
+    const shadowFar = clamp(num(state.shadowDistance, 96), 16, 400);
+    const near = clamp(num(cam?.near, 0.1), 0.05, 10);
+    const splits = cascades > 1 ? cascadeSplits(near, shadowFar, cascades) : [shadowFar];
+    this._cascadeSplits = [splits[0] || shadowFar, splits[1] || shadowFar, splits[2] || shadowFar];
+    const vps = [this.shadowVP, this.shadowVP1, this.shadowVP2];
+    for (let i = 0; i < cascades; i++) {
+      gl.viewport(i * size, 0, size, size);
+      if (cascades === 1) this._legacyShadowVP(sun, camPos, ext, size, vps[0]);
+      else {
+        const sliceNear = i === 0 ? near : splits[i - 1];
+        const sliceFar = splits[i];
+        this._cascadeVP(cam, sun, sliceNear, sliceFar, size, vps[i]);
+      }
+      this._drawShadowCasters(scene, state, camPos, vps[i], instDepth);
+    }
+    if (cascades < 2) this.shadowVP1.set(this.shadowVP);
+    if (cascades < 3) this.shadowVP2.set(cascades < 2 ? this.shadowVP : this.shadowVP1);
     gl.bindVertexArray(null);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.disable(gl.POLYGON_OFFSET_FILL);
     gl.cullFace(gl.BACK);
     gl.frontFace(gl.CCW);
     this._shadowValid = true;
+  }
+  _uploadShadowUniforms(prog) {
+    this._um4(prog, "uShadowVP", this.shadowVP);
+    this._um4(prog, "uShadowVP1", this.shadowVP1 || this.shadowVP);
+    this._um4(prog, "uShadowVP2", this.shadowVP2 || this.shadowVP);
+    this._ui(prog, "uCascadeCount", this._cascadeCount || 1);
+    this._u3(prog, "uCascadeSplits", this._cascadeSplits || [40, 80, 120]);
+    this._u1(prog, "uShadowTexel", 1 / (this._shadowSize || 1024));
+  }
+  _uploadPixels(pixels, opts = {}) {
+    const gl = this.gl;
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, opts.flipY !== false);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, pixels.width, pixels.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels.data);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    if (opts.mipmaps) gl.generateMipmap(gl.TEXTURE_2D);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, opts.mipmaps ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    return tex;
+  }
+  _ensureIBL(scene) {
+    const gl = this.gl;
+    const src = scene?.environment;
+    if (!src) {
+      this._ibl = null;
+      return null;
+    }
+    const key = `${this._texId(src)}:${src.version || 0}`;
+    if (this._ibl?.key === key) return this._ibl;
+    const pixels = pixelsFromSource(src);
+    if (!pixels) {
+      this._ibl = null;
+      return null;
+    }
+    if (this._ibl) {
+      if (this._ibl.irradiance) gl.deleteTexture(this._ibl.irradiance);
+      if (this._ibl.prefilter) gl.deleteTexture(this._ibl.prefilter);
+      if (this._ibl.brdf) gl.deleteTexture(this._ibl.brdf);
+    }
+    try {
+      const irr = floatToRGBA16(buildIrradiance(pixels, 32, 16, 20));
+      const levels = buildPrefilter(pixels, 128, 12);
+      const lut = buildBrdfLut(64, 24);
+      const irradiance = this._uploadPixels(irr, { flipY: true });
+      const prefilter = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, prefilter);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+      for (let i = 0; i < levels.length; i++) {
+        const packed = floatToRGBA16(levels[i]);
+        gl.texImage2D(gl.TEXTURE_2D, i, gl.RGBA, packed.width, packed.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, packed.data);
+      }
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, levels.length - 1);
+      const brdf = this._uploadPixels(lut, { flipY: false });
+      this._ibl = {
+        key,
+        irradiance,
+        prefilter,
+        brdf,
+        maxLod: Math.max(0, levels.length - 1)
+      };
+      return this._ibl;
+    } catch (err) {
+      console.warn(`Four.js: IBL build failed \u2014 ${err?.message || err}`);
+      this._ibl = null;
+      return null;
+    }
+  }
+  _metalRoughMap(mat) {
+    return mat?.metallicRoughnessMap || null;
+  }
+  _bindMaterialMaps(prog, mat) {
+    const gl = this.gl;
+    gl.activeTexture(gl.TEXTURE1);
+    const tex = this._texture(mat.tex);
+    this._u1(prog, "uTexEnabled", tex ? 1 : 0);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.activeTexture(gl.TEXTURE2);
+    const nmap = this._texture(mat.normalMap);
+    this._u1(prog, "uNormalEnabled", nmap ? 1 : 0);
+    this._u1(prog, "uNormalScale", num(mat.normalScale, 1, 0, 8));
+    gl.bindTexture(gl.TEXTURE_2D, nmap);
+    gl.activeTexture(gl.TEXTURE4);
+    const mr = this._texture(this._metalRoughMap(mat));
+    this._ui(prog, "uMetalRoughMap", 4);
+    this._u1(prog, "uMetalRoughEnabled", mr ? 1 : 0);
+    gl.bindTexture(gl.TEXTURE_2D, mr);
+    gl.activeTexture(gl.TEXTURE9);
+    const roughMap = mr ? null : this._texture(mat.roughnessMap);
+    this._ui(prog, "uRoughnessMap", 9);
+    this._u1(prog, "uRoughnessMapEnabled", roughMap ? 1 : 0);
+    gl.bindTexture(gl.TEXTURE_2D, roughMap);
+    gl.activeTexture(gl.TEXTURE10);
+    const metalMap = mr ? null : this._texture(mat.metallicMap);
+    this._ui(prog, "uMetallicMap", 10);
+    this._u1(prog, "uMetallicMapEnabled", metalMap ? 1 : 0);
+    gl.bindTexture(gl.TEXTURE_2D, metalMap);
+    const mask = mat.alphaMode === "MASK" || mat.alphaMode === "mask";
+    this._u1(prog, "uAlphaMask", mask ? 1 : 0);
+    this._u1(prog, "uAlphaCutoff", num(mat.alphaCutoff, 0.5, 0, 1));
+    gl.activeTexture(gl.TEXTURE5);
+    const em = this._texture(mat.emissiveMap);
+    this._ui(prog, "uEmissiveMap", 5);
+    this._u1(prog, "uEmissiveMapEnabled", em ? 1 : 0);
+    gl.bindTexture(gl.TEXTURE_2D, em);
+    gl.activeTexture(gl.TEXTURE6);
+    const ao = this._texture(mat.occlusionMap);
+    this._ui(prog, "uOcclusionMap", 6);
+    this._u1(prog, "uOcclusionEnabled", ao ? 1 : 0);
+    this._u1(prog, "uOcclusionStrength", num(mat.occlusionStrength, 1, 0, 1));
+    gl.bindTexture(gl.TEXTURE_2D, ao);
   }
   // ---------- main ----------
   render(scene, cam, state = {}) {
     const gl = this.gl;
     if (!gl || this._lost || this._noGL) return;
-    for (let i = 0; i < 6; i++) {
+    for (let i = 0; i < 11; i++) {
       gl.activeTexture(gl.TEXTURE0 + i);
       gl.bindTexture(gl.TEXTURE_2D, null);
     }
@@ -5183,8 +6095,13 @@ var Renderer = class {
     if (state.shadows) {
       const every = Math.max(1, Math.floor(state.shadowEvery) || 1);
       this._shadowFrame = (this._shadowFrame || 0) + 1;
-      if (!this._shadowValid || every === 1 || this._shadowFrame % every === 0) {
-        this._renderShadow(scene, state, sun, cam.pos);
+      const wantCascades = Math.max(1, Math.min(3, Math.floor(state.shadowCascades || 1)));
+      const rawSize = num(state.shadowSize, 1024);
+      const maxTex2 = this._maxTex || 4096;
+      let wantSize = Math.min(clamp(Math.floor(rawSize > 0 ? rawSize : 1024), 128, 4096), maxTex2);
+      if (wantSize * wantCascades > maxTex2) wantSize = Math.max(128, Math.floor(maxTex2 / wantCascades));
+      if (!this._shadowValid || every === 1 || this._shadowFrame % every === 0 || wantSize !== this._shadowSize || wantCascades !== this._cascadeCount) {
+        this._renderShadow(scene, state, sun, cam);
       }
     }
     gl.bindFramebuffer(gl.FRAMEBUFFER, t.scene.fbo);
@@ -5323,12 +6240,19 @@ var Renderer = class {
     }
     const progFull = this._meshIsFallback ? this.pFallback : this.pMesh;
     const envSource = scene.environment || null;
-    const envTexture = envSource ? this._texture(envSource) : null;
-    const envImage = envSource?.image;
-    const envMaxLod = envImage ? Math.floor(Math.log2(Math.max(1, envImage.width || envImage.videoWidth || 1, envImage.height || envImage.videoHeight || 1))) : 0;
+    const ibl = envSource ? this._ensureIBL(scene) : null;
+    const envTexture = ibl?.prefilter || (envSource ? this._texture(envSource) : null);
+    const envImage = envSource?.image || envSource?.pixels;
+    const envMaxLod = ibl ? ibl.maxLod : envImage ? Math.floor(Math.log2(Math.max(1, envImage.width || envImage.videoWidth || 1, envImage.height || envImage.videoHeight || 1))) : 0;
     const envIntensity = num(scene.environmentIntensity, 1, 0, 16);
     gl.activeTexture(gl.TEXTURE3);
     gl.bindTexture(gl.TEXTURE_2D, envTexture);
+    if (ibl) {
+      gl.activeTexture(gl.TEXTURE7);
+      gl.bindTexture(gl.TEXTURE_2D, ibl.irradiance);
+      gl.activeTexture(gl.TEXTURE8);
+      gl.bindTexture(gl.TEXTURE_2D, ibl.brdf);
+    }
     gl.activeTexture(gl.TEXTURE0);
     let progFast = null, fastResolved = false;
     let currentProg = null;
@@ -5357,12 +6281,14 @@ var Renderer = class {
       this._u1(prog, "uEnvironmentEnabled", envTexture ? 1 : 0);
       this._u1(prog, "uEnvironmentIntensity", envIntensity);
       this._u1(prog, "uEnvironmentMaxLod", envMaxLod);
+      this._ui(prog, "uIrradiance", 7);
+      this._ui(prog, "uBrdfLUT", 8);
+      this._u1(prog, "uIBLEnabled", ibl ? 1 : 0);
       if (kind === "full") {
         this._ui(prog, "uTex", 1);
         this._ui(prog, "uNormalMap", 2);
       }
-      this._um4(prog, "uShadowVP", this.shadowVP);
-      this._u1(prog, "uShadowTexel", 1 / (this._shadowSize || 1024));
+      this._uploadShadowUniforms(prog);
       this._u1(prog, "uShadowQuality", (state.resolutionScale ?? 1) <= 0.62 ? 1 : 0);
       this._u1(prog, "uShadeQuality", (state.resolutionScale ?? 1) <= 0.45 ? 1 : 0);
       this._u1(prog, "uTime", shaderTime(state.time));
@@ -5435,21 +6361,7 @@ var Renderer = class {
         }
         this._uploadProcedural(prog, mat);
         this._uploadExtendedMaterial(prog, mat);
-        gl.activeTexture(gl.TEXTURE1);
-        const tex = this._texture(mat.tex);
-        this._u1(prog, "uTexEnabled", tex ? 1 : 0);
-        if (tex !== boundTex) {
-          gl.bindTexture(gl.TEXTURE_2D, tex);
-          boundTex = tex;
-        }
-        gl.activeTexture(gl.TEXTURE2);
-        const nmap = this._texture(mat.normalMap);
-        this._u1(prog, "uNormalEnabled", nmap ? 1 : 0);
-        this._u1(prog, "uNormalScale", num(mat.normalScale, 1, 0, 8));
-        if (nmap !== boundNmap) {
-          gl.bindTexture(gl.TEXTURE_2D, nmap);
-          boundNmap = nmap;
-        }
+        this._bindMaterialMaps(prog, mat);
         gl.bindVertexArray(entry.vao);
         gl.drawElements(gl.TRIANGLES, entry.count, this._indexType(g), 0);
         this.stats.drawCalls++;
@@ -5493,6 +6405,20 @@ var Renderer = class {
   _drawBatches(batchMap, scene, cam, sun, lights, state) {
     const gl = this.gl;
     if (!batchMap.size) return;
+    const envSource = scene.environment || null;
+    const ibl = envSource ? this._ensureIBL(scene) : null;
+    const envTexture = ibl?.prefilter || (envSource ? this._texture(envSource) : null);
+    const envImage = envSource?.image || envSource?.pixels;
+    const envMaxLod = ibl ? ibl.maxLod : envImage ? Math.floor(Math.log2(Math.max(1, envImage.width || envImage.videoWidth || 1, envImage.height || envImage.videoHeight || 1))) : 0;
+    const envIntensity = num(scene.environmentIntensity, 1, 0, 16);
+    gl.activeTexture(gl.TEXTURE3);
+    gl.bindTexture(gl.TEXTURE_2D, envTexture);
+    if (ibl) {
+      gl.activeTexture(gl.TEXTURE7);
+      gl.bindTexture(gl.TEXTURE_2D, ibl.irradiance);
+      gl.activeTexture(gl.TEXTURE8);
+      gl.bindTexture(gl.TEXTURE_2D, ibl.brdf);
+    }
     let currentProg = null;
     const setupDone = /* @__PURE__ */ new Set();
     const useProg = (prog, full) => {
@@ -5506,11 +6432,17 @@ var Renderer = class {
       this._um4(prog, "uProj", cam.proj);
       this._u3(prog, "uCamPos", cam.pos);
       this._u1(prog, "uShadowEnabled", state.shadows ? 1 : 0);
-      this._um4(prog, "uShadowVP", this.shadowVP);
-      this._u1(prog, "uShadowTexel", 1 / (this._shadowSize || 1024));
+      this._uploadShadowUniforms(prog);
       this._u1(prog, "uShadowQuality", (state.resolutionScale ?? 1) <= 0.62 ? 1 : 0);
       this._u1(prog, "uShadeQuality", (state.resolutionScale ?? 1) <= 0.45 ? 1 : 0);
       this._ui(prog, "uShadowMap", 0);
+      this._ui(prog, "uEnvironment", 3);
+      this._ui(prog, "uIrradiance", 7);
+      this._ui(prog, "uBrdfLUT", 8);
+      this._u1(prog, "uEnvironmentEnabled", envTexture ? 1 : 0);
+      this._u1(prog, "uEnvironmentIntensity", envIntensity);
+      this._u1(prog, "uEnvironmentMaxLod", envMaxLod);
+      this._u1(prog, "uIBLEnabled", ibl ? 1 : 0);
       if (full) {
         this._ui(prog, "uTex", 1);
         this._ui(prog, "uNormalMap", 2);
@@ -5546,15 +6478,7 @@ var Renderer = class {
       this._uploadProcedural(prog, mat);
       if (full) {
         this._uploadExtendedMaterial(prog, mat);
-        gl.activeTexture(gl.TEXTURE1);
-        const tex = this._texture(mat.tex);
-        this._u1(prog, "uTexEnabled", tex ? 1 : 0);
-        gl.bindTexture(gl.TEXTURE_2D, tex);
-        gl.activeTexture(gl.TEXTURE2);
-        const nmap = this._texture(mat.normalMap);
-        this._u1(prog, "uNormalEnabled", nmap ? 1 : 0);
-        this._u1(prog, "uNormalScale", num(mat.normalScale, 1, 0, 8));
-        gl.bindTexture(gl.TEXTURE_2D, nmap);
+        this._bindMaterialMaps(prog, mat);
       }
       const wantCullOff = isDoubleSided(mat);
       if (wantCullOff !== cullOff) {
@@ -5844,6 +6768,9 @@ var Renderer = class {
     this._u1(this.pComposite, "uGrain", num(state.grain, 0.015, 0, 0.2));
     this._u1(this.pComposite, "uChromatic", num(state.chromatic, 0, 0, 0.02));
     this._u1(this.pComposite, "uExposure", num(state.exposure, 1, 0.1, 4));
+    this._u1(this.pComposite, "uSaturation", num(state.saturation, 1.1, 0, 2));
+    this._u1(this.pComposite, "uContrast", num(state.contrast, 0.32, 0, 1));
+    this._u1(this.pComposite, "uTemperature", num(state.temperature, 0, -1, 1));
     this._u1(this.pComposite, "uTime", shaderTime(state.time));
     this._u1(this.pComposite, "uCompositeQuality", scale <= 0.62 ? 1 : 0);
     quad();
@@ -5908,6 +6835,10 @@ var Renderer = class {
     if (this._targets) for (const k of Object.keys(this._targets)) this._freeTarget(this._targets[k]);
     if (this.shadowTex) gl.deleteTexture(this.shadowTex);
     if (this.shadowFbo) gl.deleteFramebuffer(this.shadowFbo);
+    if (this._ibl?.irradiance) gl.deleteTexture(this._ibl.irradiance);
+    if (this._ibl?.prefilter) gl.deleteTexture(this._ibl.prefilter);
+    if (this._ibl?.brdf) gl.deleteTexture(this._ibl.brdf);
+    this._ibl = null;
     if (this._postVAO) gl.deleteVertexArray(this._postVAO);
     if (this._corners) gl.deleteBuffer(this._corners);
     if (this._lineVAO) gl.deleteVertexArray(this._lineVAO);
@@ -7341,7 +8272,7 @@ function makeEntity(props = {}) {
 
 // src/physics.js
 var GRAV = -9.81;
-var clamp2 = (v, a, b) => v < a ? a : v > b ? b : v;
+var clamp3 = (v, a, b) => v < a ? a : v > b ? b : v;
 var len3 = (v) => Math.hypot(v[0], v[1], v[2]);
 var finite = (v, d) => Number.isFinite(v) ? v : d;
 var MAX_COORD = 1e7;
@@ -7404,7 +8335,7 @@ var finiteVecInput = (v) => {
 };
 function closestOnSegment(p, a, b) {
   const ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-  const t = clamp2(dot([p[0] - a[0], p[1] - a[1], p[2] - a[2]], ab) / (dot(ab, ab) || 1), 0, 1);
+  const t = clamp3(dot([p[0] - a[0], p[1] - a[1], p[2] - a[2]], ab) / (dot(ab, ab) || 1), 0, 1);
   return [a[0] + ab[0] * t, a[1] + ab[1] * t, a[2] + ab[2] * t];
 }
 function segmentSegment(p1, q1, p2, q2) {
@@ -7418,22 +8349,22 @@ function segmentSegment(p1, q1, p2, q2) {
     t = 0;
   } else if (a <= 1e-12) {
     s = 0;
-    t = clamp2(f / e, 0, 1);
+    t = clamp3(f / e, 0, 1);
   } else {
     const c = dot(d1, r);
     if (e <= 1e-12) {
       t = 0;
-      s = clamp2(-c / a, 0, 1);
+      s = clamp3(-c / a, 0, 1);
     } else {
       const b = dot(d1, d2), denom = a * e - b * b;
-      s = denom > 1e-12 ? clamp2((b * f - c * e) / denom, 0, 1) : 0;
+      s = denom > 1e-12 ? clamp3((b * f - c * e) / denom, 0, 1) : 0;
       t = (b * s + f) / e;
       if (t < 0) {
         t = 0;
-        s = clamp2(-c / a, 0, 1);
+        s = clamp3(-c / a, 0, 1);
       } else if (t > 1) {
         t = 1;
-        s = clamp2((b - c) / a, 0, 1);
+        s = clamp3((b - c) / a, 0, 1);
       }
     }
   }
@@ -7445,7 +8376,7 @@ function segmentSegment(p1, q1, p2, q2) {
 function sphereBoxPen(center, radius, box) {
   const lo = [box.pos[0] - box.half[0], box.pos[1] - box.half[1], box.pos[2] - box.half[2]];
   const hi = [box.pos[0] + box.half[0], box.pos[1] + box.half[1], box.pos[2] + box.half[2]];
-  const c = [clamp2(center[0], lo[0], hi[0]), clamp2(center[1], lo[1], hi[1]), clamp2(center[2], lo[2], hi[2])];
+  const c = [clamp3(center[0], lo[0], hi[0]), clamp3(center[1], lo[1], hi[1]), clamp3(center[2], lo[2], hi[2])];
   const d = [center[0] - c[0], center[1] - c[1], center[2] - c[2]];
   const d2 = dot(d, d);
   if (d2 > radius * radius) return null;
@@ -7470,10 +8401,10 @@ function capsuleBoxPen(pos, hh, radius, box) {
   let q = closestOnSegment(box.pos, a, b);
   let c = q;
   for (let i = 0; i < 4; i++) {
-    c = [clamp2(q[0], lo[0], hi[0]), clamp2(q[1], lo[1], hi[1]), clamp2(q[2], lo[2], hi[2])];
+    c = [clamp3(q[0], lo[0], hi[0]), clamp3(q[1], lo[1], hi[1]), clamp3(q[2], lo[2], hi[2])];
     q = closestOnSegment(c, a, b);
   }
-  c = [clamp2(q[0], lo[0], hi[0]), clamp2(q[1], lo[1], hi[1]), clamp2(q[2], lo[2], hi[2])];
+  c = [clamp3(q[0], lo[0], hi[0]), clamp3(q[1], lo[1], hi[1]), clamp3(q[2], lo[2], hi[2])];
   const d = [q[0] - c[0], q[1] - c[1], q[2] - c[2]];
   const dist = len3(d);
   if (dist > radius) return null;
@@ -7511,10 +8442,10 @@ var Body = class {
     this.dynamic = opts.dynamic ?? true;
     this.mass = Math.min(1e9, Math.max(1e-4, finite(opts.mass, 1)));
     this.invMass = this.dynamic ? 1 / this.mass : 0;
-    this.restitution = clamp2(finite(opts.restitution, 0.35), 0, 1);
-    this.friction = clamp2(finite(opts.friction, 0.55), 0, 2);
-    this.linearDamping = clamp2(finite(opts.linearDamping, 0.02), 0, 1);
-    this.angularDamping = clamp2(finite(opts.angularDamping, 0.12), 0, 1);
+    this.restitution = clamp3(finite(opts.restitution, 0.35), 0, 1);
+    this.friction = clamp3(finite(opts.friction, 0.55), 0, 2);
+    this.linearDamping = clamp3(finite(opts.linearDamping, 0.02), 0, 1);
+    this.angularDamping = clamp3(finite(opts.angularDamping, 0.12), 0, 1);
     this.isTrigger = !!opts.isTrigger;
     this.layer = layerBits(opts.layer ?? opts.collisionLayer, 1);
     this.mask = layerBits(opts.mask ?? opts.collisionMask, ALL_LAYERS);
@@ -7600,10 +8531,10 @@ var Body = class {
     if (typeof this.onTriggerExit !== "function") this.onTriggerExit = null;
     if (!(this._touching instanceof Set)) this._touching = /* @__PURE__ */ new Set();
     this.invMass = this.dynamic ? 1 / this.mass : 0;
-    this.restitution = clamp2(finite(this.restitution, 0.35), 0, 1);
-    this.friction = clamp2(finite(this.friction, 0.55), 0, 2);
-    this.linearDamping = clamp2(finite(this.linearDamping, 0.02), 0, 1);
-    this.angularDamping = clamp2(finite(this.angularDamping, 0.12), 0, 1);
+    this.restitution = clamp3(finite(this.restitution, 0.35), 0, 1);
+    this.friction = clamp3(finite(this.friction, 0.55), 0, 2);
+    this.linearDamping = clamp3(finite(this.linearDamping, 0.02), 0, 1);
+    this.angularDamping = clamp3(finite(this.angularDamping, 0.12), 0, 1);
     this.layer = layerBits(this.layer, 1);
     this.mask = layerBits(this.mask, ALL_LAYERS);
     if (this.shape !== "box" && this.shape !== "capsule" && this.shape !== "sphere") this.shape = "sphere";
@@ -7618,7 +8549,7 @@ var PhysicsWorld = class {
     this.gravity = Array.isArray(opts.gravity) ? vec32(opts.gravity, [0, GRAV, 0]) : Number.isFinite(opts.gravity) ? [0, -Math.abs(opts.gravity), 0] : [0, GRAV, 0];
     this.bodies = [];
     this.events = [];
-    this.iterations = Math.round(clamp2(finite(opts.iterations, 4), 1, 12));
+    this.iterations = Math.round(clamp3(finite(opts.iterations, 4), 1, 12));
     this.cellSize = Math.min(1e6, Math.max(0.5, finite(opts.cellSize, 5)));
     this.allowSleep = opts.allowSleep !== false;
     this.sleepSpeed = Math.max(0, finite(opts.sleepSpeed, 0.03));
@@ -7670,7 +8601,7 @@ var PhysicsWorld = class {
     if (Array.isArray(this._pairs)) this._pairs.length = 0;
   }
   step(dt) {
-    dt = clamp2(finite(dt, 1 / 60), 0, 1 / 20);
+    dt = clamp3(finite(dt, 1 / 60), 0, 1 / 20);
     if (dt <= 0) return;
     let sub = 1;
     if (Array.isArray(this.bodies)) {
@@ -7700,7 +8631,7 @@ var PhysicsWorld = class {
     }
   }
   _stepOnce(dt) {
-    this.iterations = Math.round(clamp2(finite(this.iterations, 4), 1, 12));
+    this.iterations = Math.round(clamp3(finite(this.iterations, 4), 1, 12));
     this.cellSize = Math.min(1e6, Math.max(0.5, finite(this.cellSize, 5)));
     this.sleepSpeed = Math.max(0, finite(this.sleepSpeed, 0.03));
     this.sleepTime = Math.max(0, finite(this.sleepTime, 0.6));
@@ -7973,7 +8904,7 @@ var PhysicsWorld = class {
       const tx = t[0] / tl, ty = t[1] / tl, tz = t[2] / tl;
       const jt = -(rv[0] * tx + rv[1] * ty + rv[2] * tz) / invSum;
       const mu = Math.sqrt(a.friction * b.friction);
-      const fj = clamp2(jt, -mu * j, mu * j);
+      const fj = clamp3(jt, -mu * j, mu * j);
       a.vel[0] -= tx * fj * invA;
       a.vel[1] -= ty * fj * invA;
       a.vel[2] -= tz * fj * invA;
@@ -8128,7 +9059,7 @@ var CharacterController = class {
     this.gravity = Array.isArray(opts.gravity) ? finite(opts.gravity[1], GRAV) : opts.gravity != null ? -Math.abs(finite(opts.gravity, -GRAV)) : finite(world?.gravity?.[1], GRAV);
     this.stepHeight = Math.max(0, finite(opts.stepHeight, 0.45));
     this.dashSpeed = Math.max(0, finite(opts.dashSpeed, Math.max(this.speed * 3, 14)));
-    this.dashDuration = clamp2(finite(opts.dashDuration, 0.18), 0.01, 2);
+    this.dashDuration = clamp3(finite(opts.dashDuration, 0.18), 0.01, 2);
     this.dashCooldown = Math.max(0, finite(opts.dashCooldown, 0.6));
     this.position = vec32(opts.position ?? opts.pos, [0, this.height / 2, 0]);
     this.velocity = vec32(opts.velocity ?? opts.vel);
@@ -8137,8 +9068,8 @@ var CharacterController = class {
     this._facing = [0, 0, -1];
     this.layer = layerBits(opts.layer ?? opts.collisionLayer, 1);
     this.mask = layerBits(opts.mask ?? opts.collisionMask, ALL_LAYERS);
-    this.coyoteTime = clamp2(finite(opts.coyoteTime, 0.1), 0, 1);
-    this.jumpBufferTime = clamp2(finite(opts.jumpBufferTime, 0.12), 0, 1);
+    this.coyoteTime = clamp3(finite(opts.coyoteTime, 0.1), 0, 1);
+    this.jumpBufferTime = clamp3(finite(opts.jumpBufferTime, 0.12), 0, 1);
     this._coyote = 0;
     this._jumpBuffer = 0;
     this._dashVel = [0, 0, 0];
@@ -8199,7 +9130,7 @@ var CharacterController = class {
       this._jumpBuffer = 0;
       return true;
     }
-    this._jumpBuffer = clamp2(finite(this.jumpBufferTime, 0.12), 0, 1);
+    this._jumpBuffer = clamp3(finite(this.jumpBufferTime, 0.12), 0, 1);
     return false;
   }
   // Fast horizontal burst. power = dash speed (units/s); dir defaults to the
@@ -8215,10 +9146,10 @@ var CharacterController = class {
       v = [...this._facing];
       l = len3(v) || 1;
     }
-    const p = clamp2(finite(power, this.dashSpeed), 0, 60);
+    const p = clamp3(finite(power, this.dashSpeed), 0, 60);
     this._dashVel = [v[0] / l * p, 0, v[2] / l * p];
     this._facing = [v[0] / l, 0, v[2] / l];
-    this._dashTime = clamp2(finite(this.dashDuration, 0.18), 0.01, 2);
+    this._dashTime = clamp3(finite(this.dashDuration, 0.18), 0.01, 2);
     this._dashCooldown = Math.max(0, finite(this.dashCooldown, 0.6));
     if (!Array.isArray(this.velocity)) this.velocity = vec32(this.velocity);
     this.velocity[0] = this._dashVel[0];
@@ -8231,19 +9162,19 @@ var CharacterController = class {
       this._setInput(v);
       if (input?.jump) this.jump();
     }
-    dt = clamp2(finite(dt, 1 / 60), 0, 0.25);
+    dt = clamp3(finite(dt, 1 / 60), 0, 0.25);
     this.radius = Math.min(1e4, Math.max(0.01, finite(this.radius, 0.35)));
     this.height = Math.min(2e4, Math.max(this.radius * 2, finite(this.height, 1.8)));
     this.halfHeight = Math.max(0, this.height / 2 - this.radius);
     this.speed = Math.min(1e4, Math.max(0, finite(this.speed, 6)));
     this.jumpSpeed = Math.min(1e4, Math.max(0, finite(this.jumpSpeed, 8)));
-    this.gravity = clamp2(finite(this.gravity, GRAV), -1e4, 1e4);
+    this.gravity = clamp3(finite(this.gravity, GRAV), -1e4, 1e4);
     this.stepHeight = Math.min(1e4, Math.max(0, finite(this.stepHeight, 0.45)));
     this.dashSpeed = Math.min(1e4, Math.max(0, finite(this.dashSpeed, 14)));
-    this.dashDuration = clamp2(finite(this.dashDuration, 0.18), 0.01, 2);
+    this.dashDuration = clamp3(finite(this.dashDuration, 0.18), 0.01, 2);
     this.dashCooldown = Math.max(0, finite(this.dashCooldown, 0.6));
-    this.coyoteTime = clamp2(finite(this.coyoteTime, 0.1), 0, 1);
-    this.jumpBufferTime = clamp2(finite(this.jumpBufferTime, 0.12), 0, 1);
+    this.coyoteTime = clamp3(finite(this.coyoteTime, 0.1), 0, 1);
+    this.jumpBufferTime = clamp3(finite(this.jumpBufferTime, 0.12), 0, 1);
     this._setInput(this._input);
     this._dashVel = vec32(this._dashVel);
     for (const k of ["_dashTime", "_dashCooldown", "_coyote", "_jumpBuffer"]) {
@@ -8253,7 +9184,7 @@ var CharacterController = class {
     this.velocity = vec32(this.velocity);
     if (dt <= 0) return this;
     const speedNow = Math.max(len3(this.velocity), this._dashTime > 0 ? len3(this._dashVel) : 0, this.speed);
-    const sub = Math.round(clamp2(Math.ceil(speedNow * dt / (this.radius * 0.5)), 1, 512));
+    const sub = Math.round(clamp3(Math.ceil(speedNow * dt / (this.radius * 0.5)), 1, 512));
     const h = dt / sub;
     const obstacles = this._obstacles();
     for (let i = 0; i < sub; i++) this._substep(h, obstacles);
@@ -8309,7 +9240,7 @@ var CharacterController = class {
     const blend = 1 - Math.exp(-k * h);
     this.velocity[0] += (desired[0] - this.velocity[0]) * blend;
     this.velocity[2] += (desired[2] - this.velocity[2]) * blend;
-    this.velocity[1] = clamp2(this.velocity[1] + this.gravity * h, -50, Math.max(50, this.jumpSpeed));
+    this.velocity[1] = clamp3(this.velocity[1] + this.gravity * h, -50, Math.max(50, this.jumpSpeed));
     this.position[0] += this.velocity[0] * h;
     this.position[1] += this.velocity[1] * h;
     this.position[2] += this.velocity[2] * h;
@@ -9396,6 +10327,8 @@ var PRESETS = {
     resolutionScale: 0.72,
     shadows: true,
     shadowSize: 512,
+    shadowCascades: 1,
+    shadowDistance: 64,
     bloom: true,
     bloomStrength: 0.95,
     bloomThreshold: 0.8,
@@ -9417,6 +10350,8 @@ var PRESETS = {
     resolutionScale: 0.85,
     shadows: true,
     shadowSize: 1024,
+    shadowCascades: 2,
+    shadowDistance: 80,
     bloom: true,
     bloomStrength: 1,
     bloomThreshold: 0.75,
@@ -9438,6 +10373,8 @@ var PRESETS = {
     resolutionScale: 1,
     shadows: true,
     shadowSize: 2048,
+    shadowCascades: 3,
+    shadowDistance: 110,
     bloom: true,
     bloomStrength: 1,
     bloomThreshold: 0.72,
@@ -9459,6 +10396,8 @@ var PRESETS = {
     resolutionScale: 1,
     shadows: true,
     shadowSize: 2048,
+    shadowCascades: 3,
+    shadowDistance: 140,
     bloom: true,
     bloomStrength: 1.15,
     bloomThreshold: 0.68,
@@ -9482,6 +10421,8 @@ var PRESETS = {
     resolutionScale: 0.75,
     shadows: true,
     shadowSize: 512,
+    shadowCascades: 1,
+    shadowDistance: 64,
     bloom: true,
     bloomStrength: 0.95,
     bloomThreshold: 0.8,
@@ -9503,7 +10444,9 @@ var PRESETS = {
   cinematic: {
     resolutionScale: 1,
     shadows: true,
-    shadowSize: 2048,
+    shadowSize: 4096,
+    shadowCascades: 3,
+    shadowDistance: 140,
     bloom: true,
     bloomStrength: 1.1,
     bloomThreshold: 0.7,
@@ -9603,6 +10546,8 @@ var Engine = class {
     this.volumetric = this.preset.volumetric;
     this.fxaa = this.preset.fxaa;
     this.gi = this.preset.gi;
+    this.grade = { saturation: 1.1, contrast: 0.32, temperature: 0 };
+    this.shadowExtent = num(opts.shadowExtent, 42, 4, 400);
     this._postOverrides = {};
     if (opts.post && typeof opts.post === "object") this.setPost(opts.post);
     this._qualityLocked = !!opts.quality;
@@ -10206,9 +11151,9 @@ var Engine = class {
   }
   _renderFrame() {
     if (this._disposed) return;
-    if (this.adaptive && !this._qualityLocked && this.gpu?.software && !this._drsPrimed) {
+    if (this.adaptive && !this._qualityLocked && this.gpu?.software && this._resScale > 0.4) {
       this._drsPrimed = true;
-      if (this._resScale > 0.4) this._resScale = 0.4;
+      this._resScale = 0.4;
     }
     this.updateCamera();
     if (this._contextLost || this.renderer.noGL || this.renderer.lost) {
@@ -10228,7 +11173,15 @@ var Engine = class {
     const st = this._stateScratch || (this._stateScratch = { shake: { amount: 0, offset: [0, 0, 0] } });
     st.shadows = this.shadows;
     st.shadowSize = this._resScale <= 0.35 ? Math.min(p.shadowSize, 256) : this._resScale <= 0.45 ? Math.min(p.shadowSize, 512) : this._resScale <= 0.62 ? Math.min(p.shadowSize, 1024) : p.shadowSize;
-    st.shadowExtent = 42;
+    if (this.gpu?.software && this.adaptive && !this._qualityLocked) {
+      st.shadowSize = Math.min(st.shadowSize, 1024);
+    }
+    st.shadowExtent = num(this.shadowExtent, 42, 4, 400);
+    st.shadowCascades = this.gpu?.software || this._resScale <= 0.62 ? 1 : p.shadowCascades || 1;
+    st.shadowDistance = p.shadowDistance || 96;
+    st.saturation = this.grade?.saturation ?? 1.1;
+    st.contrast = this.grade?.contrast ?? 0.32;
+    st.temperature = this.grade?.temperature ?? 0;
     st.shadowEvery = this._resScale <= 0.35 ? 4 : this._resScale <= 0.5 ? 2 : 1;
     st.bloomBlurPasses = this._resScale <= 0.62 ? 2 : 4;
     st.bloom = this.bloom && (this._postOverrides?.bloom === true || this._resScale > 0.42);
@@ -10326,6 +11279,24 @@ var Engine = class {
       this.addAnimator(opts.animator, e);
     }
     return e;
+  }
+  /** Assign an equirectangular environment for IBL. Accepts a Texture, URL, or pixels. */
+  setEnvironment(src, intensity = 1) {
+    if (!src) {
+      this.scene.environment = null;
+      return this;
+    }
+    this.scene.environment = src instanceof Texture || src?.ready != null ? src : new Texture(src, { wrap: "clamp" });
+    this.scene.environmentIntensity = Number.isFinite(intensity) ? intensity : 1;
+    return this;
+  }
+  /** Color grade applied in the ACES composite. Defaults match the previous look. */
+  setGrade(opts = {}) {
+    if (!opts || typeof opts !== "object") return this;
+    if (opts.saturation != null) this.grade.saturation = Math.max(0, Math.min(2, Number(opts.saturation) || 0));
+    if (opts.contrast != null) this.grade.contrast = Math.max(0, Math.min(1, Number(opts.contrast) || 0));
+    if (opts.temperature != null) this.grade.temperature = Math.max(-1, Math.min(1, Number(opts.temperature) || 0));
+    return this;
   }
   addLight(type = "point", opts = {}) {
     if (!opts || typeof opts !== "object") opts = {};
@@ -10490,6 +11461,7 @@ var fail5 = () => {
 var parseGLB = fail5;
 var loadGLB = fail5;
 var exportGLB = fail5;
+var bindGLBTextures = fail5;
 
 // src/index.js
 init_editor();
@@ -10516,7 +11488,7 @@ var f32 = (v) => {
   const n2 = fin2(v);
   return n2 > F32_MAX ? F32_MAX : n2 < -F32_MAX ? -F32_MAX : n2;
 };
-var clamp3 = (v, a, b) => v < a ? a : v > b ? b : v;
+var clamp4 = (v, a, b) => v < a ? a : v > b ? b : v;
 function vec3opt(v, def) {
   if (typeof v === "number" && Number.isFinite(v)) return [v, v, v];
   if (v && typeof v === "object") {
@@ -10576,7 +11548,7 @@ function sanitize(g) {
   }
   let skinIndices = null, skinWeights = null;
   if (hasSkin(g)) {
-    skinIndices = Array.from({ length: vCount * 4 }, (_, i) => clamp3(Math.round(fin2(g.skinIndices[i])), 0, 63));
+    skinIndices = Array.from({ length: vCount * 4 }, (_, i) => clamp4(Math.round(fin2(g.skinIndices[i])), 0, 63));
     skinWeights = Array.from({ length: vCount * 4 }, (_, i) => Math.max(0, fin2(g.skinWeights[i])));
   }
   return { pos, nor, uv, idx, skinIndices, skinWeights, vCount };
@@ -10633,7 +11605,7 @@ function makeGeo(pos, nor, uv, idx, skin = null) {
   if (skin && skin.skinIndices && skin.skinWeights && skin.skinIndices.length >= vCount * 4 && skin.skinWeights.length >= vCount * 4) {
     out.skinIndices = Uint16Array.from(
       { length: vCount * 4 },
-      (_, i) => clamp3(Math.round(fin2(skin.skinIndices[i])), 0, 63)
+      (_, i) => clamp4(Math.round(fin2(skin.skinIndices[i])), 0, 63)
     );
     out.skinWeights = Float32Array.from(
       { length: vCount * 4 },
@@ -10719,7 +11691,7 @@ function computeNormals(geo2, opts = {}) {
         const u = [P[p * 3] - P[v * 3], P[p * 3 + 1] - P[v * 3 + 1], P[p * 3 + 2] - P[v * 3 + 2]];
         const wv = [P[q * 3] - P[v * 3], P[q * 3 + 1] - P[v * 3 + 1], P[q * 3 + 2] - P[v * 3 + 2]];
         const lu = Math.hypot(...u) || 1, lw = Math.hypot(...wv) || 1;
-        const cosA = clamp3((u[0] * wv[0] + u[1] * wv[1] + u[2] * wv[2]) / (lu * lw), -1, 1);
+        const cosA = clamp4((u[0] * wv[0] + u[1] * wv[1] + u[2] * wv[2]) / (lu * lw), -1, 1);
         w = Math.acos(cosA) * area;
       }
       const id = weldId[v] * 3;
@@ -10815,7 +11787,7 @@ function relax(s, smooth) {
       }
     }
   }
-  const factor = clamp3(smooth, 0, 1) * 0.5;
+  const factor = clamp4(smooth, 0, 1) * 0.5;
   const moved = new Float64Array(weldPos.length);
   for (let i = 0; i < neighbours.length; i++) {
     const set = neighbours[i];
@@ -10850,9 +11822,9 @@ function subdivision(geo2, opts = {}) {
   let levels = Math.round(fin2(o.levels, 1));
   if (levels < 0 || levels > 3) {
     warn(`subdivision levels ${levels} clamped to 0..3`);
-    levels = clamp3(levels, 0, 3);
+    levels = clamp4(levels, 0, 3);
   }
-  const smooth = clamp3(fin2(o.smooth, 0.5), 0, 1);
+  const smooth = clamp4(fin2(o.smooth, 0.5), 0, 1);
   const tris = s0.idx.length / 3;
   while (levels > 0 && tris * 4 ** levels > 2e6) {
     levels--;
@@ -10947,17 +11919,17 @@ function array(geo2, opts = {}) {
   let count = Math.round(fin2(o.count, 2));
   if (count < 1 || count > 1e3) {
     warn(`array count ${count} clamped to 1..1000`);
-    count = clamp3(count, 1, 1e3);
+    count = clamp4(count, 1, 1e3);
   }
   while (count > 1 && s.vCount * count > 2e6) {
     count--;
     warn("array count reduced to stay under 2M vertices");
   }
-  const offset = vec3opt(o.offset, [1, 0, 0]).map((v) => clamp3(v, -1e6, 1e6));
+  const offset = vec3opt(o.offset, [1, 0, 0]).map((v) => clamp4(v, -1e6, 1e6));
   const rotation = vec3opt(o.rotation, [0, 0, 0]).map((v) => v % (Math.PI * 2));
   const scaleStep = vec3opt(o.scale, [1, 1, 1]);
   const radial = o.mode === "radial" || o.radial === true;
-  const radius = clamp3(fin2(o.radius, 1), -1e7, 1e7);
+  const radius = clamp4(fin2(o.radius, 1), -1e7, 1e7);
   const arc = fin2(o.angle, Math.PI * 2);
   const pos = [], nor = [], uv = [], idx = [];
   const skinIndices = s.skinIndices ? [] : null;
@@ -11012,7 +11984,7 @@ function solidify(geo2, opts = {}) {
   const s = sanitize(geo2);
   if (!s) return emptyGeometry();
   const o = opts && typeof opts === "object" ? opts : {};
-  const thickness = clamp3(fin2(o.thickness, 0.1), -10, 10);
+  const thickness = clamp4(fin2(o.thickness, 0.1), -10, 10);
   if (thickness === 0) return cloneSanitized(s);
   if (s.vCount > 1e6) {
     warn("solidify skipped: geometry over 1M vertices");
@@ -11086,8 +12058,8 @@ function bevel(geo2, opts = {}) {
   const s = sanitize(geo2);
   if (!s) return emptyGeometry();
   const o = opts && typeof opts === "object" ? opts : {};
-  const amount = clamp3(Math.abs(fin2(o.amount, 0.03)), 0, 10);
-  const segments = clamp3(Math.round(fin2(o.segments, 1)), 1, 4);
+  const amount = clamp4(Math.abs(fin2(o.amount, 0.03)), 0, 10);
+  const segments = clamp4(Math.round(fin2(o.segments, 1)), 1, 4);
   if (amount <= 1e-9 || s.idx.length === 0) return cloneSanitized(s);
   if (s.idx.length / 3 > 2e5) {
     warn("bevel skipped: geometry over 200k triangles");
@@ -11109,7 +12081,7 @@ function bevel(geo2, opts = {}) {
   const makeInset = (from, to, normal) => {
     const dx = P[to * 3] - P[from * 3], dy = P[to * 3 + 1] - P[from * 3 + 1], dz = P[to * 3 + 2] - P[from * 3 + 2];
     const len = Math.hypot(dx, dy, dz) || 1;
-    const f = clamp3(amount / len, 0, 0.45);
+    const f = clamp4(amount / len, 0, 0.45);
     const id = pos.length / 3;
     pos.push(P[from * 3] + dx * f, P[from * 3 + 1] + dy * f, P[from * 3 + 2] + dz * f);
     nor.push(...normal);
@@ -11261,12 +12233,12 @@ function decimate2(geo2, opts = {}) {
   if (!s) return emptyGeometry();
   const o = typeof opts === "number" ? { ratio: opts } : opts && typeof opts === "object" ? opts : {};
   if (o.segments !== void 0) {
-    const seg = clamp3(Math.round(fin2(o.segments, 24)), 2, 256);
+    const seg = clamp4(Math.round(fin2(o.segments, 24)), 2, 256);
     const out = decimate(cloneSanitized(s), seg);
     const so2 = out && sanitize(out);
     return so2 ? cloneSanitized(so2) : cloneSanitized(s);
   }
-  const ratio = clamp3(fin2(o.ratio, 0.5), 0.01, 1);
+  const ratio = clamp4(fin2(o.ratio, 0.5), 0.01, 1);
   if (ratio >= 0.999) return cloneSanitized(s);
   const target = Math.max(4, s.idx.length / 3 * ratio);
   let best = null, bestErr = Infinity;
@@ -11379,7 +12351,7 @@ var f322 = (v) => {
   const n2 = fin4(v);
   return n2 > F32_MAX2 ? F32_MAX2 : n2 < -F32_MAX2 ? -F32_MAX2 : n2;
 };
-var clamp4 = (v, a, b) => v < a ? a : v > b ? b : v;
+var clamp5 = (v, a, b) => v < a ? a : v > b ? b : v;
 function vec3opt2(v, def) {
   if (typeof v === "number" && Number.isFinite(v)) return [v, v, v];
   if (v && typeof v === "object") {
@@ -11443,7 +12415,7 @@ function createRNG(seed = 1) {
   };
   rng.pick = (arr) => Array.isArray(arr) && arr.length ? arr[Math.floor(rng() * arr.length)] : void 0;
   rng.sign = () => rng() < 0.5 ? -1 : 1;
-  rng.bool = (p = 0.5) => rng() < clamp4(fin4(p, 0.5), 0, 1);
+  rng.bool = (p = 0.5) => rng() < clamp5(fin4(p, 0.5), 0, 1);
   return rng;
 }
 var quatMul = (a, b) => [
@@ -11478,7 +12450,7 @@ function quatRotate3(q, v) {
   ];
 }
 function quatFromTo(from, to) {
-  const d = clamp4(from[0] * to[0] + from[1] * to[1] + from[2] * to[2], -1, 1);
+  const d = clamp5(from[0] * to[0] + from[1] * to[1] + from[2] * to[2], -1, 1);
   if (d > 0.999999) return [0, 0, 0, 1];
   if (d < -0.999999) {
     const ref = Math.abs(from[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0];
@@ -11545,7 +12517,7 @@ function sanitize2(g) {
   }
   let skinIndices = null, skinWeights = null;
   if (hasUsableSkin(g, vCount)) {
-    skinIndices = Array.from({ length: vCount * 4 }, (_, i) => clamp4(Math.round(fin4(g.skinIndices[i])), 0, 63));
+    skinIndices = Array.from({ length: vCount * 4 }, (_, i) => clamp5(Math.round(fin4(g.skinIndices[i])), 0, 63));
     skinWeights = Array.from({ length: vCount * 4 }, (_, i) => Math.max(0, fin4(g.skinWeights[i])));
   }
   return { pos, nor, uv, idx, skinIndices, skinWeights, vCount };
@@ -11591,7 +12563,7 @@ function makeGeo2(pos, nor, uv, idx, skin = null) {
   if (skin && skin.skinIndices && skin.skinWeights && skin.skinIndices.length >= vCount * 4 && skin.skinWeights.length >= vCount * 4) {
     out.skinIndices = Uint16Array.from(
       { length: vCount * 4 },
-      (_, i) => clamp4(Math.round(fin4(skin.skinIndices[i])), 0, 63)
+      (_, i) => clamp5(Math.round(fin4(skin.skinIndices[i])), 0, 63)
     );
     out.skinWeights = Float32Array.from(
       { length: vCount * 4 },
@@ -11608,7 +12580,7 @@ function makeGeo2(pos, nor, uv, idx, skin = null) {
 function clampCount(count, def = 100) {
   const n2 = Math.round(fin4(count, def));
   if (n2 < 0 || n2 > 1e5) warn2(`scatter count ${n2} clamped to 0..100000`);
-  return clamp4(n2, 0, 1e5);
+  return clamp5(n2, 0, 1e5);
 }
 function scatterOnSurface(geo2, opts = {}) {
   const s = sanitize2(geo2);
@@ -11743,9 +12715,9 @@ function instanceTransforms(points, opts = {}) {
 }
 function radialArray(opts = {}) {
   const o = opts && typeof opts === "object" ? opts : {};
-  const count = clamp4(Math.round(fin4(o.count, 8)), 0, 1e5);
-  const radius = clamp4(fin4(o.radius, 1), -1e7, 1e7);
-  const center = vec3opt2(o.center, [0, 0, 0]).map((v) => clamp4(v, -1e7, 1e7));
+  const count = clamp5(Math.round(fin4(o.count, 8)), 0, 1e5);
+  const radius = clamp5(fin4(o.radius, 1), -1e7, 1e7);
+  const center = vec3opt2(o.center, [0, 0, 0]).map((v) => clamp5(v, -1e7, 1e7));
   const start = fin4(o.startAngle, 0);
   const arc = fin4(o.angle, Math.PI * 2);
   const axis = typeof o.axis === "string" ? o.axis.toLowerCase() : "y";
@@ -11772,12 +12744,12 @@ function radialArray(opts = {}) {
 }
 function gridArray(opts = {}) {
   const o = opts && typeof opts === "object" ? opts : {};
-  const nx = clamp4(Math.round(fin4(o.nx ?? o.cols ?? o.columns, 4)), 0, 1e3);
-  const ny = clamp4(Math.round(fin4(o.ny ?? o.layers, 1)), 0, 1e3);
-  const nz = clamp4(Math.round(fin4(o.nz ?? o.rows, 4)), 0, 1e3);
+  const nx = clamp5(Math.round(fin4(o.nx ?? o.cols ?? o.columns, 4)), 0, 1e3);
+  const ny = clamp5(Math.round(fin4(o.ny ?? o.layers, 1)), 0, 1e3);
+  const nz = clamp5(Math.round(fin4(o.nz ?? o.rows, 4)), 0, 1e3);
   if (nx * ny * nz > 1e5) warn2("gridArray: grid exceeds 100000 transforms");
-  const spacing = vec3opt2(o.spacing, [1, 1, 1]).map((v) => clamp4(v, -1e6, 1e6));
-  const center = vec3opt2(o.center, [0, 0, 0]).map((v) => clamp4(v, -1e7, 1e7));
+  const spacing = vec3opt2(o.spacing, [1, 1, 1]).map((v) => clamp5(v, -1e6, 1e6));
+  const center = vec3opt2(o.center, [0, 0, 0]).map((v) => clamp5(v, -1e7, 1e7));
   const scale = vec3opt2(o.scale, [1, 1, 1]);
   const out = [];
   for (let y = 0; y < ny; y++) for (let z = 0; z < nz; z++) for (let x = 0; x < nx; x++) {
@@ -11880,7 +12852,7 @@ function bakeInstances(geo2, transforms, opts = {}) {
   const s = sanitize2(geo2);
   if (!s || !Array.isArray(transforms) || !transforms.length) return emptyGeometry2();
   const o = opts && typeof opts === "object" ? opts : {};
-  const maxVerts = clamp4(Math.round(fin4(o.maxVertices, 1e6)), s.vCount, 16e6);
+  const maxVerts = clamp5(Math.round(fin4(o.maxVertices, 1e6)), s.vCount, 16e6);
   const copies = Math.min(transforms.length, Math.floor(maxVerts / s.vCount));
   if (copies < transforms.length) {
     warn2(`bakeInstances: ${transforms.length} copies exceed ${maxVerts} vertices, baking ${copies}`);
@@ -13093,7 +14065,14 @@ var BASE = {
   parseGLB,
   loadGLB,
   exportGLB,
+  bindGLBTextures,
   SceneEditor,
+  decodePNG,
+  encodePNG,
+  decodeImageBytes,
+  cascadeSplits,
+  buildIrradiance,
+  buildBrdfLut,
   createFighter: createFighter2,
   Modifiers,
   modifiers,
@@ -13234,8 +14213,12 @@ export {
   WasmBuffer,
   applyModifiers,
   attachFighterBoxes,
+  bindGLBTextures,
+  buildBrdfLut,
   buildDemo,
+  buildIrradiance,
   canCollide,
+  cascadeSplits,
   colorRamp,
   constraints,
   create,
@@ -13246,8 +14229,11 @@ export {
   createJsCore,
   createRNG,
   createScene,
+  decodeImageBytes,
+  decodePNG,
   index_default as default,
   detectGPU,
+  encodePNG,
   exportGLB,
   fallbackTexture,
   geometry_exports as geo,

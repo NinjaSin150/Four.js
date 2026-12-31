@@ -23,6 +23,93 @@ mat4 skinMatrix(){
        + uBones[idx.z] * w.z + uBones[idx.w] * w.w;
 }`;
 
+// Shared cascaded-shadow sampler. Cascade 0 keeps the legacy single-map
+// path (uCascadeCount == 1). Extra cascades live in a horizontal atlas.
+const SHADOW_GLSL = `
+uniform int uCascadeCount;
+uniform mat4 uShadowVP1, uShadowVP2;
+uniform vec3 uCascadeSplits;
+vec2 shadowPoisson(int i){
+  // 16-tap Poisson disk. Rotated per pixel so the penumbra does not
+  // read as a repeating 3x3 stamp.
+  if(i==0) return vec2(-0.94201624, -0.39906216);
+  if(i==1) return vec2(0.94558609, -0.76890725);
+  if(i==2) return vec2(-0.09418410, -0.92938870);
+  if(i==3) return vec2(0.34495938, 0.29387760);
+  if(i==4) return vec2(-0.91588581, 0.45771432);
+  if(i==5) return vec2(-0.81544232, -0.87912464);
+  if(i==6) return vec2(-0.38277543, 0.27676845);
+  if(i==7) return vec2(0.97484398, 0.75648379);
+  if(i==8) return vec2(0.44323325, -0.97511554);
+  if(i==9) return vec2(0.53742981, -0.47373420);
+  if(i==10) return vec2(-0.26496911, -0.41893023);
+  if(i==11) return vec2(0.79197514, 0.19090188);
+  if(i==12) return vec2(-0.24188840, 0.99706507);
+  if(i==13) return vec2(-0.81409955, 0.91437590);
+  if(i==14) return vec2(0.19984126, 0.78641367);
+  return vec2(0.14383161, -0.14100790);
+}
+float sampleShadowMap(highp sampler2DShadow map, mat4 vp, vec3 n, float cascade){
+  float ndl = clamp(dot(n, normalize(uSunDir)), 0.0, 1.0);
+  // Receiver offset grows at grazing angles so sphere caps and curved
+  // silhouettes do not self-shadow. Bias stays large enough for 24-bit
+  // depth without peter-panning contact shadows off the floor.
+  float normalOff = 0.018 + 0.055 * (1.0 - ndl);
+  vec4 lp = vp * vec4(vWorld + n * normalOff, 1.0);
+  vec3 p = lp.xyz / lp.w * 0.5 + 0.5;
+  if(p.z > 1.0 || p.x < 0.0 || p.x > 1.0 || p.y < 0.0 || p.y > 1.0) return 1.0;
+  float bias = 0.0016 + 0.0048 * (1.0 - ndl) + uShadowTexel * 1.8;
+  float count = max(float(uCascadeCount), 1.0);
+  vec2 atlas = vec2((p.x + cascade) / count, p.y);
+  vec2 texel = vec2(uShadowTexel / count, uShadowTexel);
+  float u0 = cascade / count;
+  float u1 = (cascade + 1.0) / count;
+  vec2 edge = smoothstep(vec2(0.0), vec2(0.05), p.xy)
+            * smoothstep(vec2(0.0), vec2(0.05), 1.0 - p.xy);
+  float ref = p.z - bias;
+  if(uShadowQuality > 0.5 && uShadowQuality < 1.5){
+    float one = texture(map, vec3(atlas, ref));
+    return mix(1.0, one, edge.x * edge.y);
+  }
+  float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+  float ang = ign * 6.2831853;
+  float cs = cos(ang), sn = sin(ang);
+  // Hardware compare + rotated Poisson disk. Each tap is already a
+  // bilinear depth compare, so the penumbra stays smooth instead of
+  // stair-stepping across shadow texels.
+  float s = 0.0;
+  for(int i = 0; i < 16; i++){
+    vec2 o = shadowPoisson(i);
+    vec2 rot = vec2(o.x * cs - o.y * sn, o.x * sn + o.y * cs);
+    vec2 uv = atlas + rot * texel * 11.0;
+    uv.x = clamp(uv.x, u0 + texel.x, u1 - texel.x);
+    uv.y = clamp(uv.y, texel.y, 1.0 - texel.y);
+    s += texture(map, vec3(uv, ref));
+  }
+  return mix(1.0, s / 16.0, edge.x * edge.y);
+}
+float shadowFactor(vec3 n){
+  if(uShadowEnabled < 0.5) return 1.0;
+  // Single-cascade path keeps the previous per-fragment cost for low
+  // quality, software GPUs, and dynamic-resolution shed.
+  if(uCascadeCount <= 1) return sampleShadowMap(uShadowMap, uShadowVP, n, 0.0);
+  float viewZ = -(uView * vec4(vWorld, 1.0)).z;
+  float cascade = 0.0;
+  mat4 vp = uShadowVP;
+  if(viewZ > uCascadeSplits.x){ cascade = 1.0; vp = uShadowVP1; }
+  if(uCascadeCount > 2 && viewZ > uCascadeSplits.y){ cascade = 2.0; vp = uShadowVP2; }
+  float sh = sampleShadowMap(uShadowMap, vp, n, cascade);
+  // Soft blend into the next cascade so split lines do not pop.
+  if(cascade < 0.5 && viewZ > uCascadeSplits.x * 0.85){
+    float next = sampleShadowMap(uShadowMap, uShadowVP1, n, 1.0);
+    sh = mix(sh, next, smoothstep(uCascadeSplits.x * 0.85, uCascadeSplits.x, viewZ));
+  } else if(uCascadeCount > 2 && cascade > 0.5 && cascade < 1.5 && viewZ > uCascadeSplits.y * 0.85){
+    float next = sampleShadowMap(uShadowMap, uShadowVP2, n, 2.0);
+    sh = mix(sh, next, smoothstep(uCascadeSplits.y * 0.85, uCascadeSplits.y, viewZ));
+  }
+  return sh;
+}`;
+
 export const VS_MESH = `#version 300 es
 layout(location=0) in vec3 aPos;
 layout(location=1) in vec3 aNormal;
@@ -84,7 +171,7 @@ uniform float uNormalEnabled, uNormalScale;
 uniform vec3 uSunDir, uSunColor;
 uniform float uSunIntensity;
 uniform float uShadowEnabled;
-uniform sampler2D uShadowMap;
+uniform highp sampler2DShadow uShadowMap;
 uniform mat4 uShadowVP;
 uniform float uShadowTexel;
 uniform float uShadowQuality;
@@ -99,11 +186,25 @@ uniform float uProbeRadius[8];
 uniform vec3 uSkyCol, uGroundCol;
 uniform sampler2D uEnvironment;
 uniform float uEnvironmentEnabled, uEnvironmentIntensity, uEnvironmentMaxLod;
+uniform sampler2D uIrradiance;
+uniform sampler2D uBrdfLUT;
+uniform float uIBLEnabled;
+uniform sampler2D uMetalRoughMap;
+uniform float uMetalRoughEnabled;
+uniform sampler2D uRoughnessMap;
+uniform sampler2D uMetallicMap;
+uniform float uRoughnessMapEnabled, uMetallicMapEnabled;
+uniform float uAlphaCutoff, uAlphaMask;
+uniform sampler2D uEmissiveMap;
+uniform float uEmissiveMapEnabled;
+uniform sampler2D uOcclusionMap;
+uniform float uOcclusionEnabled, uOcclusionStrength;
 uniform float uFogDensity;
 uniform vec3 uFogColor;
 uniform float uGIStrength;
 uniform float uShadeQuality; // 1 = shed (skip env/rim), 0/unset = full
 uniform float uTime;
+${SHADOW_GLSL}
 // --- Principled-style extended material uniforms ---------------------------
 // Every one is safe unset (GLSL default 0 = legacy look exactly):
 //   uSpecular 0 -> 0.5 level, uIOR < 1.01 -> 1.5, uOpacity <= 0 -> legacy alpha,
@@ -246,38 +347,6 @@ vec4 proceduralAlbedo(vec3 base){
   return vec4(mix(base, col, strength), t);
 }
 
-float shadowFactor(vec3 n){
-  if(uShadowEnabled < 0.5) return 1.0;
-  vec4 lp = uShadowVP * vec4(vWorld + n * 0.04, 1.0);
-  vec3 p = lp.xyz / lp.w * 0.5 + 0.5;
-  if(p.z > 1.0 || p.x < 0.0 || p.x > 1.0 || p.y < 0.0 || p.y > 1.0) return 1.0;
-  // Slope-scaled bias: grazing surfaces need more, facing surfaces keep
-  // their contact shadow instead of peter-panning away from the caster.
-  float ndl = clamp(dot(n, normalize(uSunDir)), 0.0, 1.0);
-  float bias = 0.0009 + 0.0032 * (1.0 - ndl);
-  // Under dynamic-resolution shed the renderer sets uShadowQuality=1:
-  // one centre tap instead of 9 (texture taps dominate fragment cost on
-  // software GPUs). Unset/0 keeps the full 9-tap PCF.
-  if(uShadowQuality > 0.5 && uShadowQuality < 1.5){
-    float d = texture(uShadowMap, p.xy).r;
-    float one = (p.z - bias) > d ? 0.0 : 1.0;
-    vec2 edge1 = smoothstep(vec2(0.0), vec2(0.07), p.xy)
-               * smoothstep(vec2(0.0), vec2(0.07), 1.0 - p.xy);
-    return mix(1.0, one, edge1.x * edge1.y);
-  }
-  float s = 0.0, weightSum = 0.0;
-  // Same 9 taps, spread 1.4 texels: softer penumbra, no extra cost.
-  for(int x=-1;x<=1;x++) for(int y=-1;y<=1;y++){
-    float d = texture(uShadowMap, p.xy + vec2(float(x),float(y)) * uShadowTexel * 1.4).r;
-    float weight = (x == 0 ? 2.0 : 1.0) * (y == 0 ? 2.0 : 1.0);
-    s += ((p.z - bias) > d ? 0.0 : 1.0) * weight;
-    weightSum += weight;
-  }
-  // Fade to lit at the shadow-map border instead of a hard cut line.
-  vec2 edge = smoothstep(vec2(0.0), vec2(0.07), p.xy)
-            * smoothstep(vec2(0.0), vec2(0.07), 1.0 - p.xy);
-  return mix(1.0, s / max(weightSum, 1.0), edge.x * edge.y);
-}
 vec3 fresnelSchlick(float c, vec3 f0){ float x = clamp(1.0 - c, 0.0, 1.0); float x2 = x * x; return f0 + (1.0 - f0) * (x2 * x2 * x); }
 float distributionGGX(float ndoth, float a){
   float a2 = a * a;
@@ -360,9 +429,25 @@ vec3 brdf(vec3 N, vec3 V, vec3 L, Surf s){
 }
 void main(){
   vec3 albedo = uMatColor;
-  if(uTexEnabled > 0.5) albedo *= texture(uTex, vUV).rgb;
+  float texAlpha = 1.0;
+  if(uTexEnabled > 0.5){
+    vec4 baseTex = texture(uTex, vUV);
+    albedo *= baseTex.rgb;
+    texAlpha = baseTex.a;
+  }
+  if(uAlphaMask > 0.5 && texAlpha < uAlphaCutoff) discard;
   vec4 proc = proceduralAlbedo(albedo);
   albedo = proc.rgb;
+  float metallic = clamp(uMetallic, 0.0, 1.0);
+  float roughSample = clamp(uRoughness, 0.04, 1.0);
+  if(uMetalRoughEnabled > 0.5){
+    vec3 mr = texture(uMetalRoughMap, vUV).rgb;
+    roughSample = clamp(uRoughness * mr.g, 0.04, 1.0);
+    metallic = clamp(uMetallic * mr.b, 0.0, 1.0);
+  } else {
+    if(uRoughnessMapEnabled > 0.5) roughSample = clamp(uRoughness * texture(uRoughnessMap, vUV).g, 0.04, 1.0);
+    if(uMetallicMapEnabled > 0.5) metallic = clamp(uMetallic * texture(uMetallicMap, vUV).b, 0.0, 1.0);
+  }
   vec3 N = normalize(vNormal);
   if(uNormalEnabled > 0.5){
     vec3 dpdx = dFdx(vWorld), dpdy = dFdy(vWorld);
@@ -424,7 +509,7 @@ void main(){
     albedo = mix(albedo, haze, fade);
   }
   vec3 V = normalize(uCamPos - vWorld);
-  float rough = clamp(uRoughness, 0.04, 1.0);
+  float rough = roughSample;
   // Specular anti-aliasing: widen the GGX lobe where the normal field varies
   // fast across a pixel (distant / grazing geometry) instead of sparkling.
   float nVar = length(fwidth(N));
@@ -437,7 +522,7 @@ void main(){
   float f0d = pow((ior - 1.0) / (ior + 1.0), 2.0) * (specLevel / 0.5);
   Surf surf;
   surf.albedo = albedo;
-  surf.metallic = clamp(uMetallic, 0.0, 1.0);
+  surf.metallic = metallic;
   surf.rough = rough;
   surf.f0 = mix(vec3(clamp(f0d, 0.0, 1.0)), albedo, surf.metallic);
   surf.clearcoat = clamp(uClearcoat, 0.0, 1.0);
@@ -491,13 +576,19 @@ void main(){
   // blue-grey decals and objects float. sh is 1 when shadows are off or
   // outside the map, so this is inert there.
   float skyOcc = mix(0.58, 1.0, sh);
-  color += gi * albedo * (1.0 - uMetallic) * uGIStrength * skyOcc;
+  float occlusion = 1.0;
+  if(uOcclusionEnabled > 0.5){
+    occlusion = mix(1.0, texture(uOcclusionMap, vUV).r, clamp(uOcclusionStrength, 0.0, 1.0));
+  }
+  color += gi * albedo * (1.0 - metallic) * uGIStrength * skyOcc * occlusion;
   vec3 envDiffuse = mix(uGroundCol, uSkyCol, N.y * 0.5 + 0.5);
-  if(uEnvironmentEnabled > 0.5){
+  if(uIBLEnabled > 0.5){
+    envDiffuse = texture(uIrradiance, environmentUV(N)).rgb * uEnvironmentIntensity;
+  } else if(uEnvironmentEnabled > 0.5){
     vec3 sampledDiffuse = textureLod(uEnvironment, environmentUV(N), uEnvironmentMaxLod).rgb;
     envDiffuse = mix(envDiffuse, sampledDiffuse * uEnvironmentIntensity, 0.78);
   }
-  color += envDiffuse * albedo * (1.0 - uMetallic * 0.75) * 0.36 * skyOcc;
+  color += envDiffuse * albedo * (1.0 - metallic * 0.75) * (uIBLEnabled > 0.5 ? 0.62 : 0.36) * skyOcc * occlusion;
   // Environment reflection with roughness-aware Schlick fresnel (Lagarde):
   // grazing angles pick up the sky/ground gradient, metals tint it by albedo.
   float ndotv = clamp(dot(N, V), 0.0, 1.0);
@@ -509,9 +600,15 @@ void main(){
     envCol = mix(envCol, sampledSpecular * uEnvironmentIntensity, 0.92);
   }
   if(uShadeQuality < 0.5){
-    vec3 envF = surf.f0 + (max(vec3(1.0 - rough), surf.f0) - surf.f0) * fres;
-    color += envCol * envF * (1.0 - rough * 0.75) * 0.3 * mix(0.72, 1.0, sh)
-           * mix(1.0, 0.55, clamp(waveAmt, 0.0, 1.0));
+    if(uIBLEnabled > 0.5){
+      vec2 brdf = texture(uBrdfLUT, vec2(ndotv, rough)).rg;
+      color += envCol * (surf.f0 * brdf.x + brdf.y) * mix(0.72, 1.0, sh) * occlusion
+             * mix(1.0, 0.55, clamp(waveAmt, 0.0, 1.0));
+    } else {
+      vec3 envF = surf.f0 + (max(vec3(1.0 - rough), surf.f0) - surf.f0) * fres;
+      color += envCol * envF * (1.0 - rough * 0.75) * 0.3 * mix(0.72, 1.0, sh)
+             * mix(1.0, 0.55, clamp(waveAmt, 0.0, 1.0));
+    }
   }
   // Clearcoat picks up its own sharp sky reflection.
   if(surf.clearcoat > 0.001){
@@ -535,17 +632,20 @@ void main(){
            * (0.10 + 0.25 * uMetallic) * (1.0 - rough * 0.5);
   }
   // Barely-there emissive breathing so glowing materials feel alive, not flat.
-  color += uEmissive * uEmissiveI * (0.95 + 0.05 * sin(uTime * 2.4));
+  vec3 emissive = uEmissive;
+  if(uEmissiveMapEnabled > 0.5) emissive *= texture(uEmissiveMap, vUV).rgb;
+  color += emissive * uEmissiveI * (0.95 + 0.05 * sin(uTime * 2.4));
   // Real alpha for the transparent pass (blend is SRC_ALPHA; post passes
   // read scene rgb only). Unset uOpacity (0) keeps the exact legacy alpha
   // (metallic) so nothing changes until the renderer forwards opacity.
   // Transmission thins face-on alpha; grazing angles stay reflective.
   float opacity = uOpacity <= 0.0 ? clamp(uMetallic, 0.0, 1.0)
                                   : clamp(uOpacity, 0.0, 1.0);
+  opacity *= texAlpha;
   float alpha = clamp(opacity - transmission * 0.45 * (1.0 - fres), 0.04, 1.0);
   outColor = vec4(max(color, vec3(0.0)), alpha);
   vec3 vn = normalize(mat3(uView) * N);
-  outNormal = vec4(vn * 0.5 + 0.5, clamp(uRoughness, 0.0, 1.0));
+  outNormal = vec4(vn * 0.5 + 0.5, clamp(rough, 0.0, 1.0));
 }`;
 
 export const VS_INST = `#version 300 es
@@ -583,7 +683,7 @@ uniform float uEmissiveI;
 uniform vec3 uSunDir, uSunColor;
 uniform float uSunIntensity;
 uniform float uShadowEnabled;
-uniform sampler2D uShadowMap;
+uniform highp sampler2DShadow uShadowMap;
 uniform mat4 uShadowVP;
 uniform float uShadowTexel;
 uniform float uShadowQuality;
@@ -598,6 +698,9 @@ uniform float uProbeRadius[8];
 uniform vec3 uSkyCol, uGroundCol;
 uniform sampler2D uEnvironment;
 uniform float uEnvironmentEnabled, uEnvironmentIntensity, uEnvironmentMaxLod;
+uniform sampler2D uIrradiance;
+uniform sampler2D uBrdfLUT;
+uniform float uIBLEnabled;
 uniform float uGIStrength;
 uniform float uShadeQuality; // 1 = shed (skip env/rim), 0/unset = full
 vec2 environmentUV(vec3 d){
@@ -605,31 +708,7 @@ vec2 environmentUV(vec3 d){
   return vec2(atan(d.z, d.x) * 0.15915494 + 0.5,
               asin(clamp(d.y, -1.0, 1.0)) * 0.31830989 + 0.5);
 }
-float shadowFactor(vec3 n){
-  if(uShadowEnabled < 0.5) return 1.0;
-  vec4 lp = uShadowVP * vec4(vWorld + n * 0.04, 1.0);
-  vec3 p = lp.xyz / lp.w * 0.5 + 0.5;
-  if(p.z > 1.0 || p.x < 0.0 || p.x > 1.0 || p.y < 0.0 || p.y > 1.0) return 1.0;
-  float ndl = clamp(dot(n, normalize(uSunDir)), 0.0, 1.0);
-  float bias = 0.0009 + 0.0032 * (1.0 - ndl);
-  if(uShadowQuality > 0.5 && uShadowQuality < 1.5){
-    float d = texture(uShadowMap, p.xy).r;
-    float one = (p.z - bias) > d ? 0.0 : 1.0;
-    vec2 edge1 = smoothstep(vec2(0.0), vec2(0.07), p.xy)
-               * smoothstep(vec2(0.0), vec2(0.07), 1.0 - p.xy);
-    return mix(1.0, one, edge1.x * edge1.y);
-  }
-  float s = 0.0, weightSum = 0.0;
-  for(int x=-1;x<=1;x++) for(int y=-1;y<=1;y++){
-    float d = texture(uShadowMap, p.xy + vec2(float(x),float(y)) * uShadowTexel * 1.4).r;
-    float weight = (x == 0 ? 2.0 : 1.0) * (y == 0 ? 2.0 : 1.0);
-    s += ((p.z - bias) > d ? 0.0 : 1.0) * weight;
-    weightSum += weight;
-  }
-  vec2 edge = smoothstep(vec2(0.0), vec2(0.07), p.xy)
-            * smoothstep(vec2(0.0), vec2(0.07), 1.0 - p.xy);
-  return mix(1.0, s / max(weightSum, 1.0), edge.x * edge.y);
-}
+${SHADOW_GLSL}
 vec3 fresnelSchlick(float c, vec3 f0){ float x = clamp(1.0 - c, 0.0, 1.0); float x2 = x * x; return f0 + (1.0 - f0) * (x2 * x2 * x); }
 float distributionGGX(float ndoth, float a){
   float a2 = a * a;
@@ -684,11 +763,13 @@ void main(){
   float skyOcc = mix(0.58, 1.0, sh); // contact grounding, as FS_MESH
   color += gi * albedo * (1.0 - uMetallic) * uGIStrength * skyOcc;
   vec3 envDiffuse = mix(uGroundCol, uSkyCol, N.y * 0.5 + 0.5);
-  if(uEnvironmentEnabled > 0.5){
+  if(uIBLEnabled > 0.5){
+    envDiffuse = texture(uIrradiance, environmentUV(N)).rgb * uEnvironmentIntensity;
+  } else if(uEnvironmentEnabled > 0.5){
     vec3 sampledDiffuse = textureLod(uEnvironment, environmentUV(N), uEnvironmentMaxLod).rgb;
     envDiffuse = mix(envDiffuse, sampledDiffuse * uEnvironmentIntensity, 0.78);
   }
-  color += envDiffuse * albedo * (1.0 - uMetallic * 0.75) * 0.36 * skyOcc;
+  color += envDiffuse * albedo * (1.0 - uMetallic * 0.75) * (uIBLEnabled > 0.5 ? 0.62 : 0.36) * skyOcc;
   float ndotv = clamp(dot(N, V), 0.0, 1.0);
   float fresX = 1.0 - ndotv; float fresX2 = fresX * fresX; float fres = fresX2 * fresX2 * fresX;
   vec3 refl = reflect(-V, N);
@@ -699,8 +780,13 @@ void main(){
     envCol = mix(envCol, sampledSpecular * uEnvironmentIntensity, 0.92);
   }
     vec3 f0 = mix(vec3(0.04), albedo, uMetallic);
-    vec3 envF = f0 + (max(vec3(1.0 - rough), f0) - f0) * fres;
-    color += envCol * envF * (1.0 - rough * 0.75) * 0.3 * mix(0.72, 1.0, sh);
+    if(uIBLEnabled > 0.5){
+      vec2 brdf = texture(uBrdfLUT, vec2(ndotv, rough)).rg;
+      color += envCol * (f0 * brdf.x + brdf.y) * mix(0.72, 1.0, sh);
+    } else {
+      vec3 envF = f0 + (max(vec3(1.0 - rough), f0) - f0) * fres;
+      color += envCol * envF * (1.0 - rough * 0.75) * 0.3 * mix(0.72, 1.0, sh);
+    }
   }
   if(uShadeQuality < 0.5){
     float rimX = 1.0 - ndotv;
@@ -1008,6 +1094,7 @@ uniform vec3 uCamPos, uSunDir, uSunColor, uFogColor;
 uniform float uBloomStrength, uSSAOStrength, uSSRStrength, uVolumetric;
 uniform float uFogDensity, uVignette, uGrain, uTime, uExposure, uChromatic;
 uniform float uCompositeQuality; // 1 = shed, 0/unset = full
+uniform float uSaturation, uContrast, uTemperature;
 vec3 aces(vec3 x){ return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0); }
 void main(){
   vec2 uv = vUV;
@@ -1044,20 +1131,29 @@ void main(){
     // geometry still melts into it.
     float isSky = step(0.9999, d);
     float fogF = 1.0 - exp(-dist * uFogDensity * (0.35 + 0.65 * height));
-    float haze = pow(1.0 - abs(vd.y), 5.0) * 0.2;
+    float haze = pow(1.0 - abs(vd.y), 6.0) * 0.07;
     float amt = mix(clamp(fogF * uVolumetric, 0.0, 0.96),
                     clamp(haze * uVolumetric, 0.0, 0.5), isSky);
     c = mix(c, fogCol, amt);
   }
   c *= uExposure;
-  // Gentle saturation lift in linear HDR so ACES keeps its filmic rolloff
-  // without the slightly washed-out look.
+  // Color grade in linear HDR: temperature shifts warm/cool, saturation
+  // defaults to the previous 1.1 lift, contrast defaults to the previous
+  // 0.32 S-curve so existing scenes keep their look.
+  float temp = clamp(uTemperature, -1.0, 1.0);
+  c.r *= 1.0 + temp * 0.12;
+  c.b *= 1.0 - temp * 0.12;
   float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
-  c = max(mix(vec3(lum), c, 1.1), vec3(0.0));
+  float sat = uSaturation <= 0.0 ? 1.1 : uSaturation;
+  c = max(mix(vec3(lum), c, sat), vec3(0.0));
   c = aces(c);
   // Gentle filmic contrast: blend toward a smoothstep S-curve so midtones
   // keep detail while blacks/whites gain a little punch (pre-gamma).
-  c = clamp(mix(c, c * c * (3.0 - 2.0 * c), 0.32), 0.0, 1.0);
+  float contrast = uContrast <= 0.0 ? 0.32 : uContrast;
+  c = clamp(mix(c, c * c * (3.0 - 2.0 * c), contrast), 0.0, 1.0);
+  // A second, milder toe keeps blacks from lifting into the fogged grey
+  // that made outdoor scenes read as haze rather than shade.
+  c = mix(c, c * (c * 0.35 + 0.65), 0.18);
   c = pow(c, vec3(1.0 / 2.2));
   float dd = distance(uv, vec2(0.5));
   c *= 1.0 - uVignette * smoothstep(0.42, 0.98, dd);

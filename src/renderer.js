@@ -34,6 +34,8 @@ import { buildLods, pickLod, decimate, hasSkin, withFlatNormals, MAX_SKIN_BONES 
 import { Material } from './materials.js';
 
 const MAX_LIGHTS = 8;
+const IDENTITY_MAT4 = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+const IDENTITY_MAT3 = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
 // Shader time wraps at 400*pi seconds (~21 min): every animated shader
 // coefficient (waves 1.15/1.5/2.2/2.85, emissive 2.4, stars 2.0, nebula
 // 0.005) completes an integer number of cycles in that span, so the wrap
@@ -1249,6 +1251,7 @@ export class Renderer {
    *  AABB would falsely cull limbs swung outside it. */
   _cullAABB(scene, e) {
     const rig = e.rig || e.mesh?.rig || null;
+    if (rig?.gltfWorldSpace === true && hasSkin(e.mesh?.geo)) return null;
     const b = rig?.bounds;
     let lo, hi;
     if (b && b.min && b.max
@@ -1423,13 +1426,24 @@ export class Renderer {
     gl.enable(gl.CULL_FACE);
     gl.cullFace(gl.FRONT);
     gl.useProgram(this.pDepth);
-    const sc0 = this._shadowCenter;
-    const center = [0, 1, 2].map((k) => (Number.isFinite(sc0?.[k]) ? sc0[k] : 0));
     const rawExt = num(state.shadowExtent, 40);
     const ext = clamp(rawExt > 0 ? rawExt : 40, 1, 1000);
+    const center = [0, 1, 2].map((k) => (Number.isFinite(camPos?.[k]) ? camPos[k] : 0));
     const eye = [center[0] + sun.dir[0] * 70, center[1] + sun.dir[1] * 70, center[2] + sun.dir[2] * 70];
     const view = M4(), proj = M4();
     m4.lookAt(view, eye, center, [0, 1, 0]);
+    // Snap the camera-following light-space origin to shadow texels. This
+    // stabilizes the map while the view moves, without changing its extent or
+    // adding any shadow-pass work.
+    const texelWorld = (2 * ext) / Math.max(1, size);
+    const right = [view[0], view[4], view[8]], up = [view[1], view[5], view[9]];
+    const lx = center[0] * right[0] + center[1] * right[1] + center[2] * right[2];
+    const ly = center[0] * up[0] + center[1] * up[1] + center[2] * up[2];
+    const dx = Math.round(lx / texelWorld) * texelWorld - lx;
+    const dy = Math.round(ly / texelWorld) * texelWorld - ly;
+    const snappedCenter = center.map((v, k) => v + right[k] * dx + up[k] * dy);
+    const snappedEye = eye.map((v, k) => v + right[k] * dx + up[k] * dy);
+    m4.lookAt(view, snappedEye, snappedCenter, [0, 1, 0]);
     m4.ortho(proj, -ext, ext, -ext, ext, 1, 160);
     m4.mul(this.shadowVP, proj, view);
     this._um4(this.pDepth, 'uLightVP', this.shadowVP);
@@ -1464,9 +1478,10 @@ export class Renderer {
     }
     let frontCW = false;
     for (const e of singles) {
-      const mirrored = isMirrored(e.world);
+      const worldSpaceSkin = hasSkin(e.mesh.geo) && this._rigOf(e)?.gltfWorldSpace === true;
+      const mirrored = worldSpaceSkin ? false : isMirrored(e.world);
       if (mirrored !== frontCW) { gl.frontFace(mirrored ? gl.CW : gl.CCW); frontCW = mirrored; }
-      this._um4(this.pDepth, 'uModel', e.world);
+      this._um4(this.pDepth, 'uModel', worldSpaceSkin ? IDENTITY_MAT4 : e.world);
       this._setSkin(this.pDepth, e, e.mesh.geo);
       const entry = this._geo(e.mesh.geo);
       if (!entry) continue;
@@ -1716,6 +1731,16 @@ export class Renderer {
     }
 
     const progFull = this._meshIsFallback ? this.pFallback : this.pMesh;
+    const envSource = scene.environment || null;
+    const envTexture = envSource ? this._texture(envSource) : null;
+    const envImage = envSource?.image;
+    const envMaxLod = envImage
+      ? Math.floor(Math.log2(Math.max(1, envImage.width || envImage.videoWidth || 1, envImage.height || envImage.videoHeight || 1)))
+      : 0;
+    const envIntensity = num(scene.environmentIntensity, 1, 0, 16);
+    gl.activeTexture(gl.TEXTURE3);
+    gl.bindTexture(gl.TEXTURE_2D, envTexture);
+    gl.activeTexture(gl.TEXTURE0);
     let progFast = null, fastResolved = false;
     let currentProg = null;
     const setupDone = new Set();
@@ -1736,6 +1761,10 @@ export class Renderer {
       this._u3(prog, 'uCamPos', camPos);
       this._u1(prog, 'uShadowEnabled', state.shadows ? 1 : 0);
       this._ui(prog, 'uShadowMap', 0);
+      this._ui(prog, 'uEnvironment', 3);
+      this._u1(prog, 'uEnvironmentEnabled', envTexture ? 1 : 0);
+      this._u1(prog, 'uEnvironmentIntensity', envIntensity);
+      this._u1(prog, 'uEnvironmentMaxLod', envMaxLod);
       if (kind === 'full') { this._ui(prog, 'uTex', 1); this._ui(prog, 'uNormalMap', 2); }
       this._um4(prog, 'uShadowVP', this.shadowVP);
       this._u1(prog, 'uShadowTexel', 1 / (this._shadowSize || 1024));
@@ -1757,6 +1786,7 @@ export class Renderer {
       const mesh = e.mesh, mat = mesh.material || {};
       let g = this._lodGeo(e, mesh.geo, camPos, state);
       if (mat.flat) g = this._flatGeo(g); // face normals, not smooth
+      const worldSpaceSkin = hasSkin(g) && this._rigOf(e)?.gltfWorldSpace === true;
       const entry = this._geo(g);
       if (!entry) return;
       // Culling: double-sided materials disable it; mirrored entities
@@ -1766,7 +1796,7 @@ export class Renderer {
         if (wantCullOff) gl.disable(gl.CULL_FACE); else gl.enable(gl.CULL_FACE);
         cullOff = wantCullOff;
       }
-      const mirrored = isMirrored(e.world);
+      const mirrored = worldSpaceSkin ? false : isMirrored(e.world);
       if (mirrored !== frontCW) { gl.frontFace(mirrored ? gl.CW : gl.CCW); frontCW = mirrored; }
       // userData.tint multiplies base colour (same as the batched path,
       // so a singleton batch routed here does not lose its tint).
@@ -1792,9 +1822,10 @@ export class Renderer {
       const prog = useFast ? progFast : progFull;
       if (!this._meshIsFallback) {
         useProg(prog, useFast ? 'fast' : 'full');
-        this._um4(prog, 'uModel', e.world);
+        this._um4(prog, 'uModel', worldSpaceSkin ? IDENTITY_MAT4 : e.world);
         if (!useFast) this._setSkin(prog, e, g);
-        normalMatrix(e.world, nmScratch);
+        if (worldSpaceSkin) nmScratch.set(IDENTITY_MAT3);
+        else normalMatrix(e.world, nmScratch);
         this._um3(prog, 'uNormalMat', nmScratch);
         this._u3(prog, 'uMatColor', matColor);
         this._u1(prog, 'uMetallic', num(mat.metallic, 0, 0, 1));
@@ -1828,7 +1859,7 @@ export class Renderer {
         this.stats.tris += entry.count / 3;
       } else {
         useProg(prog, 'fallback');
-        this._um4(prog, 'uModel', e.world);
+        this._um4(prog, 'uModel', worldSpaceSkin ? IDENTITY_MAT4 : e.world);
         this._setSkin(prog, e, g);
         this._u3(prog, 'uMatColor', matColor);
         this._uploadProcedural(prog, mat);

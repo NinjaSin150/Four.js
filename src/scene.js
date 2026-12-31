@@ -40,11 +40,48 @@ function scaleVec(v) {
 // (1e308) otherwise overflows the Float32 world matrix to Infinity.
 const posVec = (v) => vec3(v, [0, 0, 0], -1e6, 1e6);
 
+function clearLocalMatrixOverride(entity) {
+  entity._localMatrixOverride = null;
+  entity._overrideTRS = null;
+}
+
+function snapshotOverrideTRS(entity) {
+  entity._overrideTRS = {
+    position: [entity.position[0], entity.position[1], entity.position[2]],
+    rotation: [entity.rotation[0], entity.rotation[1], entity.rotation[2], entity.rotation[3]],
+    scale: [entity.scale[0], entity.scale[1], entity.scale[2]],
+  };
+}
+
+function overrideTRSUnchanged(entity) {
+  const snap = entity._overrideTRS;
+  if (!snap) return false;
+  const p = entity.position, r = entity.rotation, s = entity.scale;
+  return p[0] === snap.position[0] && p[1] === snap.position[1] && p[2] === snap.position[2]
+    && r[0] === snap.rotation[0] && r[1] === snap.rotation[1] && r[2] === snap.rotation[2] && r[3] === snap.rotation[3]
+    && s[0] === snap.scale[0] && s[1] === snap.scale[1] && s[2] === snap.scale[2];
+}
+
+function updateLocalMatrix(entity, parentWorld) {
+  if (parentWorld) clearLocalMatrixOverride(entity);
+  // Keep a shear-preserving world matrix only while the editable TRS is
+  // still the pose baked at detach. In-place edits leave the arrays dirty
+  // without going through setters, so compare against the snapshot.
+  if (!parentWorld && entity._localMatrixOverride && overrideTRSUnchanged(entity)) {
+    entity.local.set(entity._localMatrixOverride);
+  } else {
+    if (entity._localMatrixOverride) clearLocalMatrixOverride(entity);
+    m4.fromTRS(entity.local, entity.position, entity.rotation, entity.scale);
+  }
+}
+
 export class Entity {
   constructor(propsIn = {}) {
     const props = propsIn && typeof propsIn === 'object' ? propsIn : {};
     this.id = NEXT_ID++;
     this.name = typeof props.name === 'string' && props.name ? props.name.slice(0, 200) : 'Entity';
+    this._localMatrixOverride = null;
+    this._overrideTRS = null;
     this.parent = props.parent ?? null;
     this.position = posVec(props.position);
     this.rotation = quatNorm(props.rotation, [0, 0, 0, 1]);
@@ -68,11 +105,18 @@ export class Entity {
       };
     }
   }
-  set position(v) { this._position = posVec(v); this._dirty = true; }
+  get parent() { return this._parent; }
+  set parent(v) {
+    if (v === this._parent) return;
+    this._parent = v;
+    clearLocalMatrixOverride(this);
+    this._dirty = true;
+  }
+  set position(v) { clearLocalMatrixOverride(this); this._position = posVec(v); this._dirty = true; }
   get position() { return this._position; }
-  set rotation(v) { this._rotation = quatNorm(v, [0, 0, 0, 1]); this._dirty = true; }
+  set rotation(v) { clearLocalMatrixOverride(this); this._rotation = quatNorm(v, [0, 0, 0, 1]); this._dirty = true; }
   get rotation() { return this._rotation; }
-  set scale(v) { this._scale = scaleVec(v); this._dirty = true; }
+  set scale(v) { clearLocalMatrixOverride(this); this._scale = scaleVec(v); this._dirty = true; }
   get scale() { return this._scale; }
   /** Documented convenience: queue/delegate a constraint spec. */
   addConstraint(spec) {
@@ -207,6 +251,10 @@ export class Scene {
     this.drivers = [];
     this.time = 0;
     this.sky = { top: [0.18, 0.28, 0.42], bottom: [0.72, 0.78, 0.82], sun: [1, 0.96, 0.88], sunIntensity: 2.2, stars: 0 };
+    // Optional equirectangular image used for diffuse and roughness-aware
+    // specular IBL. Texture upload/mip generation stays renderer-owned.
+    this.environment = null;
+    this.environmentIntensity = 1;
     this.fog = { density: 0.006, color: [0.65, 0.72, 0.78], height: 0.15 };
     this.nameCounters = Object.create(null);
     this._kids = null;
@@ -255,9 +303,23 @@ export class Scene {
     const id = idOrEntity && typeof idOrEntity === 'object' ? idOrEntity.id : idOrEntity;
     const e = this.entities.get(id);
     if (!e) return false;
-    // detach children to root, preserving them
+    // Capture evaluated world transforms before detaching children to root.
+    this.evaluate();
     for (const c of this.entities.values()) {
-      if (c.parent === id) c.parent = null;
+      if (c.parent === id) {
+        const world = new Float32Array(c.world);
+        c.parent = null;
+        // Bake the preserved world pose into editable TRS so later
+        // in-place edits are in the same space as the detached object.
+        const trs = m4.decompose(world);
+        c.position = trs.position;
+        c.rotation = trs.quaternion;
+        c.scale = trs.scale;
+        // Keep the exact matrix when TRS cannot represent shear.
+        c._localMatrixOverride = world;
+        snapshotOverrideTRS(c);
+        c._dirty = true;
+      }
     }
     if (e.collection) this.collections.get(e.collection)?._members.delete(id);
     // Constraints/tracks/drivers owned by the entity go with it.
@@ -508,7 +570,7 @@ export class Scene {
         visited.add(e.id);
         const dirty = frame.parentDirty || e._dirty;
         if (dirty) {
-          m4.fromTRS(e.local, e.position, e.rotation, e.scale);
+          updateLocalMatrix(e, frame.parentWorld);
           if (frame.parentWorld) m4.mul(e.world, frame.parentWorld, e.local);
           else e.world.set(e.local);
           e._dirty = false;
@@ -545,7 +607,7 @@ export class Scene {
       if (frame.exit) { path.delete(e.id); continue; }
       if (path.has(e.id)) continue; // parent cycle guard
       path.add(e.id);
-      m4.fromTRS(e.local, e.position, e.rotation, e.scale);
+      updateLocalMatrix(e, frame.parentWorld);
       if (frame.parentWorld) m4.mul(e.world, frame.parentWorld, e.local);
       else e.world.set(e.local);
       e._dirty = false;
@@ -580,23 +642,36 @@ export class Scene {
   }
   /** Lumen-style probe set built from lights + strong emissive materials. */
   buildGI() {
-    const probes = [];
-    const add = (pos, color, radius) => {
-      if (probes.length >= 8) return;
-      probes.push({ pos: vec3(pos), color: vec3(color).map((c) => Math.min(8, Math.max(0, c))), radius: num(radius, 6, 0.5, 80) });
+    const candidates = [];
+    const add = (pos, color, radius, score) => {
+      const rgb = vec3(color).map((c) => Math.min(8, Math.max(0, c)));
+      const power = Number.isFinite(score) ? Math.max(0, score) : 0;
+      if (power > 0 && rgb.some((c) => c > 0)) candidates.push({
+        pos: vec3(pos), color: rgb, radius: num(radius, 6, 0.5, 80), score: power,
+      });
     };
     for (const e of this.entities.values()) {
       if (!e.visible) continue;
       if (e.light && (e.light.type === 'point' || e.light.type === 'spot')) {
-        add(m4.transformPoint(e.world, [0, 0, 0]), vec3(e.light.color, [1, 1, 1]).map((c) => c * num(e.light.intensity, 1, 0, 1e5) * 0.06), e.light.range || 12);
+        const intensity = num(e.light.intensity, 1, 0, 1e5);
+        const radius = num(e.light.range, 12, 0.5, 80);
+        const lightColor = vec3(e.light.color, [1, 1, 1]);
+        add(m4.transformPoint(e.world, [0, 0, 0]), lightColor.map((c) => c * intensity * 0.06), radius,
+          intensity * radius * (lightColor[0] + lightColor[1] + lightColor[2]));
       }
       const m = e.mesh?.material;
       if (m && num(m.emissiveIntensity) > 0.2) {
         const em = vec3(m.emissive);
         const lum = em[0] + em[1] + em[2];
-        if (lum > 0.05) add(m4.transformPoint(e.world, [0, 0, 0]), em.map((c) => c * num(m.emissiveIntensity, 0, 0, 1024) * 0.5), 7);
+        const intensity = num(m.emissiveIntensity, 0, 0, 1024);
+        if (lum > 0.05) add(m4.transformPoint(e.world, [0, 0, 0]), em.map((c) => c * intensity * 0.5), 7, lum * intensity * 7);
       }
     }
+    // Keep the fragment shader's fixed 8-probe loop useful in large scenes:
+    // prefer high-energy sources over whichever entities happened to be
+    // inserted first. Stable sorting preserves scene order for equal scores.
+    candidates.sort((a, b) => b.score - a.score);
+    const probes = candidates.slice(0, 8).map(({ pos, color, radius }) => ({ pos, color, radius }));
     this._gi.probes = probes;
     this._gi.version++;
     return probes;

@@ -32,6 +32,7 @@ export class InputManager {
     this.preventDefault = opts.preventDefault !== false;
     this._touchRadius = opts.touchRadius ?? 64;
     this._onKey = null;
+    this._getGamepads = typeof opts.getGamepads === 'function' ? opts.getGamepads : null;
   }
 
   /** Attach DOM listeners (browser only). Safe to call twice. */
@@ -89,22 +90,42 @@ export class InputManager {
   }
 
   disable() {
-    if (!this.enabled) return this;
     this.enabled = false;
     if (this._onKey) this._onKey();
     this._onKey = null;
     this.keys.clear();
+    this._pressed.clear();
+    this._released.clear();
+    this.pad.present = false;
+    this.pad.id = '';
+    this.pad.axes = [0, 0];
+    this.pad.buttons.clear();
+    this.pad.pressed.clear();
     this.touch = { active: false, x: 0, y: 0, id: null };
     return this;
   }
 
   /** Poll gamepads. Call once per frame before reading axis/buttons. */
   pollPads() {
-    if (typeof navigator === 'undefined' || !navigator.getGamepads) return this.pad;
-    const pads = navigator.getGamepads();
+    const getGamepads = this._getGamepads
+      || (typeof navigator !== 'undefined' && typeof navigator.getGamepads === 'function'
+        ? navigator.getGamepads.bind(navigator) : null);
+    if (!getGamepads) {
+      this.pad.present = false;
+      this.pad.id = '';
+      this.pad.axes = [0, 0];
+      this.pad.buttons.clear();
+      this.pad.pressed.clear();
+      return this.pad;
+    }
+    const pads = getGamepads();
     const gp = pads && pads[this.padIndex];
     if (!gp) {
       this.pad.present = false;
+      this.pad.id = '';
+      this.pad.axes = [0, 0];
+      this.pad.buttons.clear();
+      this.pad.pressed.clear();
       return this.pad;
     }
     this.pad.present = true;

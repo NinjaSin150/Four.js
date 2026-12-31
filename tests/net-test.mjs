@@ -2,8 +2,9 @@
 // virtual-time reliable resends, seeded packet loss. No browser needed.
 import {
   NetSession, LoopbackTransport, BroadcastChannelTransport, ManualTransport,
-  encodePlayerState, decodePlayerState, interpolateSnapshots, InputManager,
-} from '../dist/four.js';
+  encodePlayerState, decodePlayerState, interpolateSnapshots,
+} from '../src/net.js';
+import { InputManager } from '../src/input.js';
 
 let pass = 0, fail = 0;
 function check(name, ok, detail = '') {
@@ -168,7 +169,39 @@ const pair = (opts, so = {}) => {
   check('input snapshot: left bit', d2.down('left') && !d2.down('up'));
 }
 
-// ---- 14. encode/decode player state edge cases ----
+// ---- 14. gamepad disconnect clears held state ----
+{
+  let pads = [{ id: 'test-pad', axes: [0.9, -0.8], buttons: [{ pressed: true }, { pressed: true }] }];
+  const im = new InputManager({ getGamepads: () => pads });
+  im.pollPads();
+  const connected = im.pad.present && im.pad.axes[0] > 0.8 && im.pad.axes[1] < -0.7
+    && im.down('action') && im.down('boost');
+  pads = [null];
+  im.pollPads();
+  check('gamepad disconnect resets axes, buttons and edges', connected && !im.pad.present &&
+    im.axis().every((v) => v === 0) && !im.down('action') && !im.down('boost') &&
+    !im.pressed('action') && im.pad.buttons.size === 0 && im.pad.pressed.size === 0);
+}
+
+// ---- 15. disabling input clears held and per-frame state ----
+{
+  const im = new InputManager();
+  im.enabled = true;
+  im.press('Space');
+  im.release('KeyW');
+  im.pad.present = true;
+  im.pad.id = 'test-pad';
+  im.pad.axes = [0.8, -0.7];
+  im.pad.buttons.add('action');
+  im.pad.pressed.add('boost');
+  im.disable();
+  check('input disable clears keyboard/gamepad state', !im.down('action') && !im.pressed('action') &&
+    !im.pressed('boost') && im.axis().every((v) => v === 0) && !im.pad.present && im.pad.id === '' &&
+    im.keys.size === 0 && im._pressed.size === 0 && im._released.size === 0 &&
+    im.pad.buttons.size === 0 && im.pad.pressed.size === 0);
+}
+
+// ---- 16. encode/decode player state edge cases ----
 {
   const e = encodePlayerState('x', [-19.99, 0.01, 19.99], -3.14159, 3);
   const d = decodePlayerState(e);

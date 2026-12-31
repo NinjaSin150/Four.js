@@ -987,6 +987,8 @@ uniform vec3 uProbePos[8];
 uniform vec3 uProbeColor[8];
 uniform float uProbeRadius[8];
 uniform vec3 uSkyCol, uGroundCol;
+uniform sampler2D uEnvironment;
+uniform float uEnvironmentEnabled, uEnvironmentIntensity, uEnvironmentMaxLod;
 uniform float uFogDensity;
 uniform vec3 uFogColor;
 uniform float uGIStrength;
@@ -1017,6 +1019,12 @@ uniform float uProcContrast;
 //   wave:    animated water normal perturbation + crest lightening
 //   horizon: distance haze fade for ground planes (lawn/sea to the horizon)
 uniform float uProcFlat, uProcWave, uProcHorizon;
+
+vec2 environmentUV(vec3 d){
+  d = normalize(d);
+  return vec2(atan(d.z, d.x) * 0.15915494 + 0.5,
+              asin(clamp(d.y, -1.0, 1.0)) * 0.31830989 + 0.5);
+}
 
 // --- procedural pattern helpers (original GLSL) ----------------------------
 float procHash(vec3 p){
@@ -1147,16 +1155,18 @@ float shadowFactor(vec3 n){
                * smoothstep(vec2(0.0), vec2(0.07), 1.0 - p.xy);
     return mix(1.0, one, edge1.x * edge1.y);
   }
-  float s = 0.0;
+  float s = 0.0, weightSum = 0.0;
   // Same 9 taps, spread 1.4 texels: softer penumbra, no extra cost.
   for(int x=-1;x<=1;x++) for(int y=-1;y<=1;y++){
     float d = texture(uShadowMap, p.xy + vec2(float(x),float(y)) * uShadowTexel * 1.4).r;
-    s += (p.z - bias) > d ? 0.0 : 1.0;
+    float weight = (x == 0 ? 2.0 : 1.0) * (y == 0 ? 2.0 : 1.0);
+    s += ((p.z - bias) > d ? 0.0 : 1.0) * weight;
+    weightSum += weight;
   }
   // Fade to lit at the shadow-map border instead of a hard cut line.
   vec2 edge = smoothstep(vec2(0.0), vec2(0.07), p.xy)
             * smoothstep(vec2(0.0), vec2(0.07), 1.0 - p.xy);
-  return mix(1.0, s / 9.0, edge.x * edge.y);
+  return mix(1.0, s / max(weightSum, 1.0), edge.x * edge.y);
 }
 vec3 fresnelSchlick(float c, vec3 f0){ float x = clamp(1.0 - c, 0.0, 1.0); float x2 = x * x; return f0 + (1.0 - f0) * (x2 * x2 * x); }
 float distributionGGX(float ndoth, float a){
@@ -1372,13 +1382,22 @@ void main(){
   // outside the map, so this is inert there.
   float skyOcc = mix(0.58, 1.0, sh);
   color += gi * albedo * (1.0 - uMetallic) * uGIStrength * skyOcc;
-  color += mix(uGroundCol, uSkyCol, N.y * 0.5 + 0.5) * albedo * (1.0 - uMetallic * 0.75) * 0.36 * skyOcc;
+  vec3 envDiffuse = mix(uGroundCol, uSkyCol, N.y * 0.5 + 0.5);
+  if(uEnvironmentEnabled > 0.5){
+    vec3 sampledDiffuse = textureLod(uEnvironment, environmentUV(N), uEnvironmentMaxLod).rgb;
+    envDiffuse = mix(envDiffuse, sampledDiffuse * uEnvironmentIntensity, 0.78);
+  }
+  color += envDiffuse * albedo * (1.0 - uMetallic * 0.75) * 0.36 * skyOcc;
   // Environment reflection with roughness-aware Schlick fresnel (Lagarde):
   // grazing angles pick up the sky/ground gradient, metals tint it by albedo.
   float ndotv = clamp(dot(N, V), 0.0, 1.0);
   float fresX = 1.0 - ndotv; float fresX2 = fresX * fresX; float fres = fresX2 * fresX2 * fresX;
   vec3 refl = reflect(-V, N);
   vec3 envCol = mix(uGroundCol, uSkyCol, pow(refl.y * 0.5 + 0.5, 1.35));
+  if(uEnvironmentEnabled > 0.5){
+    vec3 sampledSpecular = textureLod(uEnvironment, environmentUV(refl), rough * uEnvironmentMaxLod).rgb;
+    envCol = mix(envCol, sampledSpecular * uEnvironmentIntensity, 0.92);
+  }
   if(uShadeQuality < 0.5){
     vec3 envF = surf.f0 + (max(vec3(1.0 - rough), surf.f0) - surf.f0) * fres;
     color += envCol * envF * (1.0 - rough * 0.75) * 0.3 * mix(0.72, 1.0, sh)
@@ -1465,8 +1484,15 @@ uniform vec3 uProbePos[8];
 uniform vec3 uProbeColor[8];
 uniform float uProbeRadius[8];
 uniform vec3 uSkyCol, uGroundCol;
+uniform sampler2D uEnvironment;
+uniform float uEnvironmentEnabled, uEnvironmentIntensity, uEnvironmentMaxLod;
 uniform float uGIStrength;
 uniform float uShadeQuality; // 1 = shed (skip env/rim), 0/unset = full
+vec2 environmentUV(vec3 d){
+  d = normalize(d);
+  return vec2(atan(d.z, d.x) * 0.15915494 + 0.5,
+              asin(clamp(d.y, -1.0, 1.0)) * 0.31830989 + 0.5);
+}
 float shadowFactor(vec3 n){
   if(uShadowEnabled < 0.5) return 1.0;
   vec4 lp = uShadowVP * vec4(vWorld + n * 0.04, 1.0);
@@ -1481,14 +1507,16 @@ float shadowFactor(vec3 n){
                * smoothstep(vec2(0.0), vec2(0.07), 1.0 - p.xy);
     return mix(1.0, one, edge1.x * edge1.y);
   }
-  float s = 0.0;
+  float s = 0.0, weightSum = 0.0;
   for(int x=-1;x<=1;x++) for(int y=-1;y<=1;y++){
     float d = texture(uShadowMap, p.xy + vec2(float(x),float(y)) * uShadowTexel * 1.4).r;
-    s += (p.z - bias) > d ? 0.0 : 1.0;
+    float weight = (x == 0 ? 2.0 : 1.0) * (y == 0 ? 2.0 : 1.0);
+    s += ((p.z - bias) > d ? 0.0 : 1.0) * weight;
+    weightSum += weight;
   }
   vec2 edge = smoothstep(vec2(0.0), vec2(0.07), p.xy)
             * smoothstep(vec2(0.0), vec2(0.07), 1.0 - p.xy);
-  return mix(1.0, s / 9.0, edge.x * edge.y);
+  return mix(1.0, s / max(weightSum, 1.0), edge.x * edge.y);
 }
 vec3 fresnelSchlick(float c, vec3 f0){ float x = clamp(1.0 - c, 0.0, 1.0); float x2 = x * x; return f0 + (1.0 - f0) * (x2 * x2 * x); }
 float distributionGGX(float ndoth, float a){
@@ -1543,12 +1571,21 @@ void main(){
   }
   float skyOcc = mix(0.58, 1.0, sh); // contact grounding, as FS_MESH
   color += gi * albedo * (1.0 - uMetallic) * uGIStrength * skyOcc;
-  color += mix(uGroundCol, uSkyCol, N.y * 0.5 + 0.5) * albedo * (1.0 - uMetallic * 0.75) * 0.36 * skyOcc;
+  vec3 envDiffuse = mix(uGroundCol, uSkyCol, N.y * 0.5 + 0.5);
+  if(uEnvironmentEnabled > 0.5){
+    vec3 sampledDiffuse = textureLod(uEnvironment, environmentUV(N), uEnvironmentMaxLod).rgb;
+    envDiffuse = mix(envDiffuse, sampledDiffuse * uEnvironmentIntensity, 0.78);
+  }
+  color += envDiffuse * albedo * (1.0 - uMetallic * 0.75) * 0.36 * skyOcc;
   float ndotv = clamp(dot(N, V), 0.0, 1.0);
   float fresX = 1.0 - ndotv; float fresX2 = fresX * fresX; float fres = fresX2 * fresX2 * fresX;
   vec3 refl = reflect(-V, N);
   if(uShadeQuality < 0.5){
     vec3 envCol = mix(uGroundCol, uSkyCol, pow(refl.y * 0.5 + 0.5, 1.35));
+  if(uEnvironmentEnabled > 0.5){
+    vec3 sampledSpecular = textureLod(uEnvironment, environmentUV(refl), rough * uEnvironmentMaxLod).rgb;
+    envCol = mix(envCol, sampledSpecular * uEnvironmentIntensity, 0.92);
+  }
     vec3 f0 = mix(vec3(0.04), albedo, uMetallic);
     vec3 envF = f0 + (max(vec3(1.0 - rough), f0) - f0) * fres;
     color += envCol * envF * (1.0 - rough * 0.75) * 0.3 * mix(0.72, 1.0, sh);
@@ -2026,16 +2063,29 @@ function geo(positions, normals, uvs, indices, skin = null) {
     uv[i * 2] = num(uvs?.[i * 2], 0, -1e6, 1e6);
     uv[i * 2 + 1] = num(uvs?.[i * 2 + 1], 0, -1e6, 1e6);
   }
-  const cleanIdx = [];
   const srcIdx = indices || [];
-  for (let i = 0; i + 2 < Math.min(srcIdx.length || 0, MAX_VERTS * 3); i += 3) {
+  const indexLimit = Math.min(srcIdx.length || 0, MAX_VERTS * 3);
+  const validTriangle = (i) => {
     const a = srcIdx[i], b = srcIdx[i + 1], c = srcIdx[i + 2];
-    if (!Number.isInteger(a) || !Number.isInteger(b) || !Number.isInteger(c)) continue;
-    if (a < 0 || b < 0 || c < 0 || a >= vCount || b >= vCount || c >= vCount) continue;
-    if (a === b || b === c || a === c) continue;
-    cleanIdx.push(a, b, c);
+    if (!Number.isInteger(a) || !Number.isInteger(b) || !Number.isInteger(c)) return false;
+    if (a < 0 || b < 0 || c < 0 || a >= vCount || b >= vCount || c >= vCount) return false;
+    if (a === b || b === c || a === c) return false;
+    const ax = pos[a * 3], ay = pos[a * 3 + 1], az = pos[a * 3 + 2];
+    const abx = pos[b * 3] - ax, aby = pos[b * 3 + 1] - ay, abz = pos[b * 3 + 2] - az;
+    const acx = pos[c * 3] - ax, acy = pos[c * 3 + 1] - ay, acz = pos[c * 3 + 2] - az;
+    const nx = aby * acz - abz * acy, ny = abz * acx - abx * acz, nz = abx * acy - aby * acx;
+    return nx !== 0 || ny !== 0 || nz !== 0;
+  };
+  let cleanCount = 0;
+  for (let i = 0; i + 2 < indexLimit; i += 3) if (validTriangle(i)) cleanCount += 3;
+  const idx = vCount > 65535 ? new Uint32Array(cleanCount) : new Uint16Array(cleanCount);
+  let write = 0;
+  for (let i = 0; i + 2 < indexLimit; i += 3) {
+    if (!validTriangle(i)) continue;
+    idx[write++] = srcIdx[i];
+    idx[write++] = srcIdx[i + 1];
+    idx[write++] = srcIdx[i + 2];
   }
-  const idx = vCount > 65535 ? new Uint32Array(cleanIdx) : new Uint16Array(cleanIdx);
   const aabb = vCount ? [[x0, y0, z0], [x1, y1, z1]] : [[0, 0, 0], [0, 0, 0]];
   const out = { positions: pos, normals: nor, uvs: uv, indices: idx, aabb, lods: null };
   if (skin && hasSkin({ positions: pos, skinIndices: skin.skinIndices, skinWeights: skin.skinWeights })) {
@@ -3564,6 +3614,8 @@ var MAT = {
 
 // src/renderer.js
 var MAX_LIGHTS = 8;
+var IDENTITY_MAT4 = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+var IDENTITY_MAT3 = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
 var SHADER_TIME_PERIOD = 400 * Math.PI;
 function shaderTime(t) {
   if (!Number.isFinite(t)) return 0;
@@ -4807,6 +4859,7 @@ var Renderer = class {
    *  AABB would falsely cull limbs swung outside it. */
   _cullAABB(scene, e) {
     const rig = e.rig || e.mesh?.rig || null;
+    if (rig?.gltfWorldSpace === true && hasSkin(e.mesh?.geo)) return null;
     const b = rig?.bounds;
     let lo, hi;
     if (b && b.min && b.max && [b.min[0], b.min[1], b.min[2], b.max[0], b.max[1], b.max[2]].every(Number.isFinite)) {
@@ -4992,13 +5045,21 @@ var Renderer = class {
     gl.enable(gl.CULL_FACE);
     gl.cullFace(gl.FRONT);
     gl.useProgram(this.pDepth);
-    const sc0 = this._shadowCenter;
-    const center = [0, 1, 2].map((k) => Number.isFinite(sc0?.[k]) ? sc0[k] : 0);
     const rawExt = num(state.shadowExtent, 40);
     const ext = clamp(rawExt > 0 ? rawExt : 40, 1, 1e3);
+    const center = [0, 1, 2].map((k) => Number.isFinite(camPos?.[k]) ? camPos[k] : 0);
     const eye = [center[0] + sun.dir[0] * 70, center[1] + sun.dir[1] * 70, center[2] + sun.dir[2] * 70];
     const view = M4(), proj = M4();
     m4.lookAt(view, eye, center, [0, 1, 0]);
+    const texelWorld = 2 * ext / Math.max(1, size);
+    const right = [view[0], view[4], view[8]], up = [view[1], view[5], view[9]];
+    const lx = center[0] * right[0] + center[1] * right[1] + center[2] * right[2];
+    const ly = center[0] * up[0] + center[1] * up[1] + center[2] * up[2];
+    const dx = Math.round(lx / texelWorld) * texelWorld - lx;
+    const dy = Math.round(ly / texelWorld) * texelWorld - ly;
+    const snappedCenter = center.map((v, k) => v + right[k] * dx + up[k] * dy);
+    const snappedEye = eye.map((v, k) => v + right[k] * dx + up[k] * dy);
+    m4.lookAt(view, snappedEye, snappedCenter, [0, 1, 0]);
     m4.ortho(proj, -ext, ext, -ext, ext, 1, 160);
     m4.mul(this.shadowVP, proj, view);
     this._um4(this.pDepth, "uLightVP", this.shadowVP);
@@ -5039,12 +5100,13 @@ var Renderer = class {
     }
     let frontCW = false;
     for (const e of singles) {
-      const mirrored = isMirrored(e.world);
+      const worldSpaceSkin = hasSkin(e.mesh.geo) && this._rigOf(e)?.gltfWorldSpace === true;
+      const mirrored = worldSpaceSkin ? false : isMirrored(e.world);
       if (mirrored !== frontCW) {
         gl.frontFace(mirrored ? gl.CW : gl.CCW);
         frontCW = mirrored;
       }
-      this._um4(this.pDepth, "uModel", e.world);
+      this._um4(this.pDepth, "uModel", worldSpaceSkin ? IDENTITY_MAT4 : e.world);
       this._setSkin(this.pDepth, e, e.mesh.geo);
       const entry = this._geo(e.mesh.geo);
       if (!entry) continue;
@@ -5260,6 +5322,14 @@ var Renderer = class {
       }
     }
     const progFull = this._meshIsFallback ? this.pFallback : this.pMesh;
+    const envSource = scene.environment || null;
+    const envTexture = envSource ? this._texture(envSource) : null;
+    const envImage = envSource?.image;
+    const envMaxLod = envImage ? Math.floor(Math.log2(Math.max(1, envImage.width || envImage.videoWidth || 1, envImage.height || envImage.videoHeight || 1))) : 0;
+    const envIntensity = num(scene.environmentIntensity, 1, 0, 16);
+    gl.activeTexture(gl.TEXTURE3);
+    gl.bindTexture(gl.TEXTURE_2D, envTexture);
+    gl.activeTexture(gl.TEXTURE0);
     let progFast = null, fastResolved = false;
     let currentProg = null;
     const setupDone = /* @__PURE__ */ new Set();
@@ -5283,6 +5353,10 @@ var Renderer = class {
       this._u3(prog, "uCamPos", camPos);
       this._u1(prog, "uShadowEnabled", state.shadows ? 1 : 0);
       this._ui(prog, "uShadowMap", 0);
+      this._ui(prog, "uEnvironment", 3);
+      this._u1(prog, "uEnvironmentEnabled", envTexture ? 1 : 0);
+      this._u1(prog, "uEnvironmentIntensity", envIntensity);
+      this._u1(prog, "uEnvironmentMaxLod", envMaxLod);
       if (kind === "full") {
         this._ui(prog, "uTex", 1);
         this._ui(prog, "uNormalMap", 2);
@@ -5305,6 +5379,7 @@ var Renderer = class {
       const mesh = e.mesh, mat = mesh.material || {};
       let g = this._lodGeo(e, mesh.geo, camPos, state);
       if (mat.flat) g = this._flatGeo(g);
+      const worldSpaceSkin = hasSkin(g) && this._rigOf(e)?.gltfWorldSpace === true;
       const entry = this._geo(g);
       if (!entry) return;
       const wantCullOff = isDoubleSided(mat);
@@ -5313,7 +5388,7 @@ var Renderer = class {
         else gl.enable(gl.CULL_FACE);
         cullOff = wantCullOff;
       }
-      const mirrored = isMirrored(e.world);
+      const mirrored = worldSpaceSkin ? false : isMirrored(e.world);
       if (mirrored !== frontCW) {
         gl.frontFace(mirrored ? gl.CW : gl.CCW);
         frontCW = mirrored;
@@ -5340,9 +5415,10 @@ var Renderer = class {
       const prog = useFast ? progFast : progFull;
       if (!this._meshIsFallback) {
         useProg(prog, useFast ? "fast" : "full");
-        this._um4(prog, "uModel", e.world);
+        this._um4(prog, "uModel", worldSpaceSkin ? IDENTITY_MAT4 : e.world);
         if (!useFast) this._setSkin(prog, e, g);
-        normalMatrix(e.world, nmScratch);
+        if (worldSpaceSkin) nmScratch.set(IDENTITY_MAT3);
+        else normalMatrix(e.world, nmScratch);
         this._um3(prog, "uNormalMat", nmScratch);
         this._u3(prog, "uMatColor", matColor);
         this._u1(prog, "uMetallic", num(mat.metallic, 0, 0, 1));
@@ -5380,7 +5456,7 @@ var Renderer = class {
         this.stats.tris += entry.count / 3;
       } else {
         useProg(prog, "fallback");
-        this._um4(prog, "uModel", e.world);
+        this._um4(prog, "uModel", worldSpaceSkin ? IDENTITY_MAT4 : e.world);
         this._setSkin(prog, e, g);
         this._u3(prog, "uMatColor", matColor);
         this._uploadProcedural(prog, mat);
@@ -6610,11 +6686,39 @@ function scaleVec(v) {
   });
 }
 var posVec = (v) => vec3(v, [0, 0, 0], -1e6, 1e6);
+function clearLocalMatrixOverride(entity) {
+  entity._localMatrixOverride = null;
+  entity._overrideTRS = null;
+}
+function snapshotOverrideTRS(entity) {
+  entity._overrideTRS = {
+    position: [entity.position[0], entity.position[1], entity.position[2]],
+    rotation: [entity.rotation[0], entity.rotation[1], entity.rotation[2], entity.rotation[3]],
+    scale: [entity.scale[0], entity.scale[1], entity.scale[2]]
+  };
+}
+function overrideTRSUnchanged(entity) {
+  const snap = entity._overrideTRS;
+  if (!snap) return false;
+  const p = entity.position, r = entity.rotation, s = entity.scale;
+  return p[0] === snap.position[0] && p[1] === snap.position[1] && p[2] === snap.position[2] && r[0] === snap.rotation[0] && r[1] === snap.rotation[1] && r[2] === snap.rotation[2] && r[3] === snap.rotation[3] && s[0] === snap.scale[0] && s[1] === snap.scale[1] && s[2] === snap.scale[2];
+}
+function updateLocalMatrix(entity, parentWorld) {
+  if (parentWorld) clearLocalMatrixOverride(entity);
+  if (!parentWorld && entity._localMatrixOverride && overrideTRSUnchanged(entity)) {
+    entity.local.set(entity._localMatrixOverride);
+  } else {
+    if (entity._localMatrixOverride) clearLocalMatrixOverride(entity);
+    m4.fromTRS(entity.local, entity.position, entity.rotation, entity.scale);
+  }
+}
 var Entity = class {
   constructor(propsIn = {}) {
     const props = propsIn && typeof propsIn === "object" ? propsIn : {};
     this.id = NEXT_ID++;
     this.name = typeof props.name === "string" && props.name ? props.name.slice(0, 200) : "Entity";
+    this._localMatrixOverride = null;
+    this._overrideTRS = null;
     this.parent = props.parent ?? null;
     this.position = posVec(props.position);
     this.rotation = quatNorm(props.rotation, [0, 0, 0, 1]);
@@ -6638,7 +6742,17 @@ var Entity = class {
       };
     }
   }
+  get parent() {
+    return this._parent;
+  }
+  set parent(v) {
+    if (v === this._parent) return;
+    this._parent = v;
+    clearLocalMatrixOverride(this);
+    this._dirty = true;
+  }
   set position(v) {
+    clearLocalMatrixOverride(this);
     this._position = posVec(v);
     this._dirty = true;
   }
@@ -6646,6 +6760,7 @@ var Entity = class {
     return this._position;
   }
   set rotation(v) {
+    clearLocalMatrixOverride(this);
     this._rotation = quatNorm(v, [0, 0, 0, 1]);
     this._dirty = true;
   }
@@ -6653,6 +6768,7 @@ var Entity = class {
     return this._rotation;
   }
   set scale(v) {
+    clearLocalMatrixOverride(this);
     this._scale = scaleVec(v);
     this._dirty = true;
   }
@@ -6804,6 +6920,8 @@ var Scene = class {
     this.drivers = [];
     this.time = 0;
     this.sky = { top: [0.18, 0.28, 0.42], bottom: [0.72, 0.78, 0.82], sun: [1, 0.96, 0.88], sunIntensity: 2.2, stars: 0 };
+    this.environment = null;
+    this.environmentIntensity = 1;
     this.fog = { density: 6e-3, color: [0.65, 0.72, 0.78], height: 0.15 };
     this.nameCounters = /* @__PURE__ */ Object.create(null);
     this._kids = null;
@@ -6851,8 +6969,19 @@ var Scene = class {
     const id = idOrEntity && typeof idOrEntity === "object" ? idOrEntity.id : idOrEntity;
     const e = this.entities.get(id);
     if (!e) return false;
+    this.evaluate();
     for (const c of this.entities.values()) {
-      if (c.parent === id) c.parent = null;
+      if (c.parent === id) {
+        const world = new Float32Array(c.world);
+        c.parent = null;
+        const trs = m4.decompose(world);
+        c.position = trs.position;
+        c.rotation = trs.quaternion;
+        c.scale = trs.scale;
+        c._localMatrixOverride = world;
+        snapshotOverrideTRS(c);
+        c._dirty = true;
+      }
     }
     if (e.collection) this.collections.get(e.collection)?._members.delete(id);
     this.constraints = this.constraints.filter((c) => c.entityId !== id);
@@ -7097,7 +7226,7 @@ var Scene = class {
         visited.add(e.id);
         const dirty = frame.parentDirty || e._dirty;
         if (dirty) {
-          m4.fromTRS(e.local, e.position, e.rotation, e.scale);
+          updateLocalMatrix(e, frame.parentWorld);
           if (frame.parentWorld) m4.mul(e.world, frame.parentWorld, e.local);
           else e.world.set(e.local);
           e._dirty = false;
@@ -7132,7 +7261,7 @@ var Scene = class {
       }
       if (path.has(e.id)) continue;
       path.add(e.id);
-      m4.fromTRS(e.local, e.position, e.rotation, e.scale);
+      updateLocalMatrix(e, frame.parentWorld);
       if (frame.parentWorld) m4.mul(e.world, frame.parentWorld, e.local);
       else e.world.set(e.local);
       e._dirty = false;
@@ -7167,23 +7296,40 @@ var Scene = class {
   }
   /** Lumen-style probe set built from lights + strong emissive materials. */
   buildGI() {
-    const probes = [];
-    const add = (pos, color, radius) => {
-      if (probes.length >= 8) return;
-      probes.push({ pos: vec3(pos), color: vec3(color).map((c) => Math.min(8, Math.max(0, c))), radius: num(radius, 6, 0.5, 80) });
+    const candidates = [];
+    const add = (pos, color, radius, score) => {
+      const rgb = vec3(color).map((c) => Math.min(8, Math.max(0, c)));
+      const power = Number.isFinite(score) ? Math.max(0, score) : 0;
+      if (power > 0 && rgb.some((c) => c > 0)) candidates.push({
+        pos: vec3(pos),
+        color: rgb,
+        radius: num(radius, 6, 0.5, 80),
+        score: power
+      });
     };
     for (const e of this.entities.values()) {
       if (!e.visible) continue;
       if (e.light && (e.light.type === "point" || e.light.type === "spot")) {
-        add(m4.transformPoint(e.world, [0, 0, 0]), vec3(e.light.color, [1, 1, 1]).map((c) => c * num(e.light.intensity, 1, 0, 1e5) * 0.06), e.light.range || 12);
+        const intensity = num(e.light.intensity, 1, 0, 1e5);
+        const radius = num(e.light.range, 12, 0.5, 80);
+        const lightColor = vec3(e.light.color, [1, 1, 1]);
+        add(
+          m4.transformPoint(e.world, [0, 0, 0]),
+          lightColor.map((c) => c * intensity * 0.06),
+          radius,
+          intensity * radius * (lightColor[0] + lightColor[1] + lightColor[2])
+        );
       }
       const m = e.mesh?.material;
       if (m && num(m.emissiveIntensity) > 0.2) {
         const em = vec3(m.emissive);
         const lum = em[0] + em[1] + em[2];
-        if (lum > 0.05) add(m4.transformPoint(e.world, [0, 0, 0]), em.map((c) => c * num(m.emissiveIntensity, 0, 0, 1024) * 0.5), 7);
+        const intensity = num(m.emissiveIntensity, 0, 0, 1024);
+        if (lum > 0.05) add(m4.transformPoint(e.world, [0, 0, 0]), em.map((c) => c * intensity * 0.5), 7, lum * intensity * 7);
       }
     }
+    candidates.sort((a, b) => b.score - a.score);
+    const probes = candidates.slice(0, 8).map(({ pos, color, radius }) => ({ pos, color, radius }));
     this._gi.probes = probes;
     this._gi.version++;
     return probes;
@@ -7199,6 +7345,7 @@ var clamp2 = (v, a, b) => v < a ? a : v > b ? b : v;
 var len3 = (v) => Math.hypot(v[0], v[1], v[2]);
 var finite = (v, d) => Number.isFinite(v) ? v : d;
 var MAX_COORD = 1e7;
+var MAX_SUBSTEPS = 128;
 var clampMag = (v) => v < -MAX_COORD ? -MAX_COORD : v > MAX_COORD ? MAX_COORD : v;
 var vec32 = (v, d = [0, 0, 0]) => {
   const src = v && typeof v === "object" && !Array.isArray(v) && !ArrayBuffer.isView(v) && ("x" in v || "y" in v || "z" in v) ? [v.x, v.y, v.z] : v;
@@ -7536,7 +7683,7 @@ var PhysicsWorld = class {
         const minExtent = Math.min(_ext[0], _ext[1], _ext[2]);
         const disp = (len3(b.vel) + gMag * dt) * dt;
         if (minExtent > 0 && disp > 2 * minExtent) {
-          sub = Math.max(sub, Math.min(32, Math.ceil(disp / (2 * minExtent))));
+          sub = Math.max(sub, Math.min(MAX_SUBSTEPS, Math.ceil(disp / (2 * minExtent))));
         }
       }
     }
@@ -11289,7 +11436,9 @@ function createRNG(seed = 1) {
   rng.int = (min = 0, max = 1) => {
     const a = Math.ceil(fin4(min)), b = Math.floor(fin4(max, 1));
     if (b < a) return a;
-    const r = a * (1 - rng()) + b * rng();
+    const t = rng();
+    const span = b - a;
+    const r = Number.isSafeInteger(span) && span < Number.MAX_SAFE_INTEGER ? a + Math.floor(t * (span + 1)) : Math.floor(a * (1 - t) + b * t);
     return Number.isFinite(r) ? Math.min(b, Math.max(a, Math.floor(r))) : a;
   };
   rng.pick = (arr) => Array.isArray(arr) && arr.length ? arr[Math.floor(rng() * arr.length)] : void 0;

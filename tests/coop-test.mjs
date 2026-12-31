@@ -1,6 +1,9 @@
 // Four.js — co-op game framework test suite. Headless: runs the real CoOpGame
 // logic on a stub engine facade (no WebGL), with deterministic fixed timesteps.
-import { createScene, material, MAT, GENERATORS, CoOpGame, InputManager, NetSession, LoopbackTransport } from '../dist/four.js';
+import { createScene, material, MAT, GENERATORS } from '../dist/four.js';
+import { CoOpGame } from '../src/coop.js';
+import { InputManager } from '../src/input.js';
+import { NetSession, LoopbackTransport } from '../src/net.js';
 
 let pass = 0, fail = 0;
 function check(name, ok, detail = '') {
@@ -79,7 +82,24 @@ function makeGame(opts = {}) {
   check('KeyW moves forward (-z world, screen-up)', rig.pos[2] < z0, `dz=${(rig.pos[2] - z0).toFixed(2)}`);
 }
 
-// ---- 4. combo scoring ----
+// ---- 4. boost speed is isolated to the player holding boost ----
+for (const boostedFirst of [true, false]) {
+  const { game } = makeGame({ bots: 0 });
+  const firstInput = new InputManager(), secondInput = new InputManager();
+  const boostedInput = boostedFirst ? firstInput : secondInput;
+  firstInput.press('KeyD'); secondInput.press('KeyD'); boostedInput.press('ShiftLeft');
+  const first = game.addLocalPlayer({ name: 'P1', input: firstInput });
+  const second = game.addLocalPlayer({ name: 'P2', input: secondInput });
+  const start = new Map([[first, [...first.pos]], [second, [...second.pos]]]);
+  game.update(1 / 60);
+  const distance = (rig) => Math.hypot(rig.pos[0] - start.get(rig)[0], rig.pos[2] - start.get(rig)[2]);
+  const fast = distance(boostedFirst ? first : second);
+  const normal = distance(boostedFirst ? second : first);
+  check(`boost only accelerates boosted player (boostedFirst=${boostedFirst})`,
+    fast > normal * 1.5 && normal > 0 && game.boosting, `fast=${fast.toFixed(3)} normal=${normal.toFixed(3)}`);
+}
+
+// ---- 5. combo scoring ----
 {
   const { game } = makeGame({ bots: 0 });
   const rig = game.addLocalPlayer({ name: 'P1' });

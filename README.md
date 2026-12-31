@@ -449,6 +449,63 @@ const app = create('#stage', { editor: true });   // F1 / ~ toggles it
 // or: const editor = new SceneEditor(app); editor.toggle();
 ```
 
+## WebGPU rendering and skeletal skinning (v2)
+
+The standard `create()` engine continues to use its WebGL2 renderer. To use the
+optional WebGPU renderer directly, import it from the dedicated package entry.
+Its forward PBR path renders to a linear `rgba16float` HDR target, preserves
+highlights through thresholded, half-resolution bloom, and applies ACES in one
+final composite pass. Bloom is optional per frame; the renderer also deforms
+rigged meshes with live bone matrices (up to 64 bones and four joint influences
+per vertex), including GLB world-space skins.
+
+```js
+import { WebGPURenderer } from 'four.js/webgpu';
+
+const renderer = await WebGPURenderer.create(canvas);
+renderer.render(scene, camera, {
+  sky: true,
+  bloom: true,
+  bloomStrength: 1.0,
+  bloomThreshold: 0.75,
+  exposure: 1.0,
+});
+```
+
+Setting `bloom: false` skips bloom target allocation and blur passes while
+keeping the final ACES output stage. The optional WebGPU backend does not yet
+implement the WebGL2 renderer's SSAO, SSR, probe-GI, or shadow-map passes. Both
+renderers accept an optional 2:1 equirectangular image for diffuse and specular
+environment lighting:
+
+```js
+import { Texture } from 'four.js';
+
+scene.environment = new Texture('/assets/studio-2k.jpg');
+scene.environmentIntensity = 0.9; // optional, defaults to 1
+```
+
+Use an equirectangular PNG or JPEG. WebGL builds a mip chain and filters
+reflections by roughness; WebGPU samples the source image directly and applies
+roughness-dependent reflection weighting, without prefiltered environment mips.
+Without a map, both retain their existing analytic/scene-sky ambient fallback.
+
+`WebGPURenderer.create()` throws if WebGPU or a usable adapter/device is
+unavailable. Use `resolveBackend()` from the same entry to check support and
+choose a WebGL2 fallback when needed. The renderer can share Four.js scene,
+camera, geometry, and material data, but it is not automatically wired into
+`create()`.
+
+For a real-GPU check outside mock-based CI, use [`tests/webgpu-colab.ipynb`](tests/webgpu-colab.ipynb).
+It launches headless Chrome on a Colab T4 GPU and runs the opt-in browser
+smoke test in `scripts/webgpu-hardware-test.mjs`, covering WebGPU setup,
+skinned rendering, HDR bloom, and validation errors. In the verified T4 run,
+Playwright's screenshot of Chrome's WebGPU canvas was blank even though the
+Turing adapter rendered changing output. The harness therefore copies the
+renderer’s final composite texture to a mapped buffer, compares pixels before
+and after joint movement, and saves a PNG preview from that readback; the canvas
+screenshot itself is not used as the pass/fail signal.
+
 ## Render modes: headed, headless, hybrid (v2)
 
 For humans *and* AI agents driving the engine:
@@ -496,12 +553,13 @@ Rebuild with `npm run build:wasm`, verify with `npm run test:wasm`.
 
 ## The five Unreal-style pillars
 
-1. **Lumen-style global illumination** — irradiance probes are rebuilt from lights and strong
-   emissive surfaces every few frames and tint nearby geometry with coloured bounce light.
+1. **Compact Lumen-inspired GI** — a fixed budget of eight irradiance probes follows the
+   strongest visible point/spot lights and emissive surfaces, refreshed every few frames. It
+   adds inexpensive colored bounce light without ray or voxel tracing.
 2. **Nanite-style geometry** — vertex-clustering builds continuous LODs; distance selection,
    frustum culling and automatic GPU instancing keep thousands of objects in a handful of draws.
-3. **PBR materials** — GGX specular, `metallic`, `roughness`, normal maps, `emissive` and HDR
-   values that feed bloom and ACES.
+3. **PBR materials** — GGX specular, `metallic`, `roughness`, normal maps, `emissive`, HDR
+   values that feed bloom and ACES, plus equirectangular image-based lighting.
 4. **ACES filmic tone mapping** — deep blacks and smooth highlight roll-off, applied after HDR
    bloom, never before.
 5. **Layered post-processing** — SSR, SSAO, volumetric fog, HDR bloom, FXAA, vignette and grain,

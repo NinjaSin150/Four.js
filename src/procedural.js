@@ -81,7 +81,14 @@ export function createRNG(seed = 1) {
   rng.int = (min = 0, max = 1) => {
     const a = Math.ceil(fin(min)), b = Math.floor(fin(max, 1));
     if (b < a) return a;
-    const r = a * (1 - rng()) + b * rng();
+    const t = rng();
+    const span = b - a;
+    // Inclusive integer sampling: floor(t * (span + 1)) reaches both ends
+    // without a second draw. Keep interpolation for enormous ranges where
+    // the span overflows or cannot be represented precisely.
+    const r = Number.isSafeInteger(span) && span < Number.MAX_SAFE_INTEGER
+      ? a + Math.floor(t * (span + 1))
+      : Math.floor(a * (1 - t) + b * t);
     return Number.isFinite(r) ? Math.min(b, Math.max(a, Math.floor(r))) : a;
   };
   rng.pick = (arr) => (Array.isArray(arr) && arr.length ? arr[Math.floor(rng() * arr.length)] : undefined);
